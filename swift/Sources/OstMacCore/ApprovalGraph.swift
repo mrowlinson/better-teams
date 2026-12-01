@@ -19,15 +19,23 @@ struct ApprovalHTTPResponse: Sendable {
 }
 
 /// URLSession-backed sync request (semaphore bridge; production use).
+/// Own ephemeral session (never .shared): no ambient cookies or credential
+/// storage with the Graph Bearer, and redirects revalidate (P2-B02).
 struct URLSessionApprovalHTTP: ApprovalHTTP {
+    private let session: URLSession = URLSession(
+        configuration: CredentialedSession.configuration(),
+        delegate: CredentialedRedirectDelegate(services: [.graph]),
+        delegateQueue: nil)
+
     func send(_ method: String, url: URL, headers: [String: String], body: Data?) throws -> ApprovalHTTPResponse {
         var req = URLRequest(url: url)
         req.httpMethod = method
         req.httpBody = body
         for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
         let request = req
+        let session = self.session
         return try SyncBridge.run {
-            let (data, resp) = try await URLSession.shared.data(for: request)
+            let (data, resp) = try await session.data(for: request)
             return ApprovalHTTPResponse(status: (resp as? HTTPURLResponse)?.statusCode ?? 0, data: data)
         }
     }

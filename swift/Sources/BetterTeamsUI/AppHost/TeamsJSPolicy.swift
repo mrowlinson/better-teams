@@ -439,12 +439,13 @@ public enum TeamsJSPolicy {
     // MARK: getAuthToken
 
     /// The resource `authentication.getAuthToken` mints for: the
-    /// manifest's `webApplicationInfo.resource` (as Teams does), else a
-    /// requested resource whose host is one of the app's validDomains
-    /// (SharePoint-style apps). Nil = refuse (never mint a token for an
-    /// arbitrary audience on an app's say-so).
+    /// manifest's normalized `webApplicationInfo.resource` (as Teams
+    /// does), else a requested resource whose host AND effective port
+    /// match one of the app's validDomains (SharePoint-style apps).
+    /// Nil = refuse (never mint a token for an arbitrary audience on an
+    /// app's say-so).
     public static func authResource(requested: [String], launch: TeamsAppLaunch) -> String? {
-        if let r = launch.resource?.trimmingCharacters(in: .whitespaces), !r.isEmpty { return r }
+        if let r = normalizedResource(launch.resource) { return r }
         for raw in requested {
             guard let u = URL(string: raw), u.scheme?.lowercased() == "https", let h = u.host else { continue }
             // msg-b04 B08: fallback resource host must match validDomains host AND port.
@@ -453,5 +454,17 @@ public enum TeamsJSPolicy {
             }) { return raw }
         }
         return nil
+    }
+
+    /// A token audience/resource in canonical form (trimmed, no trailing
+    /// slash). Nil when it is not an `api://` or `https://` URL with a
+    /// host: neither a manifest nor a page may name an opaque audience.
+    public static func normalizedResource(_ raw: String?) -> String? {
+        guard var r = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !r.isEmpty else { return nil }
+        while r.hasSuffix("/") { r.removeLast() }
+        guard !r.isEmpty, let u = URL(string: r),
+              let scheme = u.scheme?.lowercased(), !scheme.isEmpty, u.host != nil else { return nil }
+        guard scheme == "https" || scheme == "api" else { return nil }
+        return r
     }
 }

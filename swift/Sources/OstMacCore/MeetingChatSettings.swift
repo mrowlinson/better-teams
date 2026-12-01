@@ -200,8 +200,14 @@ public enum MeetingChatUnmute {
         else { return false }
         let svc = CoreReads.chatServiceURL(slots)
         let id = chatID.trimmingCharacters(in: .whitespaces)
-        guard let data = try? CoreReads.chatGET("\(svc)/v1/users/ME/conversations/\(id)", code: "meeting_chat_alerts",
-                                                skype: skype, http: ctx.http),
+        // P2-B01: the chat id is its own segment — a breakout fails closed
+        // with zero requests (chatGET additionally revalidates the host).
+        guard let url = CoreReads.serviceURL(
+            base: svc, service: .chat,
+            path: ["v1", "users", "ME", "conversations", id]
+        )?.absoluteString,
+            let data = try? CoreReads.chatGET(url, code: "meeting_chat_alerts",
+                                              skype: skype, http: ctx.http),
               let conv = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return false }
         let props = (conv["properties"] as? [String: Any]) ?? [:]
         let settings = cache.settings(profile: profile) {

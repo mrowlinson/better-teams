@@ -29,12 +29,16 @@ public struct URLSessionAuthFetcher: TeamsAuthFetcher {
     private let session: URLSession
 
     public init() {
-        // Own session (never .shared): the delegate revalidates every
-        // redirect before a credential is forwarded (S1). The session
-        // retains its delegate for its lifetime.
+        // Own ephemeral session (never .shared): no ambient cookies or
+        // credential storage, and the delegate revalidates every redirect
+        // (S1 + P2-B02: writes never follow cross-origin, reads only to
+        // service-valid targets on fresh credential-free requests).
+        // The session retains its delegate for its lifetime.
         session = URLSession(
-            configuration: .default,
-            delegate: CredentialedRedirectDelegate(), delegateQueue: nil)
+            configuration: CredentialedSession.configuration(),
+            delegate: CredentialedRedirectDelegate(
+                services: [.graph, .teams, .csa, .chat]),
+            delegateQueue: nil)
     }
 
     public func send(

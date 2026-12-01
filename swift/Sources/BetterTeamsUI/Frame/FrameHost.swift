@@ -1653,19 +1653,24 @@ public final class FrameHost {
         case browser
     }
 
-    /// Main-frame policy (APPSIGNIN): allowed hosts stay. So does every
-    /// https hop of a sign-in round trip: leaving a Microsoft sign-in
-    /// page for the tenant's federated IdP (WS-Fed/SAML), and that IdP's
-    /// own hops (MFA), until it lands back on an allowed host. Sending
-    /// them to the browser strands the frame: the browser signs in, the
-    /// frame never learns.
+    /// Main-frame policy (APPSIGNIN): allowed hosts stay. A sign-in round
+    /// trip is a bounded transaction between verified provider origins
+    /// only (Microsoft auth, the realm's federated IdP): entering one,
+    /// leaving one for its handoff, or moving between them. Any other
+    /// https hop — including a sub-hop of a realm-unknown IdP — leaves
+    /// for the browser. The open-ended `signingIn` flag grants nothing
+    /// by itself. Sending a provider hop to the browser strands the
+    /// frame: the browser signs in, the frame never learns.
     static func mainFrameRoute(to url: URL, allowed: Bool, from current: URL?, signingIn: Bool,
                                signInHosts: [String]) -> MainFrameRoute {
         if allowed { return .frame(signingIn: false) }
         guard url.scheme?.lowercased() == "https" else { return .browser }
-        if signingIn || isSignInHost(url, signInHosts) || current.map({ isSignInHost($0, signInHosts) }) == true {
-            return .frame(signingIn: true)
-        }
+        // Entering a verified provider origin.
+        if isSignInHost(url, signInHosts) { return .frame(signingIn: true) }
+        // Leaving one (the handoff hop), or moving between providers.
+        // `signingIn` alone keeps nothing: an unrelated page open during
+        // a round trip must not inherit frame trust.
+        if current.map({ isSignInHost($0, signInHosts) }) == true { return .frame(signingIn: true) }
         return .browser
     }
 
@@ -1675,16 +1680,20 @@ public final class FrameHost {
     /// Popup policy (APPSIGNIN): sign-in popups get an in-app child view
     /// in a sheet, so `window.opener` / postMessage / `window.close()`
     /// work (MSAL popups, TeamsJS `authentication.authenticate`): popups
-    /// to sign-in hosts, scripted popup windows (a size in the window
-    /// features, or a blank window the opener writes into), and popups
-    /// from a sign-in page. Plain new-window links keep §7.3.
+    /// to verified sign-in hosts, and blank windows the opener writes
+    /// into (scripted auth windows). Window size and the open-ended
+    /// sign-in flag are NOT auth evidence: a sized or sign-in-page popup
+    /// to any other host keeps §7.3 (in place if allowed, else browser).
+    /// Sheet children are unprivileged (presentPopup strips the opener's
+    /// handlers), so a blank writer gains no bridge by opening blank.
     static func popupRoute(to url: URL?, sized: Bool, allowed: Bool, fromSignIn: Bool,
                            signInHosts: [String]) -> PopupRoute {
         let scheme = url?.scheme?.lowercased() ?? ""
         let blank = url == nil || url?.absoluteString.isEmpty == true || scheme == "about"
         let web = scheme == "https" || scheme == "http"
+        if blank { return .sheet }
         if let url, web, isSignInHost(url, signInHosts) { return .sheet }
-        if blank || (web && (sized || fromSignIn)) { return .sheet }
+        _ = (sized, fromSignIn)
         return allowed ? .frame : .browser
     }
 
@@ -1704,6 +1713,11 @@ public final class FrameHost {
 
     fileprivate func presentPopup(configuration: WKWebViewConfiguration, opener: FramePage) -> WKWebView? {
         guard popup == nil, let window else { return nil }
+        // The child is unprivileged: none of the opener's script message
+        // handlers or page scripts ride along. A popup (even one the
+        // opener wrote into) must never use the opener's TeamsJS bridge.
+        configuration.userContentController.removeAllScriptMessageHandlers()
+        configuration.userContentController.removeAllUserScripts()
         let child = WKWebView(frame: NSRect(x: 0, y: 0, width: 520, height: 600), configuration: configuration)
         child.focusRingType = .none
         // `window.close()` in the popup arrives as webViewDidClose.
@@ -1760,6 +1774,8 @@ public final class FrameHost {
         js.install(into: config.userContentController)
         let web = WKWebView(frame: NSRect(x: 0, y: 0, width: 520, height: 600), configuration: config)
         web.focusRingType = .none
+        // The auth window never captures media (calls are native).
+        web.uiDelegate = DenyMediaUIDelegate.shared
         js.attach(web)
         final class Once { var done = false; var shown = false }
         let once = Once()
@@ -1898,6 +1914,8 @@ public final class FrameHost {
         config.websiteDataStore = store
         let web = WKWebView(frame: NSRect(x: 0, y: 0, width: 520, height: 600), configuration: config)
         web.focusRingType = .none
+        // Sign-in views never capture media (calls are native).
+        web.uiDelegate = DenyMediaUIDelegate.shared
         return web
     }
 

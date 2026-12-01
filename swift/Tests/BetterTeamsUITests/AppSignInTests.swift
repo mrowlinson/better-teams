@@ -88,9 +88,19 @@ final class AppSignInTests: XCTestCase {
                        R.frame(signingIn: true))
         XCTAssertEqual(FrameHost.mainFrameRoute(to: idp, allowed: false, from: teams, signingIn: false,
                                                 signInHosts: ["sts.contoso-idp.example"]), R.frame(signingIn: true))
-        // The IdP's own hop while signing in stays; back home clears it.
-        XCTAssertEqual(FrameHost.mainFrameRoute(to: mfa, allowed: false, from: idp, signingIn: true, signInHosts: []),
+        // The IdP's own hop while signing in stays when the realm named
+        // the IdP (verified provider); a realm-unknown IdP's sub-hop is
+        // not frame trust — it leaves for the browser. Back home clears it.
+        XCTAssertEqual(FrameHost.mainFrameRoute(to: mfa, allowed: false, from: idp, signingIn: true,
+                                                signInHosts: ["sts.contoso-idp.example"]),
                        R.frame(signingIn: true))
+        XCTAssertEqual(FrameHost.mainFrameRoute(to: mfa, allowed: false, from: idp, signingIn: true, signInHosts: []),
+                       R.browser)
+        // The open-ended flag alone keeps nothing: an unrelated page up
+        // during a round trip never inherits frame trust.
+        XCTAssertEqual(FrameHost.mainFrameRoute(to: other, allowed: false, from: teams, signingIn: true,
+                                                signInHosts: []),
+                       R.browser)
         XCTAssertEqual(FrameHost.mainFrameRoute(to: ms, allowed: true, from: idp, signingIn: true, signInHosts: []),
                        R.frame(signingIn: false))
         // Outside a sign-in: unknown hosts still go to the browser.
@@ -98,6 +108,16 @@ final class AppSignInTests: XCTestCase {
                        R.browser)
         XCTAssertEqual(FrameHost.mainFrameRoute(to: URL(string: "http://sts.contoso-idp.example/")!, allowed: false,
                                                 from: ms, signingIn: false, signInHosts: []), R.browser)
+    }
+
+    /// Auth views never capture media (calls are native): the sheet and
+    /// the sign-in view factory both deny at the UIDelegate.
+    func testAuthViewsDenyMediaCapture() {
+        let web = WKWebView(frame: .zero, configuration: WKWebViewConfiguration())
+        _ = WebAuthSheet(web: web, start: nil, redirectURI: "") { _ in }
+        XCTAssertTrue(web.uiDelegate === DenyMediaUIDelegate.shared)
+        let signIn = FrameHost(accountKey: "demo").makeSignInWebView()
+        XCTAssertTrue(signIn.uiDelegate === DenyMediaUIDelegate.shared)
     }
 
     /// Popups: sign-in popups get the in-app sheet (opener kept); plain
@@ -108,11 +128,14 @@ final class AppSignInTests: XCTestCase {
         let app = URL(string: "https://app.vendor.example/auth-start")!
         let sp = URL(string: "https://contoso.sharepoint.com/doc")!
         XCTAssertEqual(FrameHost.popupRoute(to: ms, sized: false, allowed: true, fromSignIn: false, signInHosts: []), P.sheet)
-        XCTAssertEqual(FrameHost.popupRoute(to: app, sized: true, allowed: false, fromSignIn: false, signInHosts: []), P.sheet)
+        // Window size is not auth evidence: a sized popup to any other
+        // host keeps §7.3 (here: the browser).
+        XCTAssertEqual(FrameHost.popupRoute(to: app, sized: true, allowed: false, fromSignIn: false, signInHosts: []), P.browser)
         XCTAssertEqual(FrameHost.popupRoute(to: nil, sized: false, allowed: false, fromSignIn: false, signInHosts: []), P.sheet)
         XCTAssertEqual(FrameHost.popupRoute(to: URL(string: "about:blank"), sized: true, allowed: true, fromSignIn: false,
                                             signInHosts: []), P.sheet)
-        XCTAssertEqual(FrameHost.popupRoute(to: app, sized: false, allowed: false, fromSignIn: true, signInHosts: []), P.sheet)
+        // Nor is the open-ended sign-in flag.
+        XCTAssertEqual(FrameHost.popupRoute(to: app, sized: false, allowed: false, fromSignIn: true, signInHosts: []), P.browser)
         XCTAssertEqual(FrameHost.popupRoute(to: app, sized: false, allowed: false, fromSignIn: false, signInHosts: []), P.browser)
         XCTAssertEqual(FrameHost.popupRoute(to: sp, sized: false, allowed: true, fromSignIn: false, signInHosts: []), P.frame)
         XCTAssertEqual(FrameHost.popupRoute(to: URL(string: "mailto:a@b.example"), sized: true, allowed: false,

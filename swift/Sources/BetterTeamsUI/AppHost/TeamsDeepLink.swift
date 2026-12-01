@@ -108,15 +108,30 @@ enum DeepLinkRouter {
     static func route(_ url: URL, _ m: WindowModel) -> Bool {
         guard let link = TeamsDeepLink.parse(url) else { return false }
         switch link {
-        case .entity(let appID, _, _, let channelID):
+        case .entity(let appID, let entityID, let subEntityID, let channelID):
             let lib = m.frameHost.library
-            // A channel's tab of this app: open that tab in its channel.
+            // A channel's tab of this app: the specified tab/entity
+            // first — never the first app-ID tab when the link names
+            // one. Unspecified stays the old first-match behavior; a
+            // specified-but-unknown entity falls through to the
+            // app-level views below (a native view still exists).
             if let channelID, let team = teamID(containing: channelID, m),
-               let tab = (m.provider(.teams) as? TeamsSection)?.tabs(channelID, m)
-                   .first(where: { $0.appID?.caseInsensitiveCompare(appID) == .orderedSame }) {
-                m.navigator?.select(section: .teams)
-                m.navigator?.select(TeamsSelection(teamID: team, channelID: channelID, tab: .web(tab.id)).selection,
-                                    in: .teams)
+               let tabs = (m.provider(.teams) as? TeamsSection)?.tabs(channelID, m), !tabs.isEmpty {
+                let cands = tabs.filter { $0.appID?.caseInsensitiveCompare(appID) == .orderedSame }
+                let names = [entityID, subEntityID].compactMap { $0 }.filter { !$0.isEmpty }
+                let tab: ChannelTab? = names.reduce(nil) { (found: ChannelTab?, n: String) in
+                    found ?? cands.first {
+                        $0.entityID?.caseInsensitiveCompare(n) == .orderedSame
+                            || $0.id.caseInsensitiveCompare(n) == .orderedSame
+                    }
+                } ?? (names.isEmpty ? cands.first : nil)
+                if let tab {
+                    m.navigator?.select(section: .teams)
+                    m.navigator?.select(TeamsSelection(teamID: team, channelID: channelID,
+                                                       tab: .web(tab.id)).selection, in: .teams)
+                    return true
+                }
+            } else if channelID != nil, pendingLookup(url, m) {
                 return true
             }
             if let hosted = lib.hostedApp(forCatalogApp: appID) {
@@ -149,9 +164,15 @@ enum DeepLinkRouter {
             return true
         case .message(let thread, let message, let parent):
             if let team = teamID(containing: thread, m) {
+                // A named reply seeks inside its parent thread (the
+                // thread alone is not the link's target): arm before the
+                // selection opens the channel, so the open consumes it.
+                if parent != nil { m.app?.seekChannelReply(channelID: thread, messageID: message) }
                 m.navigator?.select(section: .teams)
                 m.navigator?.select(TeamsSelection(teamID: team, channelID: thread,
                                                    threadID: parent ?? message).selection, in: .teams)
+            } else if treeLoading(m) {
+                return pendingLookup(url, m)
             } else {
                 m.navigator?.select(section: .chat)
                 m.navigator?.select(SectionSelection([thread, message]), in: .chat)
@@ -162,15 +183,23 @@ enum DeepLinkRouter {
                 running.show()
                 return true
             }
-            return m.beginCall(.meeting(id: join.absoluteString, subject: "Meeting")) != nil
+            // The same join-resolution funnel as every other meeting
+            // entry point (calendar row, join sheet): the stage opens
+            // now, the parse arms the pre-join, and only the funnel
+            // dials. A bare beginCall would leave an unjoinable stage.
+            guard m.beginCall(.meeting(id: join.absoluteString, subject: "Meeting")) != nil,
+                  let meetings = m.app?.meetings else { return false }
+            meetings.joinText = join.absoluteString
+            meetings.submitJoin()
+            return true
         case .team(let thread, let group):
             guard let team = teamID(matching: [thread, group].compactMap { $0 }, m) ?? teamID(containing: thread, m)
-            else { return false }
+            else { return pendingLookup(url, m) }
             m.navigator?.select(section: .teams)
             m.navigator?.select(TeamsSelection(teamID: team).selection, in: .teams)
             return true
         case .channel(let thread, let name, _):
-            guard let team = teamID(containing: thread, m) else { return false }
+            guard let team = teamID(containing: thread, m) else { return pendingLookup(url, m) }
             m.navigator?.select(section: .teams)
             // `/l/channel/<thread>/tab::<tab id or entity id>`: that tab
             // when the channel's tabs are known, else the channel.
@@ -185,6 +214,27 @@ enum DeepLinkRouter {
             m.navigator?.select(sel.selection, in: .teams)
             return true
         }
+    }
+
+    /// The account's tree has not finished its first load: a miss now
+    /// means "not loaded", not "no native view".
+    private static func treeLoading(_ m: WindowModel) -> Bool {
+        m.app?.teams.state == .loading
+    }
+
+    /// Tree missed while still loading: refresh once on this account,
+    /// then route or refuse on the originating window. True = pending
+    /// (the async pass reports the outcome itself). False when the tree
+    /// is settled: the miss really is "no native view".
+    private static func pendingLookup(_ url: URL, _ m: WindowModel) -> Bool {
+        guard let teams = m.app?.teams, teams.state == .loading else { return false }
+        let account = m.accountKey
+        Task { @MainActor [weak m] in
+            await teams.loadQuietly()
+            guard let m, m.accountKey == account, m.app?.teams === teams else { return }
+            if !Self.route(url, m) { TeamsLinkRouter.refusalHandler?(url, m) }
+        }
+        return true
     }
 
     private static func teamID(containing channelID: String, _ m: WindowModel) -> String? {

@@ -167,10 +167,12 @@ final class FfiLaterB4ChatsTests: XCTestCase {
     func testRegionURLsFromGtms() throws {
         signIn()
         var slots = store.load(profile: "default")
-        slots.regionGtms = #"{"chatService":"https://FIXTURE.svc","chatServiceAggregator":"https://FIXTURE.agg"}"#
+        // msg-p01 P2-B01: region bases are origin-gated, so the fixture
+        // hosts must be allowlisted (same assertions, no weakening).
+        slots.regionGtms = #"{"chatService":"https://svc.fixture.teams.microsoft.com","chatServiceAggregator":"https://agg.fixture.teams.microsoft.com"}"#
         try! store.save(slots, profile: "default")
         http.routes[csaURL()] = (500, "csa down")
-        let agg = "https://FIXTURE.agg/api/v2/users/ME/conversations?view=mychats&pageSize=20"
+        let agg = "https://agg.fixture.teams.microsoft.com/api/v2/users/ME/conversations?view=mychats&pageSize=20"
         http.routes[agg] = (200, #"{"conversations":[]}"#)
         _ = try CoreReads.chats(limit: 20, ctx: ctx())
         XCTAssertEqual(http.urls, [csaURL(), agg])

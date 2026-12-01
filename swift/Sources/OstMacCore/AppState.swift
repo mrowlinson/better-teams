@@ -2539,6 +2539,21 @@ public final class AppState: ObservableObject {
         jump(chatID: hit.chatID, chatName: displayName(for: hit.chatID))
     }
 
+    /// Channel-reply seek for Teams message links: the reply seeks in
+    /// place when its channel conversation is already open, else arms
+    /// the same pending seek the channel open consumes (never silent,
+    /// never the wrong chat: a refused open leaves it armed for its own
+    /// target, any other selection opens plainly).
+    public func seekChannelReply(channelID: String, messageID: String) {
+        let id = messageID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !id.isEmpty else { return }
+        if conv.chatID == channelID {
+            conv.seek(messageID: id)
+        } else {
+            pendingSeek = (channelID, id)
+        }
+    }
+
     /// Activity-row jump (e1-activity): open the row's chat, land on
     /// the message via the search funnel. Chat-only targets (missed
     /// calls) open without a seek; blank chat ids no-op (never conjure).

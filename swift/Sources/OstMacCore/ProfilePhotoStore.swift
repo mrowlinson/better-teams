@@ -521,11 +521,13 @@ enum GraphPhotoFetcher {
     static var tokenTTL: TimeInterval = 300
     /// Clock seam (tests pin expiry without waiting).
     static var now: () -> Date = { Date() }
-    /// Own session (never .shared): the redirect delegate revalidates
-    /// before the photo Bearer token is forwarded (S1).
+    /// Own ephemeral session (never .shared): no ambient cookies or
+    /// credential storage, and the redirect delegate revalidates before
+    /// the photo Bearer token is forwarded (S1 + P2-B02).
     private static let session: URLSession = URLSession(
-        configuration: .default,
-        delegate: CredentialedRedirectDelegate(), delegateQueue: nil)
+        configuration: CredentialedSession.configuration(),
+        delegate: CredentialedRedirectDelegate(services: [.graph]),
+        delegateQueue: nil)
 
     static func token() throws -> String {
         let profile = CoreLocal.activeProfileID()

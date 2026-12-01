@@ -59,8 +59,16 @@ public enum TokenRefreshError: Error, Sendable, Equatable {
     case persist(String)
 }
 
-/// URLSession-backed fetcher for production use.
+/// URLSession-backed fetcher for production use. Own ephemeral session
+/// (never .shared): grant bodies carry refresh tokens, so no ambient
+/// cookies or credential storage may ride along, and no cross-origin
+/// redirect is ever followed (P2-B02).
 public struct URLSessionTokenFetcher: TokenRefreshFetcher {
+    private let session: URLSession = URLSession(
+        configuration: CredentialedSession.configuration(),
+        delegate: CredentialedRedirectDelegate(grantsOnly: true),
+        delegateQueue: nil)
+
     public init() {}
 
     public func post(url: URL, headers: [String: String], body: Data) async throws
@@ -70,8 +78,10 @@ public struct URLSessionTokenFetcher: TokenRefreshFetcher {
         req.httpMethod = "POST"
         req.httpBody = body
         for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+        let request = req
+        let session = self.session
         do {
-            let (data, resp) = try await URLSession.shared.data(for: req)
+            let (data, resp) = try await session.data(for: request)
             let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
             return TokenHTTPResponse(status: status, data: data)
         } catch {

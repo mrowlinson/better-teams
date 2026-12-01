@@ -616,7 +616,8 @@ public final class TeamsJSHost: NSObject {
         guard let raw = args.first as? String,
               let url = URL(string: raw, relativeTo: web?.url)?.absoluteURL,
               url.scheme?.lowercased() == "https", let host = url.host?.lowercased(),
-              TeamsJSPolicy.isAppOrigin(url, launch: launch) || FramePolicy.hostMatches(host, TeamsJSPolicy.authHosts),
+              TeamsJSPolicy.isAppOrigin(url, launch: launch)
+                || FramePolicy.hostMatches(host, TeamsJSPolicy.authHosts),
               let open = onAuthenticate
         else {
             respond(req, [false, "Authentication is limited to the app's own pages."])
@@ -938,14 +939,17 @@ private final class WeakScriptHandler: NSObject, WKScriptMessageHandler {
     }
 
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+        // The message must come from the attached view: a popup or a
+        // rehosted sibling shares the handler name but never the view.
+        guard let host = host, let web = host.web, message.webView === web else { return }
         let o = message.frameInfo.securityOrigin
         let origin = o.host.isEmpty
             ? URL(string: "about:blank")
             : URL(string: o.port > 0 ? "\(o.`protocol`)://\(o.host):\(o.port)" : "\(o.`protocol`)://\(o.host)")
         if probe {
-            host?.receiveProbe(message.body, isMainFrame: message.frameInfo.isMainFrame, origin: origin)
+            host.receiveProbe(message.body, isMainFrame: message.frameInfo.isMainFrame, origin: origin)
         } else {
-            host?.receive(message.body, isMainFrame: message.frameInfo.isMainFrame, origin: origin)
+            host.receive(message.body, isMainFrame: message.frameInfo.isMainFrame, origin: origin)
         }
     }
 }

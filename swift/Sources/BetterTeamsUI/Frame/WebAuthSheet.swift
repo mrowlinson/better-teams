@@ -7,6 +7,18 @@ import AppKit
 import OstMacCore
 import WebKit
 
+/// UIDelegate for auth/child views: calls are native, so web views never
+/// get the camera or microphone (main pane included, via FramePage).
+@MainActor
+final class DenyMediaUIDelegate: NSObject, WKUIDelegate {
+    static let shared = DenyMediaUIDelegate()
+    func webView(_ webView: WKWebView, requestMediaCapturePermissionFor origin: WKSecurityOrigin,
+                 initiatedByFrame frame: WKFrameInfo, type: WKMediaCaptureType,
+                 decisionHandler: @escaping @MainActor @Sendable (WKPermissionDecision) -> Void) {
+        decisionHandler(.deny)
+    }
+}
+
 @MainActor
 final class WebAuthSheet: NSViewController, WKNavigationDelegate {
     private let web: WKWebView
@@ -33,6 +45,10 @@ final class WebAuthSheet: NSViewController, WKNavigationDelegate {
         // child itself, right after it is handed over), navigates under
         // this delegate: no frame of it ever loads the Teams web app (R8).
         web.navigationDelegate = self
+        // Auth sheets never capture media either — but never stomp the
+        // popup child's opener delegate (`window.close()` reaches it,
+        // and it denies media itself).
+        if web.uiDelegate == nil { web.uiDelegate = DenyMediaUIDelegate.shared }
     }
 
     @available(*, unavailable)

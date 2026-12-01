@@ -12,12 +12,14 @@ protocol CalendarHTTP: Sendable {
 }
 
 /// URLSession-backed sync request (semaphore bridge; production use).
-/// Own session (never .shared): the delegate revalidates every redirect
-/// before a credential is forwarded (S1).
+/// Own ephemeral session (never .shared): no ambient cookies or credential
+/// storage, and the delegate revalidates every redirect before a
+/// credential is forwarded (S1 + P2-B02: writes never follow cross-origin).
 struct URLSessionCalendarHTTP: CalendarHTTP {
     private let session: URLSession = URLSession(
-        configuration: .default,
-        delegate: CredentialedRedirectDelegate(), delegateQueue: nil)
+        configuration: CredentialedSession.configuration(),
+        delegate: CredentialedRedirectDelegate(services: [.graph]),
+        delegateQueue: nil)
 
     func send(_ method: String, url: URL, headers: [String: String], body: Data?) throws -> ReadHTTPResponse {
         var req = URLRequest(url: url)

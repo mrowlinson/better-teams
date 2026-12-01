@@ -19,7 +19,7 @@ public enum TeamsLinkUI {
             guard let m = model(for: window) else { return false }
             return route(url, m)
         }
-        TeamsLinkRouter.refusalHandler = { url, _ in present(refusal: url) }
+        TeamsLinkRouter.refusalHandler = { url, window in present(refusal: url, in: model(for: window)) }
     }
 
     static func model(for window: AnyObject?) -> WindowModel? {
@@ -80,14 +80,25 @@ public enum TeamsLinkUI {
         NSPasteboard.general.setString(url.absoluteString, forType: .string)
     }
 
-    static func present(refusal url: URL) {
+    /// The originating window's sheet when known (a side window's link
+    /// is refused on that window, not whatever window is key); else the
+    /// current shell window, else a modal.
+    static func window(for m: WindowModel?) -> NSWindow? {
+        guard let m else { return nil }
+        for w in NSApp.windows {
+            if (w.windowController as? ShellWindowController)?.model === m { return w }
+        }
+        return nil
+    }
+
+    static func present(refusal url: URL, in m: WindowModel? = nil) {
         // Never a modal in a test process.
         guard !UserFolders.isTestProcess else { return }
         let alert = refusalAlert(for: url)
         let done: (NSApplication.ModalResponse) -> Void = { r in
             if r == .alertSecondButtonReturn { copy(url) }
         }
-        if let w = ShellWindowController.current?.window {
+        if let w = window(for: m) ?? ShellWindowController.current?.window {
             alert.beginSheetModal(for: w, completionHandler: done)
         } else {
             done(alert.runModal())
@@ -108,8 +119,10 @@ enum TeamsLinkFiles {
         guard url.scheme?.lowercased() == "https", TeamsLinkRouter.family(url) == .files else { return false }
         let name = url.lastPathComponent.removingPercentEncoding.flatMap { $0.isEmpty || $0 == "/" ? nil : $0 }
             ?? url.host ?? "Document"
-        let app = FrameApp(id: appID(for: url), label: name, symbol: "doc.text", source: .webLink, launch: .direct(url))
-        FrameAppDirectory.register([app])
+        // A real library entry (Office document read-only, Loop page or
+        // web page): the detail pane resolves it instead of showing
+        // "App Unavailable". No entry, no `true`.
+        guard let app = m.frameHost.library.page(name: name, webURL: url) else { return false }
         m.frameHost.registerApp(app)
         m.navigator?.select(section: .web(app.id))
         return true

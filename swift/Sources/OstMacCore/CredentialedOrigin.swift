@@ -18,9 +18,24 @@
 // allowlist, since upload hosts are server-issued per session.
 import Foundation
 
+/// Ephemeral, cookie-free, credential-store-free session configuration
+/// for every token-bearing URLSession (P2-B02). The default configuration
+/// inherits the shared cookie jar and URL credential storage, so a
+/// redirect (or a related-domain response) could widen ambient credentials;
+/// token and upload sessions must carry nothing but their explicit headers.
+public enum CredentialedSession {
+    public static func configuration() -> URLSessionConfiguration {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.httpCookieAcceptPolicy = .never
+        cfg.httpCookieStorage = nil
+        cfg.urlCredentialStorage = nil
+        return cfg
+    }
+}
+
 /// Which credential audience a URL carries a token for. Each case maps
 /// to the hosts that audience is valid on.
-public enum CredentialedService: Sendable {
+public enum CredentialedService: Sendable, Hashable {
     /// Graph Bearer [REDACTED] `graph.microsoft.com` only.
     case graph
     /// X-SkypeToken Teams endpoints.
@@ -131,7 +146,16 @@ public enum CredentialedOrigin {
 }
 
 /// Redirect revalidation for the URLSession-backed transports. Pure
-/// decision function (unit-tested); the delegate below applies it.
+/// decision functions (unit-tested); the delegate below applies them.
+///
+/// `forwardedHeaders` is the S1 strip primitive (same-origin: everything;
+/// cross-origin: everything except the fixed credential list). P2-B02
+/// narrows it: that primitive protects a header *list*, not the request —
+/// a cross-origin redirect still carried the method, the body and every
+/// non-listed header. `policyDecision` is the gate every credentialed
+/// session now uses: grants and authenticated writes never follow a
+/// cross-origin redirect; reads follow one only to an explicit
+/// service-valid target, on a fresh credential-free request.
 public enum CredentialedRedirect {
     /// Header names treated as credentials (case-insensitive). Covers
     /// the client's own schemes plus Cookie: session cookies are
@@ -156,22 +180,98 @@ public enum CredentialedRedirect {
     public static func forwardedHeaders(
         from: URL, to: URL, headers: [String: String]
     ) -> [String: String]? {
+        forwardedHeaders(
+            from: from, to: to, headers: headers,
+            additionalCredentialHeaders: [])
+    }
+
+    /// Strip primitive with a caller-credential-header API (P2-B02): names
+    /// beyond `credentialHeaders` that the caller treats as credentials
+    /// (e.g. a per-integration secret header) are stripped cross-origin too.
+    /// Comparison is case-insensitive; unlisted headers still forward, so
+    /// callers must route this through `policyDecision`, which additionally
+    /// restricts the target and the request shape.
+    public static func forwardedHeaders(
+        from: URL, to: URL, headers: [String: String],
+        additionalCredentialHeaders: Set<String>
+    ) -> [String: String]? {
         guard CredentialedOrigin.validatedTransport(to) != nil else {
             return nil
         }
         guard !isSameOrigin(from, to) else { return headers }
+        let extra = Set(additionalCredentialHeaders.map { $0.lowercased() })
         return headers.filter {
-            !credentialHeaders.contains($0.key.lowercased())
+            let name = $0.key.lowercased()
+            return !credentialHeaders.contains(name) && !extra.contains(name)
         }
+    }
+
+    /// Read methods: redirects may preserve the request. Anything else is
+    /// an authenticated write (or a token grant body): only same-origin.
+    public static func isReadMethod(_ method: String) -> Bool {
+        method.uppercased() == "GET" || method.uppercased() == "HEAD"
+    }
+
+    /// P2-B02 redirect gate. Returns the headers for a FRESH request to
+    /// `to` (no body, no ambient state — the delegate builds it), or nil
+    /// to cancel the redirect:
+    /// - unsafe target transport (cleartext, userinfo, port) → cancel;
+    /// - same-origin → everything (the request never leaves its origin);
+    /// - token-grant sessions (`grantsOnly`) or authenticated writes
+    ///   (non-read method) crossing origins → cancel by default;
+    /// - cross-origin reads → follow only to a target valid for one of the
+    ///   session's `services` (explicit service-specific read redirect),
+    ///   with credential headers (fixed list plus the caller's) stripped.
+    public static func policyDecision(
+        from: URL, to: URL, method: String, headers: [String: String],
+        services: [CredentialedService], grantsOnly: Bool,
+        additionalCredentialHeaders: Set<String> = []
+    ) -> [String: String]? {
+        guard CredentialedOrigin.validatedTransport(to) != nil else {
+            return nil
+        }
+        guard !isSameOrigin(from, to) else { return headers }
+        if grantsOnly || !isReadMethod(method) {
+            return nil
+        }
+        guard
+            services.contains(where: {
+                (try? CredentialedOrigin.validated(to, for: $0)) != nil
+            })
+        else {
+            return nil
+        }
+        return forwardedHeaders(
+            from: from, to: to, headers: headers,
+            additionalCredentialHeaders: additionalCredentialHeaders)
     }
 }
 
 /// URLSession delegate enforcing `CredentialedRedirect` on every
 /// redirect for the credentialed transports. Retained by the session
 /// that installs it.
+///
+/// `services` is the explicit service-specific redirect allowlist for
+/// cross-origin *reads* on this session (P2-B02); grants (`grantsOnly`)
+/// and authenticated writes never follow cross-origin. Defaults fail
+/// closed: an empty allowlist cancels every cross-origin redirect.
 final class CredentialedRedirectDelegate: NSObject, URLSessionTaskDelegate,
     @unchecked Sendable
 {
+    let services: [CredentialedService]
+    let grantsOnly: Bool
+    let additionalCredentialHeaders: Set<String>
+
+    init(
+        services: [CredentialedService] = [],
+        grantsOnly: Bool = false,
+        additionalCredentialHeaders: Set<String> = []
+    ) {
+        self.services = services
+        self.grantsOnly = grantsOnly
+        self.additionalCredentialHeaders = additionalCredentialHeaders
+    }
+
     func urlSession(
         _ session: URLSession,
         task: URLSessionTask,
@@ -185,20 +285,28 @@ final class CredentialedRedirectDelegate: NSObject, URLSessionTaskDelegate,
             completionHandler(nil)
             return
         }
+        let method = request.httpMethod ?? "GET"
         let headers = request.allHTTPHeaderFields ?? [:]
-        guard let forwarded = CredentialedRedirect.forwardedHeaders(
-            from: fromURL, to: toURL, headers: headers
+        guard let forwarded = CredentialedRedirect.policyDecision(
+            from: fromURL, to: toURL, method: method, headers: headers,
+            services: services, grantsOnly: grantsOnly,
+            additionalCredentialHeaders: additionalCredentialHeaders
         ) else {
             completionHandler(nil)
             return
         }
-        var redirected = request
-        for key in headers.keys where forwarded[key] == nil {
-            redirected.setValue(nil, forHTTPHeaderField: key)
+        if CredentialedRedirect.isSameOrigin(fromURL, toURL) {
+            completionHandler(request)
+            return
         }
+        // Fresh credential-free request: the stripped headers on a new
+        // request — no body, no ambient session state rides a redirect to
+        // another origin (P2-B02).
+        var fresh = URLRequest(url: toURL)
+        fresh.httpMethod = method
         for (key, value) in forwarded {
-            redirected.setValue(value, forHTTPHeaderField: key)
+            fresh.setValue(value, forHTTPHeaderField: key)
         }
-        completionHandler(redirected)
+        completionHandler(fresh)
     }
 }

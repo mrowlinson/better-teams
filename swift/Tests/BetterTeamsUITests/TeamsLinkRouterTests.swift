@@ -124,6 +124,10 @@ final class TeamsLinkRouterTests: XCTestCase {
             let call = try XCTUnwrap(ctx.model.call, "no meeting started for \(s)")
             guard case .meeting = call.kind else { return XCTFail("not a meeting: \(s)") }
             XCTAssertEqual(ctx.model.nav.section, .call)
+            // The same join-resolution funnel as every other entry point:
+            // the link text is handed to the funnel (the parse arms the
+            // pre-join; a bare beginCall would leave it unjoinable).
+            XCTAssertEqual(ctx.app.meetings.joinText, s)
             call.leave()
         }
         XCTAssertTrue(openedBox.all.isEmpty, "a meeting link reached the system")
@@ -166,6 +170,47 @@ final class TeamsLinkRouterTests: XCTestCase {
         XCTAssertTrue(openedBox.all.isEmpty)
     }
 
+    /// An entity link names the specified tab/entity first — never the
+    /// first app-ID tab when the link names one. A specified-but-unknown
+    /// entity opens no wrong tab.
+    func testEntityLinkOpensTheSpecifiedTab() async throws {
+        let ctx = GuardSupport.demoModel()
+        await ctx.app.teams.load()
+        let channel = DemoTeams.threadedChannelID
+        let team = try XCTUnwrap(ctx.app.teams.teams.first { $0.channels.contains { $0.id == channel } })
+        let enc = { (s: String) in s.addingPercentEncoding(withAllowedCharacters: .alphanumerics)! }
+        let context = enc("{\"channelId\": \"\(channel)\"}")
+        let link = u("https://teams.microsoft.com/l/entity/\(DemoTeams.demoAppTabAppID)/sprint-board-shipping?context=\(context)")
+        XCTAssertEqual(TeamsLinkRouter.route(link, window: ctx.model), .native)
+        let sel = try XCTUnwrap(TeamsSelection(ctx.model.nav.selection(in: .teams)))
+        XCTAssertEqual([sel.teamID, sel.channelID ?? ""], [team.teamId, channel])
+        XCTAssertEqual(sel.tab, .web(DemoTeams.demoAppTabID))
+        // Control: the link names a tab id of another app — the sprint
+        // tab must not open for it.
+        let wrong = u("https://teams.microsoft.com/l/entity/\(DemoTeams.demoAppTabAppID)/demo-tab-roadmap?context=\(context)")
+        XCTAssertEqual(TeamsLinkRouter.route(wrong, window: ctx.model), .refused)
+        let still = try XCTUnwrap(TeamsSelection(ctx.model.nav.selection(in: .teams)))
+        XCTAssertEqual(still.tab, .web(DemoTeams.demoAppTabID), "no wrong-tab navigation on refusal")
+        XCTAssertTrue(openedBox.all.isEmpty)
+    }
+
+    /// A channel-message link with a named reply seeks the reply inside
+    /// its parent thread (the thread alone is not the target).
+    func testChannelMessageLinkSeeksTheNamedReply() async throws {
+        let ctx = GuardSupport.demoModel()
+        await ctx.app.teams.load()
+        let channel = DemoTeams.threadedChannelID
+        let reply = "1700000000001"
+        let parent = "1700000000000"
+        let link = u("https://teams.microsoft.com/l/message/\(channel)/\(reply)?parentMessageId=\(parent)")
+        XCTAssertEqual(TeamsLinkRouter.route(link, window: ctx.model), .native)
+        let sel = try XCTUnwrap(TeamsSelection(ctx.model.nav.selection(in: .teams)))
+        XCTAssertEqual(sel.threadID, parent)
+        XCTAssertTrue(ctx.app.conv.jumpTargetID == reply || ctx.app.conv.jumpMissedID == reply,
+                      "the named reply seeks, never silently nothing")
+        XCTAssertTrue(openedBox.all.isEmpty)
+    }
+
     /// A calendar event link for an event already loaded opens it on the
     /// Calendar screen; demo (no such event, nothing to read) is refused.
     func testCalendarEventLinkOpensTheEventNatively() async throws {
@@ -200,10 +245,11 @@ final class TeamsLinkRouterTests: XCTestCase {
         let ctx = GuardSupport.demoModel()
         let link = u("https://contoso.sharepoint.com/sites/x/Shared%20Documents/Plan.docx")
         XCTAssertEqual(TeamsLinkRouter.route(link, window: ctx.model), .native)
-        let app = try XCTUnwrap(FrameAppDirectory.app(TeamsLinkFiles.appID(for: link)))
-        XCTAssertEqual(app.launch, .direct(link))
-        XCTAssertEqual(app.label, "Plan.docx")
-        XCTAssertNotNil(ctx.model.frameHost.page(.app(app.id)))
+        // A real library entry (document/page): the detail pane resolves
+        // it instead of showing "App Unavailable". No entry, no `true`.
+        let doc = try XCTUnwrap(ctx.model.frameHost.library.documents.first)
+        XCTAssertNotNil(ctx.model.frameHost.library.app(doc.id), "library entry for the detail pane")
+        XCTAssertNotNil(ctx.model.frameHost.page(.app(doc.id)))
         XCTAssertTrue(openedBox.all.isEmpty, "a SharePoint link reached the browser")
     }
 

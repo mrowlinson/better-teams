@@ -67,6 +67,44 @@ final class AppHostTests: XCTestCase {
         XCTAssertNil(TeamsJSPolicy.authResource(requested: [], launch: launch()))
     }
 
+    /// Resources normalize (trim, no trailing slash, https/api URL with
+    /// a host); page-supplied resources need a host AND effective-port
+    /// match — explicit `:443` compares equal to implicit 443.
+    func testAuthResourceNormalizesAndComparesPorts() {
+        XCTAssertEqual(TeamsJSPolicy.normalizedResource("  api://tasks.example.com/abc/  "),
+                       "api://tasks.example.com/abc")
+        XCTAssertNil(TeamsJSPolicy.normalizedResource("not a url"), "opaque audience refused")
+        XCTAssertNil(TeamsJSPolicy.normalizedResource("ftp://x.example.com/a"), "control: scheme")
+        XCTAssertNil(TeamsJSPolicy.normalizedResource("https:///nohost"), "control: host")
+        let l443 = launch(domains: ["https://tasks.example.com:443/p"])
+        XCTAssertEqual(TeamsJSPolicy.authResource(requested: ["https://tasks.example.com/next"], launch: l443),
+                       "https://tasks.example.com/next", "explicit :443 == implicit 443")
+        let l8443 = launch(domains: ["tasks.example.com:8443"])
+        XCTAssertNil(TeamsJSPolicy.authResource(requested: ["https://tasks.example.com/next"], launch: l8443),
+                     "default port does not inherit a custom-port grant")
+        XCTAssertEqual(TeamsJSPolicy.authResource(requested: ["https://tasks.example.com:8443/next"], launch: l8443),
+                       "https://tasks.example.com:8443/next")
+        XCTAssertNil(TeamsJSPolicy.authResource(requested: ["https://tasks.example.com:9443/next"], launch: l8443),
+                     "control: wrong port")
+    }
+
+    /// Credential origins compare host AND effective port: the app page
+    /// on its own port is the app; the same host on another port is not.
+    func testIsAppOriginComparesEffectivePorts() {
+        let l = launch() // content https://tasks.example.com/…, domains tasks + *.contoso
+        XCTAssertTrue(TeamsJSPolicy.isAppOrigin(URL(string: "https://tasks.example.com/tab")!, launch: l))
+        XCTAssertTrue(TeamsJSPolicy.isAppOrigin(URL(string: "https://tasks.example.com:443/tab")!, launch: l),
+                      "explicit :443 == implicit 443")
+        XCTAssertFalse(TeamsJSPolicy.isAppOrigin(URL(string: "https://tasks.example.com:8443/tab")!, launch: l),
+                       "same host, foreign port")
+        XCTAssertFalse(TeamsJSPolicy.isAppOrigin(URL(string: "http://tasks.example.com/tab")!, launch: l),
+                       "control: scheme")
+        XCTAssertTrue(CoreTokenBroker.isHTTPSOrigin("https://tasks.example.com:8443"),
+                      "control: broker accepts https origins")
+        XCTAssertFalse(CoreTokenBroker.isHTTPSOrigin("http://tasks.example.com"))
+        XCTAssertFalse(CoreTokenBroker.isHTTPSOrigin("not a url"))
+    }
+
     func testIframeHostRepliesToAppOriginOnly() {
         let html = TeamsJSHost.iframeHostHTML(src: URL(string: "https://tasks.example.com:8443/tab?a=1&b=\"2\"")!)
         XCTAssertTrue(html.contains("o = \"https://tasks.example.com:8443\""))

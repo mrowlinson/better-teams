@@ -18,12 +18,15 @@ protocol ReadFetcher: Sendable {
 }
 
 /// URLSession-backed sync GET (semaphore bridge; production use).
-/// Own session (never .shared): the delegate revalidates every redirect
-/// before a credential is forwarded (S1).
+/// Own ephemeral session (never .shared): no ambient cookies or credential
+/// storage, and the delegate revalidates every redirect before a
+/// credential is forwarded (S1 + P2-B02).
 struct URLSessionReadFetcher: ReadFetcher {
     private let session: URLSession = URLSession(
-        configuration: .default,
-        delegate: CredentialedRedirectDelegate(), delegateQueue: nil)
+        configuration: CredentialedSession.configuration(),
+        delegate: CredentialedRedirectDelegate(
+            services: [.graph, .csa, .chat]),
+        delegateQueue: nil)
 
     func get(url: URL, headers: [String: String]) throws -> ReadHTTPResponse {
         var req = URLRequest(url: url)
@@ -325,7 +328,12 @@ public enum CoreReads {
     static func graphGET(
         _ path: String, code: String, token: String, http: any ReadFetcher
     ) throws -> Data {
-        guard let url = URL(string: graphBase + path) else {
+        // P2-B01: the final URL is gated for the Graph audience before the
+        // Bearer attaches (backstop: the host is the graph constant, but no
+        // send path may rely on string shape alone).
+        guard let url = try? CredentialedOrigin.validated(
+            graphBase + path, for: .graph)
+        else {
             // The path can carry ids the caller interpolated: log the
             // redacted template, never the raw path.
             throw CoreCallError.failed("\(code): bad Graph path \(Log.pathTemplate(graphBase + path))")
@@ -616,13 +624,47 @@ public enum CoreReads {
 
     /// A next-page link is only followed when it is an https chat service
     /// conversations URL (the token goes with it, so never another host).
+    /// Shape-only: the final send revalidates for the chat audience.
     static func isChatPageLink(_ link: String) -> Bool {
         guard let url = URL(string: link), url.scheme == "https",
+              url.user == nil, url.password == nil, url.port == nil,
               let host = url.host?.lowercased(),
               host.hasSuffix(".teams.microsoft.com") || host.hasSuffix(".teams.microsoft.us"),
               url.path.hasSuffix("/conversations")
         else { return false }
         return true
+    }
+
+    /// Validated service URL (P2-B01): the base is gated for `service`
+    /// (region-derived bases are server JSON — never trusted on receipt),
+    /// every path element is its own segment (a breakout id fails closed,
+    /// zero requests), and the query is built by URLComponents, never
+    /// interpolated. Nil = fail closed (the caller sends nothing).
+    static func serviceURL(
+        base: String, service: CredentialedService,
+        path: [String], query: [(String, String)] = []
+    ) -> URL? {
+        var b = base
+        while b.hasSuffix("/") { b.removeLast() }
+        guard (try? CredentialedOrigin.validated(b, for: service)) != nil,
+              var comps = URLComponents(string: b)
+        else { return nil }
+        var segments: [String] = []
+        for p in path {
+            guard let s = CredentialedOrigin.pathSegment(p) else {
+                return nil
+            }
+            segments.append(s)
+        }
+        let prefix = comps.path.hasSuffix("/") && !comps.path.isEmpty
+            ? String(comps.path.dropLast()) : comps.path
+        comps.path = prefix + "/" + segments.joined(separator: "/")
+        if !query.isEmpty {
+            comps.queryItems = query.map {
+                URLQueryItem(name: $0.0, value: $0.1)
+            }
+        }
+        return comps.url
     }
 
     /// Region base URLs from the stored gtms JSON (verbatim port of
@@ -645,12 +687,20 @@ public enum CoreReads {
     }
 
     /// Checked GET with explicit headers (mirrors `check_response`).
+    /// The FINAL URL is validated for the credential's audience BEFORE any
+    /// send (P2-B01): a region-derived base, a server page link or an
+    /// interpolated id never bypasses the origin gate. Failure throws with
+    /// zero requests recorded on the transport.
     static func checkedGET(
         _ urlString: String, code: String,
-        headers: [String: String], http: any ReadFetcher
+        headers: [String: String], http: any ReadFetcher,
+        service: CredentialedService
     ) throws -> Data {
-        guard let url = URL(string: urlString) else {
-            throw CoreCallError.failed("\(code): bad URL")
+        guard let url = try? CredentialedOrigin.validated(
+            urlString, for: service)
+        else {
+            throw CoreCallError.failed(
+                "\(code): refusing credentialed GET (origin not allowed)")
         }
         // Route template + sanitized code only: raw URLs and bodies can
         // carry signed URLs, device secrets or user content.
@@ -686,7 +736,7 @@ public enum CoreReads {
                 "Authorization": "Bearer \(skype)",
                 "x-ms-client-version": csaClientVersion,
             ],
-            http: http
+            http: http, service: .csa
         )
     }
 
@@ -697,7 +747,7 @@ public enum CoreReads {
         try checkedGET(
             urlString, code: code,
             headers: ["Authentication": "skypetoken=\(skype)"],
-            http: http
+            http: http, service: .chat
         )
     }
 
@@ -781,37 +831,67 @@ public enum CoreReads {
         let svc = chatServiceURL(slots)
         let agg = chatsvcaggURL(slots)
         // Three strategies, first success wins (verbatim order); the
-        // last error propagates when all fail.
-        var lastError: Error?
-        var attempts: [(String, [String: String])] = [
-            (
-                "\(csaConversations)?view=mychats&pageSize=\(lim)",
+        // last error propagates when all fail. Every attempt URL is built
+        // from segments + query items and gated for its credential audience
+        // (P2-B01): a hostile region base or page link yields no attempt
+        // and zero requests instead of a token-bearing send.
+        let listQuery = [("view", "mychats"), ("pageSize", "\(lim)")]
+        var attempts: [(String, [String: String], CredentialedService)] = []
+        if let csa = serviceURL(
+            base: "https://teams.microsoft.com", service: .csa,
+            path: ["api", "csa", "api", "v1", "teams", "users", "ME",
+                   "conversations"],
+            query: listQuery
+        )?.absoluteString {
+            attempts.append((
+                csa,
                 [
                     "Authorization": "Bearer \(skype)",
                     "x-ms-client-version": csaClientVersion,
-                ]
-            ),
-            (
-                "\(agg)/api/v2/users/ME/conversations?view=mychats&pageSize=\(lim)",
-                ["Authentication": "skypetoken=\(skype)"]
-            ),
-            (
-                "\(svc)/v1/users/ME/conversations?view=mychats&pageSize=\(lim)",
-                ["Authentication": "skypetoken=\(skype)"]
-            ),
-        ]
+                ],
+                .csa
+            ))
+        }
+        if let a = serviceURL(
+            base: agg, service: .chat,
+            path: ["api", "v2", "users", "ME", "conversations"],
+            query: listQuery
+        )?.absoluteString {
+            attempts.append((
+                a, ["Authentication": "skypetoken=\(skype)"], .chat
+            ))
+        }
+        if let s = serviceURL(
+            base: svc, service: .chat,
+            path: ["v1", "users", "ME", "conversations"],
+            query: listQuery
+        )?.absoluteString {
+            attempts.append((
+                s, ["Authentication": "skypetoken=\(skype)"], .chat
+            ))
+        }
         if let pageLink {
-            guard isChatPageLink(pageLink) else {
+            guard isChatPageLink(pageLink),
+                  (try? CredentialedOrigin.validated(pageLink, for: .chat))
+                      != nil
+            else {
                 throw CoreCallError.failed("chats: Unexpected next-page link")
             }
-            attempts = [(pageLink, ["Authentication": "skypetoken=\(skype)"])]
+            attempts = [(
+                pageLink, ["Authentication": "skypetoken=\(skype)"], .chat
+            )]
         }
+        guard !attempts.isEmpty else {
+            throw CoreCallError.failed(
+                "chats: refusing credentialed GET (origin not allowed)")
+        }
+        var lastError: Error?
         var data = Data()
-        for (urlString, headers) in attempts {
+        for (urlString, headers, service) in attempts {
             do {
                 data = try checkedGET(
                     urlString, code: "chats",
-                    headers: headers, http: ctx.http
+                    headers: headers, http: ctx.http, service: service
                 )
                 lastError = nil
                 break
@@ -989,9 +1069,18 @@ public enum CoreReads {
 
     static func mentionActivity(profile: String, ctx: ReadContext) throws -> [MentionActivity] {
         let (skype, slots) = try skypeToken(profile: profile, code: "mentions", ctx: ctx)
+        // P2-B01: the chat id is its own segment; a breakout fails closed.
+        guard let url = serviceURL(
+            base: chatServiceURL(slots), service: .chat,
+            path: ["v1", "users", "ME", "conversations", "48:notifications",
+                   "messages"],
+            query: [("pageSize", "50")]
+        )?.absoluteString else {
+            throw CoreCallError.failed(
+                "mentions: refusing credentialed GET (origin not allowed)")
+        }
         let data = try chatGET(
-            "\(chatServiceURL(slots))/v1/users/ME/conversations/48:notifications/messages?pageSize=50",
-            code: "mentions", skype: skype, http: ctx.http)
+            url, code: "mentions", skype: skype, http: ctx.http)
         return ChatListSeed.parseMentionActivity(data)
     }
 
@@ -1003,9 +1092,19 @@ public enum CoreReads {
 
     static func activityFeed(profile: String, ctx: ReadContext) throws -> [ActivityItem] {
         let (skype, slots) = try skypeToken(profile: profile, code: "activity", ctx: ctx)
+        // P2-B01: the conversation id is its own segment; a breakout fails
+        // closed with zero requests.
+        guard let url = serviceURL(
+            base: chatServiceURL(slots), service: .chat,
+            path: ["v1", "users", "ME", "conversations",
+                   ActivityFeed.conversationID, "messages"],
+            query: [("pageSize", "50")]
+        )?.absoluteString else {
+            throw CoreCallError.failed(
+                "activity: refusing credentialed GET (origin not allowed)")
+        }
         let data = try chatGET(
-            "\(chatServiceURL(slots))/v1/users/ME/conversations/\(ActivityFeed.conversationID)/messages?pageSize=50",
-            code: "activity", skype: skype, http: ctx.http)
+            url, code: "activity", skype: skype, http: ctx.http)
         return try ActivityFeed.parse(data)
     }
 
@@ -1030,8 +1129,21 @@ public enum CoreReads {
         chatID: String, selfOID: String,
         skype: String, svc: String, ctx: ReadContext
     ) -> String? {
+        // P2-B01: the chat id is its own segment — a breakout (or a
+        // hostile region base) fails closed with zero requests.
+        guard let membersURL = serviceURL(
+            base: svc, service: .chat,
+            path: ["v1", "threads", chatID, "members"]
+        )?.absoluteString,
+            let pageURL = serviceURL(
+                base: svc, service: .chat,
+                path: ["v1", "users", "ME", "conversations", chatID,
+                       "messages"],
+                query: [("pageSize", "25")]
+            )?.absoluteString
+        else { return nil }
         guard let membersData = try? chatGET(
-            "\(svc)/v1/threads/\(chatID)/members", code: "chats",
+            membersURL, code: "chats",
             skype: skype, http: ctx.http
         ),
             let members = try? JSONDecoder().decode(
@@ -1044,7 +1156,7 @@ public enum CoreReads {
         guard mates.count == 1 else { return nil }
         let mate = mates[0].lowercased()
         guard let pageData = try? chatGET(
-            "\(svc)/v1/users/ME/conversations/\(chatID)/messages?pageSize=25",
+            pageURL,
             code: "chats", skype: skype, http: ctx.http
         ),
             let page = try? JSONDecoder().decode(

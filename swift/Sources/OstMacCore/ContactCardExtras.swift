@@ -61,14 +61,23 @@ public enum ContactExtrasReads {
     typealias Poster = @Sendable (_ url: URL, _ headers: [String: String], _ body: Data) throws
         -> ReadHTTPResponse
 
+    /// Own ephemeral session (never .shared): the schedule POST carries
+    /// the Graph Bearer, so no ambient cookies or credential storage may
+    /// ride along, and no cross-origin redirect is ever followed (P2-B02).
+    private static let posterSession: URLSession = URLSession(
+        configuration: CredentialedSession.configuration(),
+        delegate: CredentialedRedirectDelegate(services: [.graph]),
+        delegateQueue: nil)
+
     static let livePoster: Poster = { url, headers, body in
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.httpBody = body
         for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
         let request = req
+        let session = posterSession
         return try SyncBridge.run {
-            let (data, resp) = try await URLSession.shared.data(for: request)
+            let (data, resp) = try await session.data(for: request)
             return ReadHTTPResponse(status: (resp as? HTTPURLResponse)?.statusCode ?? 0, data: data)
         }
     }

@@ -61,6 +61,14 @@ final class CoreTokenBroker: TeamsJSTokenBroker {
         return ["unreachable", "error sending request", "timed out", "connection", "dns"].contains { d.contains($0) }
     }
 
+    /// An origin string the broker accepts: https with a host (the page
+    /// origin the bridge observed, including an explicit port).
+    static func isHTTPSOrigin(_ origin: String) -> Bool {
+        guard let u = URL(string: origin), u.scheme?.lowercased() == "https",
+              let h = u.host, !h.isEmpty else { return false }
+        return true
+    }
+
     /// First line, no request detail (core errors never carry tokens).
     static func userMessage(_ detail: String) -> String {
         String(detail.split(separator: "\n").first ?? "Token request failed.").prefix(200).description
@@ -77,7 +85,10 @@ final class DemoTokenBroker: TeamsJSTokenBroker {
     }
 
     func naaToken(clientID: String, scopes: String, origin: String) async -> TeamsJSTokenResult {
-        .token(Self.fakeToken, expiresIn: 3600)
+        guard CoreTokenBroker.isHTTPSOrigin(origin) else {
+            return .failure("Token request refused by host.", transient: false)
+        }
+        return .token(Self.fakeToken, expiresIn: 3600)
     }
 }
 
