@@ -115,6 +115,12 @@ public final class WhiteboardSharedStore: ObservableObject {
         do {
             let board = try await Task.blocking { try show(id) }.value.board
             guard gen == generation else { return }
+            // The tab id must be the board id: never display (or mutate)
+            // a board fetched for another identity.
+            guard board.id == id else {
+                load = .unavailable("Board identity mismatch.")
+                return
+            }
             // Permissions + snapshot degrade (nil + note); only the
             // board read itself gates the pane.
             let gotPerms = try? await Task.blocking { try perms(id) }.value.perms

@@ -39,14 +39,37 @@ enum ComposerFormat {
 
     /// `⌘B/I/U` (keyCodes 11/34/32, command-only, no shift/option).
     /// Marked text is handled by the caller (IME guard lives in the view).
+    /// Caps Lock rides along in `deviceIndependentFlagsMask`: it is
+    /// stripped so it never disables the shortcut (Shift/Option/Ctrl
+    /// still disqualify, per the shortcut guard).
     static func shortcutAction(keyCode: UInt16, modifiers: NSEvent.ModifierFlags) -> ComposerFormatAction? {
-        guard modifiers.intersection(.deviceIndependentFlagsMask) == .command else { return nil }
+        guard sanitizedModifiers(modifiers) == .command else { return nil }
         switch keyCode {
         case 11: return .bold
         case 34: return .italic
         case 32: return .underline
         default: return nil
         }
+    }
+
+    /// Layout-aware companion to the keyCode map: `charactersIgnoringModifiers`
+    /// names the physical key on any layout (uppercased under Shift/Caps Lock,
+    /// matched case-insensitively), so ⌘B stays Bold on AZERTY and friends.
+    /// Nil/empty/multi-character input falls back to the keyCode map.
+    static func shortcutAction(charactersIgnoringModifiers chars: String?,
+                               modifiers: NSEvent.ModifierFlags) -> ComposerFormatAction? {
+        guard sanitizedModifiers(modifiers) == .command else { return nil }
+        guard let c = chars?.lowercased(), c.count == 1 else { return nil }
+        switch c {
+        case "b": return .bold
+        case "i": return .italic
+        case "u": return .underline
+        default: return nil
+        }
+    }
+
+    private static func sanitizedModifiers(_ m: NSEvent.ModifierFlags) -> NSEvent.ModifierFlags {
+        m.intersection(.deviceIndependentFlagsMask).subtracting(.capsLock)
     }
 
     /// Applies `action` at `selection`, returning the new text and the
@@ -112,6 +135,19 @@ enum ComposerFormat {
     private enum LinePrefix { case bullet, numbered, quote }
 
     private static func applyLines(prefix: LinePrefix, ns: NSString, selection sel: NSRange) -> (String, NSRange) {
+        // An empty caret line starts the list right there (a list has to
+        // start somewhere); a wider blank-only selection stays a no-op.
+        if sel.length == 0 {
+            let caretLine = ns.lineRange(for: NSRange(location: sel.location, length: 0))
+            if ns.substring(with: caretLine).trimmingCharacters(in: .whitespaces).isEmpty {
+                var at = caretLine.location
+                let lineText = ns.substring(with: caretLine)
+                at += lineText.prefix(while: { $0 == " " || $0 == "\t" }).utf16.count
+                let insert = label(prefix)
+                let out = ns.replacingCharacters(in: NSRange(location: at, length: 0), with: insert)
+                return (out, NSRange(location: at + (insert as NSString).length, length: 0))
+            }
+        }
         let lineRange = ns.lineRange(for: NSRange(location: sel.location, length: sel.length))
         var lines: [(range: NSRange, text: String)] = []
         ns.enumerateSubstrings(in: lineRange, options: [.byLines, .substringNotRequired]) { _, r, _, _ in
@@ -121,7 +157,10 @@ enum ComposerFormat {
         // Only content lines vote (blank lines never block a toggle-off).
         let content = lines.filter { !$0.text.trimmingCharacters(in: .whitespaces).isEmpty }
         let allSet = !content.isEmpty && content.allSatisfy { hasPrefix($0.text, prefix) }
-        // New text per line, computed top-down (numbers run 1, 2, 3…).
+        // New text per line, computed top-down. A numbered run is always
+        // renumbered 1, 2, 3… (pre-existing numbers are re-sequenced, not
+        // skipped), so mixed selections come out consistent; bullets and
+        // quotes only fill in what is missing.
         var number = 1
         var replacement: [String?] = Array(repeating: nil, count: lines.count)
         for (idx, line) in lines.enumerated() {
@@ -129,11 +168,12 @@ enum ComposerFormat {
             if t.trimmingCharacters(in: .whitespaces).isEmpty { continue }
             if allSet {
                 replacement[idx] = stripPrefix(t, prefix)
-            } else if !hasPrefix(t, prefix) {
+            } else if !hasPrefix(t, prefix) || prefix == .numbered {
+                let body = prefix == .numbered ? stripPrefix(t, .numbered) : t
                 let n = prefix == .numbered ? "\(number). " : label(prefix)
                 number += 1
-                let indent = t.prefix(while: { $0 == " " || $0 == "\t" })
-                replacement[idx] = String(indent) + n + String(t.dropFirst(indent.count))
+                let indent = body.prefix(while: { $0 == " " || $0 == "\t" })
+                replacement[idx] = String(indent) + n + String(body.dropFirst(indent.count))
             }
         }
         // Apply bottom-up so earlier ranges stay valid.
@@ -219,9 +259,32 @@ enum ComposerFormat {
 
     // MARK: - Bounds
 
+    /// Saturating clamp: no `location + length` addition, so `NSNotFound`
+    /// and huge values collapse instead of trapping on overflow. The
+    /// result is snapped to composed-character boundaries, so a hostile
+    /// range never splits a surrogate pair (emoji) mid-code-unit.
     private static func clamped(_ r: NSRange, in ns: NSString) -> NSRange {
-        let loc = min(max(0, r.location), ns.length)
-        let end = min(max(loc, r.location + r.length), ns.length)
+        let total = ns.length
+        let loc = r.location < 0 ? 0 : min(r.location, total)
+        let len = r.length <= 0 ? 0 : min(r.length, total - loc)
+        return snapped(NSRange(location: loc, length: len), in: ns)
+    }
+
+    private static func snapped(_ r: NSRange, in ns: NSString) -> NSRange {
+        var loc = r.location
+        var end = r.location + r.length // safe: length <= total - loc
+        let total = ns.length
+        if loc > 0, loc < total,
+           isHighSurrogate(ns.character(at: loc - 1)), isLowSurrogate(ns.character(at: loc)) {
+            loc -= 1
+        }
+        if end > 0, end < total,
+           isHighSurrogate(ns.character(at: end - 1)), isLowSurrogate(ns.character(at: end)) {
+            end += 1
+        }
         return NSRange(location: loc, length: end - loc)
     }
+
+    private static func isHighSurrogate(_ c: unichar) -> Bool { c >= 0xD800 && c <= 0xDBFF }
+    private static func isLowSurrogate(_ c: unichar) -> Bool { c >= 0xDC00 && c <= 0xDFFF }
 }

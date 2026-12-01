@@ -319,12 +319,14 @@ final class ChatSection: SectionProvider, InspectorCapable {
 
     /// Demo: two unread 1:1s (one @mentioned) so captures show the
     /// unread rows Mark All as Read clears. In memory only, seeded once.
+    /// The mention seed unions (never adopts): accrued live flags
+    /// survive the first selection change.
     private func seedDemoIfNeeded(_ m: WindowModel) {
         guard m.options.demo, !demoSeeded, let app = m.app else { return }
         demoSeeded = true
         app.unread.markUnread(chatID: "demo-2")
         app.unread.markUnread(chatID: "demo-tom")
-        app.mentions.adopt(["demo-tom"])
+        app.mentions.seedDemo(["demo-tom"])
     }
 
     func selectionDidChange(_ sel: SectionSelection?, _ m: WindowModel) {

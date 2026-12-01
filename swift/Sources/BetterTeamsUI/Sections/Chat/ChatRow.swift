@@ -139,18 +139,43 @@ struct ChatRow: View {
             .accessibilityHidden(true)
     }
 
+    /// VoiceOver preview line: the same blank-vs-text rule the row draws
+    /// (never "No messages yet" where the row intentionally shows blank
+    /// while the open chat loads, fails, or already shows messages).
+    private var accessibilityPreview: String {
+        let line = previewLine
+        guard line.isEmpty, let conv else { return EmptyChatPreview.noMessages }
+        let text = EmptyChatPreview.line(open: conv.chatID == chat.id,
+                                         loading: conv.loading || !conv.didLoad,
+                                         failed: conv.error != nil, hasMessages: !conv.messages.isEmpty,
+                                         hadMessages: chat.last_message_time != nil)
+        return text.trimmingCharacters(in: .whitespaces).isEmpty ? "" : text
+    }
+
     private var accessibility: String {
-        var parts = [chat.name]
-        if let presence { parts.append(presence.availabilityTitle) }
-        if unread { parts.append("unread") }
+        Self.accessibilityLabel(name: chat.name, presence: presence?.availabilityTitle,
+                                unread: unread, mentioned: mentioned, mentionCount: mentionCount,
+                                pinned: pinned, muted: muted, snoozed: snoozed, notSent: notSent,
+                                preview: accessibilityPreview)
+    }
+
+    /// Pure row VoiceOver label (unit-tested): the mention badge carries
+    /// the UNREAD count, so it reads as unread — never as mentions —
+    /// and a blank preview stays out of the label entirely.
+    static func accessibilityLabel(name: String, presence: String?, unread: Bool, mentioned: Bool,
+                                   mentionCount: Int, pinned: Bool, muted: Bool, snoozed: Bool,
+                                   notSent: Bool, preview: String) -> String {
+        var parts = [name]
+        if let presence { parts.append(presence) }
+        if unread && !(mentioned && mentionCount > 0) { parts.append("unread") }
         if mentioned {
-            parts.append(mentionCount > 0 ? "\(mentionCount) mentions" : "mentions you")
+            parts.append(mentionCount > 0 ? "\(mentionCount) unread" : "mentions you")
         }
         if pinned { parts.append("pinned") }
         if muted { parts.append("muted") }
         if snoozed { parts.append("snoozed") }
         if notSent { parts.append("not sent") }
-        parts.append(preview)
+        if !preview.trimmingCharacters(in: .whitespaces).isEmpty { parts.append(preview) }
         return parts.joined(separator: ", ")
     }
 }

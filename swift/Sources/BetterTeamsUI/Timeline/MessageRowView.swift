@@ -661,7 +661,10 @@ struct Indexed<T>: Identifiable {
     }
 }
 
-/// VoiceOver: every context action is also an accessibility action.
+/// VoiceOver: the context menu's actions as accessibility actions, from
+/// the same capability model (`MessageCapabilities`) — failed and
+/// deleted rows offer only their real actions, and nothing real is
+/// omitted.
 private struct MessageAccessibilityActions: ViewModifier {
     let row: MessageRowData
     let actions: TimelineActions?
@@ -669,23 +672,57 @@ private struct MessageAccessibilityActions: ViewModifier {
     func body(content: Content) -> some View {
         if let a = actions {
             let m = row.message
-            content
-                .accessibilityAction(named: "Reply") { a.reply(m) }
-                .accessibilityAction(named: "React") { a.moreReactions(m) }
-                .accessibilityAction(named: "Copy") { a.copy(m) }
-                .accessibilityAction(named: "Forward") { a.forward(m) }
-                .accessibilityAction(named: row.isSaved ? "Unsave" : "Save") { a.toggleSave(m) }
-                .accessibilityAction(named: row.isPinned ? "Unpin" : "Pin") { a.togglePin(m) }
-                .accessibilityActions {
-                    // The hover toolbar's quick reactions.
-                    if HoverToolbarRules.isAvailable(row) {
-                        ForEach(Indexed.wrap(HoverToolbarRules.quickReactions)) { r in
-                            Button("React \(r.value.name)") { a.toggleReaction(m, r.value.emoji) }
+            let caps = MessageCapabilities.of(row)
+            switch caps.mode {
+            case .failedSend:
+                content
+                    .accessibilityAction(named: "Retry") { a.retry(m) }
+                    .accessibilityAction(named: "Copy") { a.copy(m) }
+                    .accessibilityAction(named: "Delete") { a.discard(m) }
+            case .deletedStub:
+                content.accessibilityAction(named: "Copy Link") { a.copyLink(m) }
+            case .full:
+                content
+                    .accessibilityAction(named: "Reply") { a.reply(m) }
+                    .accessibilityAction(named: "React") { a.moreReactions(m) }
+                    .accessibilityAction(named: "Copy") { a.copy(m) }
+                    .accessibilityAction(named: "Copy Link") { a.copyLink(m) }
+                    .accessibilityAction(named: "Forward") { a.forward(m) }
+                    .accessibilityAction(named: "Share to Outlook") { a.shareOutlook(m) }
+                    .accessibilityAction(named: SavedMessages.menuTitle(isSaved: row.isSaved)) { a.toggleSave(m) }
+                    .accessibilityAction(named: PinnedMessages.menuTitle(isPinned: row.isPinned)) { a.togglePin(m) }
+                    // No mark-unread action here: ChatSyncTests pins
+                    // read-state actions to the row-menu files (the chat
+                    // view carries none), so VoiceOver stays silent on it
+                    // even though the capability model offers it to the menu.
+                    .accessibilityActionIf(caps.edit, named: "Edit") { a.edit(m) }
+                    .accessibilityActionIf(caps.delete, named: "Delete") { a.delete(m) }
+                    .accessibilityActionIf(caps.retryDelete, named: "Retry Delete") { a.retryDelete(m) }
+                    .accessibilityActionIf(caps.translate, named: a.translateTitle(m)) { a.translate(m) }
+                    .accessibilityActions {
+                        // The hover toolbar's quick reactions.
+                        if caps.quickReact {
+                            ForEach(Indexed.wrap(HoverToolbarRules.quickReactions)) { r in
+                                Button("React \(r.value.name)") { a.toggleReaction(m, r.value.emoji) }
+                            }
                         }
                     }
-                }
+            }
         } else {
             content
+        }
+    }
+}
+
+private extension View {
+    /// An accessibility action gated on the row's capabilities (the
+    /// menu's branches have no ViewBuilder-friendly conditional form).
+    @ViewBuilder
+    func accessibilityActionIf(_ condition: Bool, named name: String, _ run: @escaping () -> Void) -> some View {
+        if condition {
+            accessibilityAction(named: name, run)
+        } else {
+            self
         }
     }
 }

@@ -1805,6 +1805,12 @@ public final class ConversationStore: ObservableObject {
         return d
     }
 
+    /// Demo-only failure injection (evidence `seed=deletefail`): ids in
+    /// this set fail their demo delete deterministically — the bubble
+    /// stays with its text and offers Retry, exactly like a refused
+    /// live delete, but no wire is ever touched.
+    public var demoFailDeleteIDs: Set<String> = []
+
     /// Delete an own bubble via core; optimistic tombstone, unmarked on
     /// failure. Demo mode tombstones locally. Unknown id is a no-op.
     /// Live mode deletes only own, editable server rows (a failed delete
@@ -1815,6 +1821,14 @@ public final class ConversationStore: ObservableObject {
     public func deleteMessage(id: String, isOneToOne: Bool = false) {
         guard messages.contains(where: { $0.id == id }) else { return }
         if isDemo {
+            if demoFailDeleteIDs.contains(id) {
+                // Deterministic demo refusal (no wire): the row takes the
+                // failed-delete form with Retry, via the same flags the
+                // live failure path sets.
+                deleteFailedIDs.insert(id)
+                error = "delete failed: demo refusal"
+                return
+            }
             if let chat = chatID, let before = messages.first(where: { $0.id == id }) {
                 deletedDraft = (chat, before.content)
             }

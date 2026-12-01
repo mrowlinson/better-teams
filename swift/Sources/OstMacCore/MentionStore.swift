@@ -163,6 +163,16 @@ public final class MentionStore: ObservableObject {
         syncDock()
     }
 
+    /// Demo seed: flags the demo chats ALONGSIDE whatever is already
+    /// flagged — a wholesale `adopt` here would wipe mentions accrued
+    /// before the first selection change. Re-seeding is a no-op.
+    public func seedDemo(_ ids: Set<String>) {
+        let next = mentionedIDs.union(ids)
+        guard next != mentionedIDs else { return }
+        mentionedIDs = next
+        syncDock()
+    }
+
     /// Adopt the activity feed's unreviewed chat mentions (chat id →
     /// newest mention time, ChatListSeed.mentionedChats) so the Mentions
     /// filter is right after launch. Seeded flags the feed no longer

@@ -124,11 +124,19 @@ public struct ChannelThreads: Equatable, Sendable {
     public var roots: [ChatMessage]
     public var replies: [String: [ChatMessage]]
 
+    /// Duplicate deliveries collapse (first sighting wins): a message
+    /// never renders twice.
     public init(_ messages: [ChatMessage]) {
-        let byID = Dictionary(messages.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        var seen: Set<String> = []
+        var unique: [ChatMessage] = []
+        unique.reserveCapacity(messages.count)
+        for m in messages where seen.insert(m.id).inserted {
+            unique.append(m)
+        }
+        let byID = Dictionary(unique.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         var roots: [ChatMessage] = []
         var replies: [String: [ChatMessage]] = [:]
-        for m in messages {
+        for m in unique {
             if let root = Self.root(of: m, in: byID), root != m.id {
                 replies[root, default: []].append(m)
             } else {
@@ -139,39 +147,75 @@ public struct ChannelThreads: Equatable, Sendable {
         self.replies = replies
     }
 
-    /// The loaded root a message belongs to (its own id for roots and
-    /// orphans). Follows parents up to 16 hops; cycles stop at the start.
+    /// The loaded root a message belongs to: its own id for roots and
+    /// orphans (a parent outside the loaded page is a visible root, not
+    /// a hole). Nil for cycles and over-depth chains — the flat
+    /// fallback: a reply is never hidden behind an intermediate row and
+    /// never filed under another reply.
     public static func root(of m: ChatMessage, in byID: [String: ChatMessage]) -> String? {
         var current = m
         var seen: Set<String> = [m.id]
-        for _ in 0..<16 {
-            guard let p = current.reply_to?.trimmingCharacters(in: .whitespaces), !p.isEmpty,
-                  let parent = byID[p], seen.insert(p).inserted
-            else { break }
+        for _ in 0..<64 {
+            guard let p = current.reply_to?.trimmingCharacters(in: .whitespaces), !p.isEmpty else {
+                return current.id
+            }
+            guard let parent = byID[p] else {
+                return current.id
+            }
+            guard seen.insert(p).inserted else {
+                return nil
+            }
             current = parent
         }
-        return current.id
+        return nil
     }
 }
 
 public extension TimelineSnapshot {
+    /// First message the read horizon does not cover: the unread
+    /// divider's anchor. Own and deleted messages never anchor it
+    /// (a pending own send is newer than everything but not unread);
+    /// unparseable rows are skipped on the time axis, unmatched ids on
+    /// the id axis (Teams decides on both, `ChatListSeed.isPast`).
+    static func firstUnreadID(in messages: [ChatMessage], horizonRaw: String?) -> String? {
+        guard let h = ChatListSeed.horizon(horizonRaw) else { return nil }
+        for m in messages {
+            guard !m.isOwn, !m.deleted else { continue }
+            let sent = TeamsTime.parseISO(m.timestamp).map { Int64(($0.timeIntervalSince1970 * 1000).rounded()) }
+            if ChatListSeed.isPast(horizon: h, messageID: Int64(m.id), sentMs: sent) { return m.id }
+        }
+        return nil
+    }
+
     /// Scoped rows: chats use `items(messages:)`; Posts and Thread group
-    /// channel messages by `reply_to`.
+    /// channel messages by `reply_to`. The unread divider rides along
+    /// wherever its anchor is a visible row (in Posts, an unread reply
+    /// anchors its root post).
     static func items(
         messages: [ChatMessage], failed: Set<String>, scope: TimelineScope,
         dayKey: (String) -> String = { MessageRender.dayKey($0) },
-        dayLabel: (String) -> String = { MessageRender.dayLabel($0) }
+        dayLabel: (String) -> String = { MessageRender.dayLabel($0) },
+        firstUnreadID: String? = nil
     ) -> [TimelineItem] {
         switch scope {
         case .conversation:
-            return items(messages: messages, failed: failed, dayKey: dayKey, dayLabel: dayLabel)
+            return items(messages: messages, failed: failed, firstUnreadID: firstUnreadID,
+                         dayKey: dayKey, dayLabel: dayLabel)
         case .thread(let rootID):
             let t = ChannelThreads(messages)
             guard let root = t.roots.first(where: { $0.id == rootID }) else { return [] }
             return items(messages: [root] + (t.replies[rootID] ?? []), failed: failed,
-                         dayKey: dayKey, dayLabel: dayLabel)
+                         firstUnreadID: firstUnreadID, dayKey: dayKey, dayLabel: dayLabel)
         case .posts:
             let t = ChannelThreads(messages)
+            // The divider anchors the unread row's root post.
+            let dividerBefore: String? = {
+                guard let u = firstUnreadID else { return nil }
+                if t.roots.contains(where: { $0.id == u }) { return u }
+                let byID = Dictionary(messages.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+                if let m = byID[u] { return ChannelThreads.root(of: m, in: byID) }
+                return nil
+            }()
             var out: [TimelineItem] = []
             var lastDay: String?
             for m in t.roots {
@@ -180,6 +224,7 @@ public extension TimelineSnapshot {
                     out.append(.daySeparator(key: day, label: dayLabel(day)))
                     lastDay = day
                 }
+                if m.id == dividerBefore { out.append(.newMessagesDivider) }
                 // Every post shows its author (posts never merge headers).
                 out.append(.message(id: m.id, revision: revision(m, failed: failed.contains(m.id), header: true),
                                     showsHeader: true))

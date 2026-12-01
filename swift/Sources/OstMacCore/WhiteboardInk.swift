@@ -21,13 +21,17 @@ public struct WhiteboardStroke: Equatable, Sendable {
     public var red: Double
     public var green: Double
     public var blue: Double
+    /// Opacity (the sketch round-trips the picker's alpha).
+    public var alpha: Double = 1
     public var width: CGFloat
 
-    public init(points: [CGPoint], red: Double, green: Double, blue: Double, width: CGFloat) {
+    public init(points: [CGPoint], red: Double, green: Double, blue: Double, alpha: Double = 1,
+                width: CGFloat) {
         self.points = Array(points.prefix(Self.maxPoints))
         self.red = red
         self.green = green
         self.blue = blue
+        self.alpha = alpha
         self.width = width
     }
 
@@ -76,7 +80,7 @@ public final class WhiteboardInkStore: ObservableObject {
         // covers strokes built before the cap existed).
         let capped = WhiteboardStroke(
             points: stroke.points, red: stroke.red, green: stroke.green,
-            blue: stroke.blue, width: stroke.width)
+            blue: stroke.blue, alpha: stroke.alpha, width: stroke.width)
         var list = boards[board] ?? []
         list.append(capped)
         boards[board] = Array(list.suffix(Self.maxStrokes))

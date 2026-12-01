@@ -12,49 +12,97 @@ import OstMacCore
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// Capability model shared by the context menu and the VoiceOver
+/// actions: both surfaces offer exactly what the row's state allows,
+/// from one source, so they can never diverge again. Pure and
+/// unit-tested.
+struct MessageCapabilities: Equatable {
+    /// Which branch the row takes (failed sends and deleted stubs
+    /// offer their small sets; everything else is the full set).
+    enum Mode: Equatable { case failedSend, deletedStub, full }
+
+    var mode: Mode
+    // Full-mode actions (all true unless noted):
+    var retryDelete = false
+    var react = false
+    var quickReact = false
+    var reply = false
+    var forward = false
+    var shareOutlook = false
+    var copy = false
+    var copyLink = false
+    var save = false
+    var pin = false
+    var translate = false
+    var markUnread = false
+    var edit = false
+    var delete = false
+
+    static func of(_ row: MessageRowData) -> MessageCapabilities {
+        let m = row.message
+        if row.send == .failed { return MessageCapabilities(mode: .failedSend) }
+        if m.deleted, !row.deleteFailed { return MessageCapabilities(mode: .deletedStub) }
+        // A delete the server did not confirm restores the message: it
+        // keeps every normal action, with Retry Delete on top.
+        return MessageCapabilities(
+            mode: .full,
+            retryDelete: row.deleteFailed,
+            react: true,
+            quickReact: HoverToolbarRules.isAvailable(row),
+            reply: true, forward: true, shareOutlook: true, copy: true, copyLink: true,
+            save: true, pin: true,
+            translate: MessageTranslation.isEligible(m),
+            markUnread: true,
+            edit: m.isOwn && row.send == .none,
+            delete: m.isOwn && row.send == .none)
+    }
+}
+
 struct MessageContextMenu: View {
     let row: MessageRowData
     let actions: TimelineActions
 
     var body: some View {
         let m = row.message
-        if row.send == .failed {
+        let caps = MessageCapabilities.of(row)
+        switch caps.mode {
+        case .failedSend:
             Button("Retry") { actions.retry(m) }
             Button("Copy") { actions.copy(m) }
             Divider()
             Button("Delete", role: .destructive) { actions.discard(m) }
-        } else if m.deleted && !row.deleteFailed {
+        case .deletedStub:
             Button("Copy Link") { actions.copyLink(m) }
-        } else {
-            // A delete the server did not confirm restores the message: it
-            // keeps every normal action, with Retry Delete on top.
-            if row.deleteFailed {
+        case .full:
+            if caps.retryDelete {
                 Button("Retry Delete") { actions.retryDelete(m) }
                 Divider()
             }
-            Menu("React") {
-                ForEach(Indexed.wrap(ConversationStore.reactionEmojis)) { e in
-                    Button(e.value) { actions.react(m, e.value) }
+            if caps.react {
+                Menu("React") {
+                    ForEach(Indexed.wrap(ConversationStore.reactionEmojis)) { e in
+                        Button(e.value) { actions.react(m, e.value) }
+                    }
+                    Divider()
+                    Button("More…") { actions.moreReactions(m) }
                 }
-                Divider()
-                Button("More…") { actions.moreReactions(m) }
             }
-            Button("Reply") { actions.reply(m) }
-            Button("Forward…") { actions.forward(m) }
-            Button("Share to Outlook…") { actions.shareOutlook(m) }
-            Button("Copy") { actions.copy(m) }
-            Button("Copy Link") { actions.copyLink(m) }
+            if caps.reply { Button("Reply") { actions.reply(m) } }
+            if caps.forward { Button("Forward…") { actions.forward(m) } }
+            if caps.shareOutlook { Button("Share to Outlook…") { actions.shareOutlook(m) } }
+            if caps.copy { Button("Copy") { actions.copy(m) } }
+            if caps.copyLink { Button("Copy Link") { actions.copyLink(m) } }
             Divider()
-            Button(SavedMessages.menuTitle(isSaved: row.isSaved)) { actions.toggleSave(m) }
-            Button(PinnedMessages.menuTitle(isPinned: row.isPinned)) { actions.togglePin(m) }
-            if MessageTranslation.isEligible(m) {
+            if caps.save { Button(SavedMessages.menuTitle(isSaved: row.isSaved)) { actions.toggleSave(m) } }
+            if caps.pin { Button(PinnedMessages.menuTitle(isPinned: row.isPinned)) { actions.togglePin(m) } }
+            if caps.translate {
                 Button(actions.translateTitle(m)) { actions.translate(m) }
             }
-            Button("Mark as Unread") { actions.markUnread(from: m) }
-            if m.isOwn && row.send == .none {
+            if caps.markUnread { Button("Mark as Unread") { actions.markUnread(from: m) } }
+            if caps.edit || caps.delete {
                 Divider()
-                Button("Edit") { actions.edit(m) }
-                Button("Delete…", role: .destructive) { actions.delete(m) }
+                if caps.edit { Button("Edit") { actions.edit(m) } }
+                if caps.delete { Button("Delete…", role: .destructive) { actions.delete(m) } }
             }
         }
     }

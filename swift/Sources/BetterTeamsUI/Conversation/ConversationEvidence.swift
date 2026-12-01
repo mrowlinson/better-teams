@@ -198,13 +198,11 @@ enum ConversationEvidence {
             }
         }
         if seeds.contains("deletefail"), let target = own.last {
-            // Demo has no server to refuse the delete: run the real path
-            // (the demo ids are not live, so the wire throws and the row
-            // takes the failed-delete form with Retry, via the same catch
-            // as a live refusal). Next turn, like `delete` above.
-            DispatchQueue.main.async {
-                conv.deleteMessage(id: target.id, isOneToOne: false)
-            }
+            // Deterministic demo refusal (no wire, no turn delay): demo
+            // deletes tombstone locally and never touch the transport, so
+            // a refused delete is injected as a fake instead.
+            conv.demoFailDeleteIDs.insert(target.id)
+            conv.deleteMessage(id: target.id, isOneToOne: false)
         }
     }
 

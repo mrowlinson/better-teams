@@ -56,22 +56,33 @@ struct WhiteboardSketchView: View {
     }
 
     private var canvas: some View {
-        Canvas { context, _ in
-            for s in strokes { context.stroke(path(s.points), with: .color(color(s)), lineWidth: max(1, s.width)) }
-            if !current.isEmpty {
-                context.stroke(path(current), with: .color(color), lineWidth: max(1, width))
+        ZStack {
+            // Completed strokes draw once per stroke-list change; the
+            // parent re-renders on every pointer movement, but the
+            // Equatable child below skips those.
+            FinishedInk(strokes: strokes)
+            Canvas { context, _ in
+                if !current.isEmpty {
+                    context.stroke(Self.path(current), with: .color(color), lineWidth: max(1, width))
+                }
             }
         }
         .gesture(
             DragGesture(minimumDistance: 1)
                 .onChanged { current.append($0.location) }
                 .onEnded { _ in
-                    ink.add(WhiteboardStroke(points: current, red: ns(color).redComponent,
-                                             green: ns(color).greenComponent, blue: ns(color).blueComponent,
-                                             width: width), to: boardID)
+                    // One sRGB conversion per committed stroke (never per
+                    // move): NSColor(c) inherits the working space, and
+                    // bare .redComponent traps off-RGB. Alpha survives.
+                    let rgba = Self.srgbComponents(of: NSColor(color)) ?? (0, 0, 0, 1)
+                    ink.add(WhiteboardStroke(points: current, red: rgba.r, green: rgba.g,
+                                             blue: rgba.b, alpha: rgba.a, width: width), to: boardID)
                     current = []
                 }
         )
+        // A stroke in progress belongs to its board: switching tabs
+        // drops it instead of filing it under the next board.
+        .onChange(of: boardID) { current = [] }
     }
 
     private var controls: some View {
@@ -91,7 +102,7 @@ struct WhiteboardSketchView: View {
         .controlSize(.small)
     }
 
-    private func path(_ points: [CGPoint]) -> Path {
+    static func path(_ points: [CGPoint]) -> Path {
         var p = Path()
         guard let first = points.first else { return p }
         p.move(to: first)
@@ -99,9 +110,35 @@ struct WhiteboardSketchView: View {
         return p
     }
 
-    private func color(_ s: WhiteboardStroke) -> Color {
-        Color(red: s.red, green: s.green, blue: s.blue)
+    static func inkColor(_ s: WhiteboardStroke) -> Color {
+        Color(red: s.red, green: s.green, blue: s.blue).opacity(s.alpha)
     }
 
-    private func ns(_ c: Color) -> NSColor { NSColor(c) }
+    /// One sRGB conversion (never per move, never off-RGB): nil for
+    /// unconvertible (pattern) colors.
+    static func srgbComponents(of color: NSColor) -> (r: Double, g: Double, b: Double, a: Double)? {
+        guard let c = color.usingColorSpace(.sRGB) else { return nil }
+        return (Double(c.redComponent), Double(c.greenComponent), Double(c.blueComponent), Double(c.alphaComponent))
+    }
+}
+
+/// Completed strokes, cached: Equatable on the stroke list, so the body
+/// (and every Path in it) rebuilds only when strokes change — never on
+/// the parent's per-pointer-movement re-renders.
+private struct FinishedInk: View, Equatable {
+    let strokes: [WhiteboardStroke]
+
+    static func == (lhs: FinishedInk, rhs: FinishedInk) -> Bool {
+        lhs.strokes == rhs.strokes
+    }
+
+    var body: some View {
+        Canvas { context, _ in
+            for s in strokes {
+                context.stroke(WhiteboardSketchView.path(s.points),
+                               with: .color(WhiteboardSketchView.inkColor(s)),
+                               lineWidth: max(1, s.width))
+            }
+        }
+    }
 }

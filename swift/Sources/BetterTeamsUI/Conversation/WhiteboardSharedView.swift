@@ -38,8 +38,11 @@ struct WhiteboardSharedSection: View {
                         showingCreate = true
                     }
                 case .loaded(let board):
+                    // Mutations target the SHOWN board's id, not the tab's:
+                    // after a create the pane owns a new board, and a
+                    // reused tab must never act on a stale one.
                     WhiteboardLoadedBoard(
-                        boardID: boardID, demo: demo, shared: shared, board: board)
+                        boardID: board.board.id, demo: demo, shared: shared, board: board)
                 }
             }
             .padding(.top, 4)
@@ -48,7 +51,7 @@ struct WhiteboardSharedSection: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .task { await shared.load(boardID: boardID, demo: demo) }
+        .task(id: boardID) { await shared.load(boardID: boardID, demo: demo) }
         .sheet(isPresented: $showingCreate) {
             WhiteboardCreateSheet { title in
                 Task { await shared.create(title: title, demo: demo) }
@@ -144,18 +147,35 @@ struct WhiteboardLoadedBoard: View {
         }
     }
 
+    /// A share link is an http(s) URL with a host: anything else (and
+    /// the old `about:blank` fallback) never becomes a tappable link.
+    static func validatedShareURL(_ link: String) -> URL? {
+        guard let url = URL(string: link),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "https" || scheme == "http",
+              url.host != nil
+        else { return nil }
+        return url
+    }
+
     @ViewBuilder
     private var shareRow: some View {
         if let link = board.share?.shareURI, !link.isEmpty {
             HStack(spacing: 12) {
-                Link("Open share link", destination: URL(string: link) ?? URL(string: "about:blank")!)
-                    .font(.callout)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                Spacer(minLength: 0)
-                Button("Copy", systemImage: "doc.on.doc") {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(link, forType: .string)
+                if let url = Self.validatedShareURL(link) {
+                    Link("Open share link", destination: url)
+                        .font(.callout)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer(minLength: 0)
+                    Button("Copy", systemImage: "doc.on.doc") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(link, forType: .string)
+                    }
+                } else {
+                    Text("The share link is invalid.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
                 }
             }
             .controlSize(.small)

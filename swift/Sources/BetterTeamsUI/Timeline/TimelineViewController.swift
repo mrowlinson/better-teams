@@ -179,6 +179,31 @@ final class TimelineViewController: NSViewController, NSTableViewDataSource, NST
     /// above them is added to row 0's height, and the scroll view gets
     /// no insets, so nothing scrolls and no scroller shows.
     private var topSlack: CGFloat = 0
+    /// Which item holds the slack (row 0 at the time): re-notifying all
+    /// heights is only needed when the slack or its holder changes.
+    private var slackRowID: String?
+    /// Coalesced side-store refresh in flight (receipts, translation,
+    /// pins, saves, files): one refresh per burst, not one per ping.
+    private var sideRefreshPending = false
+    /// Incremental aggregate height: the summed row heights, recomputed
+    /// only when the items or their measured heights change.
+    private var naturalHeight: CGFloat = 0
+    private var heightDirty = true
+    /// Cheap side-store inputs per row (everything rowsWithState reads
+    /// besides the message itself). A side refresh rebuilds only rows
+    /// whose key changed; content/triggers still force full rebuilds.
+    private var rowKeys: [String: RowSideKey] = [:]
+    /// File-chip generation: chip resolution re-runs when the shared
+    /// index mutates, never on unrelated pings.
+    private var docGen = 0
+    /// Prefetched content revisions (prefetch-once per revision: receipt
+    /// bursts never re-walk history).
+    private var prefetchRevs: [String: Int] = [:]
+    /// Perf-guard counters (tests only): full apply passes and rebuilt rows.
+    var applyCount = 0
+    var rowBuildCount = 0
+    /// Test seam: laid-out row count without exposing the rows.
+    var itemCount: Int { items.count }
     private static let overflowInsets = NSEdgeInsets(top: 4, left: 0, bottom: 8, right: 0)
     private static let fitBottomGap: CGFloat = 8
 
@@ -305,7 +330,7 @@ final class TimelineViewController: NSViewController, NSTableViewDataSource, NST
             .receive(on: DispatchQueue.main)
             .sink { [weak self] in
                 guard let self else { return }
-                self.apply(messages: self.conv.messages)
+                self.requestSideRefresh()
             }
             .store(in: &cancellables)
         NotificationCenter.default.publisher(for: NSView.boundsDidChangeNotification, object: scroll.contentView)
@@ -378,6 +403,19 @@ final class TimelineViewController: NSViewController, NSTableViewDataSource, NST
     override func viewDidAppear() {
         super.viewDidAppear()
         retryPendingReaction()
+    }
+
+    /// Coalesces a burst of side-store pings (receipts, translation,
+    /// pins, saves, files) into one refresh on the next turn. A receipt
+    /// burst no longer rebuilds the timeline once per receipt.
+    private func requestSideRefresh() {
+        guard !sideRefreshPending else { return }
+        sideRefreshPending = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.sideRefreshPending = false
+            self.apply(messages: self.conv.messages, reuseRows: true)
+        }
     }
 
     // MARK: reaction picker + marked row
@@ -530,20 +568,56 @@ final class TimelineViewController: NSViewController, NSTableViewDataSource, NST
 
     private var ownName: String? { conv.ownDisplayName }
 
-    private func apply(messages: [ChatMessage]) {
+    private func apply(messages: [ChatMessage], reuseRows: Bool = false) {
+        applyCount += 1
         let newChat = conv.chatID
         messagesByID = Dictionary(messages.map { ($0.id, $0) }, uniquingKeysWith: { _, b in b })
-        services?.media.prefetch(messages)
-        let next = rowsWithState(TimelineSnapshot.items(messages: messages, failed: failed, scope: scope),
-                               messages: messages)
-        guard isViewLoaded else { items = next; return }
+        // The unread divider anchors the first message past the list's
+        // read horizon (nothing past it: no divider).
+        let horizonRaw = newChat.flatMap { model?.graph.chats.chat(id: $0)?.read_horizon }
+        let cheap = TimelineSnapshot.items(messages: messages, failed: failed, scope: scope,
+                                           firstUnreadID: TimelineSnapshot.firstUnreadID(in: messages,
+                                                                                         horizonRaw: horizonRaw))
+        // Hidden timelines run the same pass — coalescing plus the
+        // affected-IDs reuse below keep bursts cheap without ever
+        // leaving rows, table and geometry inconsistent with each other.
+        guard isViewLoaded else {
+            items = cheap
+            return
+        }
+        // A conversation switch drops per-chat caches (keys, prefetch
+        // generations) so the new chat never reuses the old one's rows.
+        let chatChanged = newChat != chatID
+        if chatChanged {
+            rowKeys = [:]
+            prefetchRevs = [:]
+        }
+        // Transient state belongs to the old conversation: a pending
+        // jump, keyboard pin, or marked row must not fire in the new one.
+        // A first open (no old chat) keeps its pre-load jump.
+        if chatChanged, chatID != nil {
+            pendingJump = nil
+            pendingKeyboardID = nil
+            alertTargetID = nil
+            reactionTargetID = nil
+            if let pop = reactionPopover {
+                reactionPopover = nil
+                pop.close()
+            }
+        }
+        prefetchUnseen(messages: messages, cheap: cheap)
+        let oldRevisions = Dictionary(items.map { ($0.id, $0.revision) }, uniquingKeysWith: { a, _ in a })
+        let next = rowsWithState(cheap, messages: messages, reuseRows: reuseRows && !chatChanged,
+                                 oldRevisions: oldRevisions)
         ensureWidth()
-        if newChat != chatID || items.isEmpty {
+        if chatChanged || items.isEmpty {
             chatID = newChat
             highlightID = nil
             pinnedToBottom = true
             newWhileAway = 0
+            updateJumpButton()
             items = next
+            heightDirty = true
             premeasure(next)
             table.reloadData()
             scrollToBottom()
@@ -555,14 +629,20 @@ final class TimelineViewController: NSViewController, NSTableViewDataSource, NST
         }
         let anchor = updateAnchor()
         let oldItems = items
-        if !pinnedToBottom, let last = next.last?.messageID, last != oldItems.last?.messageID {
-            newWhileAway += 1
-            updateJumpButton()
+        // The jump strip counts appended messages, not last-item changes:
+        // a batch of ten counts ten (not one), and posts ending in a
+        // thread-summary row still count their messages.
+        if !pinnedToBottom {
+            let arrived = Self.arrivedMessageIDs(next: next, old: oldItems)
+            if !arrived.isEmpty {
+                newWhileAway += arrived.count
+                updateJumpButton()
+            }
         }
         let diff = next.map(\.id).difference(from: oldItems.map(\.id))
-        let oldRevisions = Dictionary(oldItems.map { ($0.id, $0.revision) }, uniquingKeysWith: { a, _ in a })
         premeasure(next)
         items = next
+        heightDirty = true
         if !diff.isEmpty {
             table.beginUpdates()
             for change in diff {
@@ -601,16 +681,72 @@ final class TimelineViewController: NSViewController, NSTableViewDataSource, NST
         if docChatID != chat {
             docChatID = chat
             docIndex = [:]
+            docGen += 1
         }
         var added = false
         for (id, f) in InlineDocs.index(files: files) where docIndex[id] != f {
             docIndex[id] = f
             added = true
         }
+        if added { docGen += 1 }
         return added
     }
 
-    private func rowsWithState(_ list: [TimelineItem], messages: [ChatMessage]) -> [TimelineItem] {
+    /// Cheap side-store inputs for one row: everything rowsWithState
+    /// reads besides the message itself. Equal keys mean the cached
+    /// MessageRowData is still current, so a coalesced side refresh
+    /// rebuilds only the rows whose inputs changed (affected IDs only).
+    private struct RowSideKey: Equatable {
+        var rev: Int
+        var send: SendState
+        var deleteFailed: Bool
+        var pinned: Bool
+        var saved: Bool
+        var translation: TranslatedEntry?
+        var receipt: ReceiptDisplay
+        var docs: [InlineDoc]
+        var poll: String?
+        /// A quote re-renders when the quoted message does.
+        var parentRev: Int?
+        /// File chips re-resolve when the shared index mutates.
+        var docGen: Int
+    }
+
+    /// The card vote/error lines folded into the row revision (one
+    /// computation shared by the reuse key and the rebuild).
+    private static func pollState(for m: ChatMessage, id: String) -> String? {
+        let content = MessageRender.bubbleText(for: m)
+        guard PollInfo.isFallbackText(content) || PollRegistry.poll(messageID: id) != nil,
+              let poll = PollRegistry.resolve(messageID: id, content: content, raw: m.raw)
+        else { return nil }
+        let mine = PollRegistry.myVote(messageID: id).sorted().joined(separator: ",")
+        let counts = (PollRegistry.tally(messageID: id) ?? [])
+            .map { "\($0.option.id)=\($0.votes)" }.joined(separator: ",")
+        let voters = PollRegistry.ballotCount(messageID: id)
+        return "\(poll.question)|\(poll.options.map(\.text).joined(separator: "|"))"
+            + "|\(poll.allowMultiple)|\(poll.closed)|\(mine)|\(counts)|\(voters)"
+    }
+
+    /// Prefetches only unseen content revisions: receipt bursts never
+    /// re-walk history (an edited message re-prefetches on its new
+    /// revision; unknown revisions always fetch).
+    private func prefetchUnseen(messages: [ChatMessage], cheap: [TimelineItem]) {
+        guard let media = services?.media else { return }
+        var revs: [String: Int] = [:]
+        revs.reserveCapacity(cheap.count)
+        for item in cheap {
+            if case .message(let id, let rev, _) = item { revs[id] = rev }
+        }
+        let fresh = messages.filter { m in revs[m.id].map { prefetchRevs[m.id] != $0 } ?? true }
+        guard !fresh.isEmpty else { return }
+        media.prefetch(fresh)
+        for m in fresh {
+            if let r = revs[m.id] { prefetchRevs[m.id] = r }
+        }
+    }
+
+    private func rowsWithState(_ list: [TimelineItem], messages: [ChatMessage],
+                               reuseRows: Bool, oldRevisions: [String: Int]) -> [TimelineItem] {
         let chat = conv.chatID
         let docs = docChatID == chat ? docIndex : [:]
         // "Seen by" is a chat receipt: channel posts and threads have none.
@@ -634,43 +770,61 @@ final class TimelineViewController: NSViewController, NSTableViewDataSource, NST
         }
         let pins = model?.graph.pinnedMessages
         let saves = model?.graph.savedMessages
+        var revs: [String: Int] = [:]
+        revs.reserveCapacity(list.count)
+        for item in list {
+            if case .message(let id, let rev, _) = item { revs[id] = rev }
+        }
         var data: [String: MessageRowData] = [:]
+        data.reserveCapacity(list.count)
+        var keys: [String: RowSideKey] = [:]
+        keys.reserveCapacity(list.count)
         var unmatched: [String] = []
         let out = list.map { item -> TimelineItem in
             guard case .message(let id, let rev, let header) = item, let m = messagesByID[id] else { return item }
-            // Polls lane: fold the card's vote state into the revision
-            // so voting re-measures the row (the results/error lines
-            // change its height).
-            let pollState: String? = {
-                let content = MessageRender.bubbleText(for: m)
-                guard PollInfo.isFallbackText(content) || PollRegistry.poll(messageID: id) != nil,
-                      let poll = PollRegistry.resolve(messageID: id, content: content, raw: m.raw)
-                else { return nil }
-                let mine = PollRegistry.myVote(messageID: id).sorted().joined(separator: ",")
-                let counts = (PollRegistry.tally(messageID: id) ?? [])
-                    .map { "\($0.option.id)=\($0.votes)" }.joined(separator: ",")
-                let voters = PollRegistry.ballotCount(messageID: id)
-                return "\(poll.question)|\(poll.options.map(\.text).joined(separator: "|"))"
-                    + "|\(poll.allowMultiple)|\(poll.closed)|\(mine)|\(counts)|\(voters)"
-            }()
+            let send = SendState.of(m, failed: failed)
+            let delF = deleteFailed.contains(id)
+            let pin = pins?.isPinned(chatID: chat, messageID: id) ?? false
+            let sav = saves?.isSaved(chatID: chat, messageID: id) ?? false
+            let entry = services?.translation.entry(for: id)
+            let rcpt: ReceiptDisplay = id == receiptTarget ? receipt : .none
+            let poll = Self.pollState(for: m, id: id)
             let refs = InlineDocs.refs(fromRaw: m.raw)
             let chips = refs.isEmpty || docs.isEmpty ? [] : InlineDocs.resolve(refs: refs, filesByAttachmentID: docs)
-            if chips.count < min(refs.count, InlineDocs.maxRows), !failed.contains(id) { unmatched.append(id) }
-            let row = MessageRowData(
-                message: m, showsHeader: header, send: SendState.of(m, failed: failed),
-                quote: TimelineSnapshot.showsQuote(m, scope: scope) ? TimelineRowState.quote(for: m, in: messagesByID) : nil,
-                receipt: id == receiptTarget ? receipt : .none,
-                translation: services?.translation.entry(for: id),
-                isPinned: pins?.isPinned(chatID: chat, messageID: id) ?? false,
-                isSaved: saves?.isSaved(chatID: chat, messageID: id) ?? false,
-                ownName: ownName, chatID: chat,
-                bubble: RowBubble.of(m, scope: scope),
-                docs: chips, deleteFailed: deleteFailed.contains(id),
-                pollState: pollState)
+            let key = RowSideKey(rev: rev, send: send, deleteFailed: delF, pinned: pin, saved: sav,
+                                 translation: entry, receipt: rcpt, docs: chips, poll: poll,
+                                 parentRev: m.reply_to.flatMap { revs[$0] }, docGen: docGen)
+            let row: MessageRowData
+            let combined: Int
+            // `oldRevisions` is keyed by item id (`msg:<id>`), while rows
+            // are keyed by message id — look the old revision up by the
+            // item's own id.
+            if reuseRows, let old = rowData[id], let oldRev = oldRevisions[item.id], rowKeys[id] == key {
+                row = old
+                combined = oldRev
+            } else {
+                // Polls lane: fold the card's vote state into the revision
+                // so voting re-measures the row (the results/error lines
+                // change its height).
+                rowBuildCount += 1
+                row = MessageRowData(
+                    message: m, showsHeader: header, send: send,
+                    quote: TimelineSnapshot.showsQuote(m, scope: scope) ? TimelineRowState.quote(for: m, in: messagesByID) : nil,
+                    receipt: rcpt, translation: entry,
+                    isPinned: pin, isSaved: sav,
+                    ownName: ownName, chatID: chat,
+                    bubble: RowBubble.of(m, scope: scope),
+                    docs: chips, deleteFailed: delF,
+                    pollState: poll)
+                combined = TimelineRowState.combine(rev, row.extraRevision)
+            }
             data[id] = row
-            return .message(id: id, revision: TimelineRowState.combine(rev, row.extraRevision), showsHeader: header)
+            keys[id] = key
+            if chips.count < min(refs.count, InlineDocs.maxRows), !failed.contains(id) { unmatched.append(id) }
+            return .message(id: id, revision: combined, showsHeader: header)
         }
         rowData = data
+        rowKeys = keys
         lookUpAttachments(unmatched)
         return out
     }
@@ -733,6 +887,7 @@ final class TimelineViewController: NSViewController, NSTableViewDataSource, NST
             let anchor = updateAnchor()
             measureWidth = w
             heights.retain(width: w, scale: scale, density: densityKey)
+            heightDirty = true
             table.noteHeightOfRows(withIndexesChanged: IndexSet(integersIn: 0..<items.count))
             // Rows already on screen lay out again at the settled width
             // (same content, so nothing flashes).
@@ -774,11 +929,30 @@ final class TimelineViewController: NSViewController, NSTableViewDataSource, NST
     private var lastDensity: MessageDensity = .comfortable
 
     /// A new scope (another thread) rebuilds like a new chat (P2c).
+    /// Row keys are scope-sensitive (quotes, bubbles), so they reset.
+    /// Pending transient state (jump, keyboard pin) belongs to the old
+    /// scope and never fires in the new one.
     func setScope(_ s: TimelineScope) {
         guard s != scope else { return }
         scope = s
         items = []
+        rowKeys = [:]
+        pendingJump = nil
+        pendingKeyboardID = nil
         apply(messages: conv.messages)
+    }
+
+    /// New message ids in `next` not present in `old`, each counted once
+    /// (duplicate deliveries never inflate the count): the jump strip
+    /// counts appended messages, not changes to the last item.
+    nonisolated static func arrivedMessageIDs(next: [TimelineItem], old: [TimelineItem]) -> [String] {
+        var seen = Set(old.compactMap(\.messageID))
+        var out: [String] = []
+        for item in next {
+            guard let id = item.messageID, seen.insert(id).inserted else { continue }
+            out.append(id)
+        }
+        return out
     }
 
     /// Text size changed (View ▸ Zoom): re-measure every row once.
@@ -788,6 +962,7 @@ final class TimelineViewController: NSViewController, NSTableViewDataSource, NST
         guard isViewLoaded, !items.isEmpty else { return }
         let anchor = updateAnchor()
         heights.retain(width: measureWidth, scale: s, density: densityKey)
+        heightDirty = true
         table.noteHeightOfRows(withIndexesChanged: IndexSet(integersIn: 0..<items.count))
         restore(anchor)
     }
@@ -799,6 +974,7 @@ final class TimelineViewController: NSViewController, NSTableViewDataSource, NST
         guard isViewLoaded, !items.isEmpty else { return }
         let anchor = updateAnchor()
         heights.retain(width: measureWidth, scale: scale, density: d == .compact ? 1 : 0)
+        heightDirty = true
         table.noteHeightOfRows(withIndexesChanged: IndexSet(integersIn: 0..<items.count))
         restore(anchor)
     }
@@ -863,11 +1039,16 @@ final class TimelineViewController: NSViewController, NSTableViewDataSource, NST
     /// Bottom-anchors a thread shorter than the viewport: row 0 takes
     /// the slack and the scroll view drops its insets (nothing to
     /// scroll, no scroller). A thread that overflows gets the normal
-    /// insets and no slack. Idempotent; heights come from the cache.
+    /// insets and no slack. Idempotent; heights come from the cache,
+    /// summed once per content change (not once per call).
     private func fitShortThread() {
         let clipH = scroll.contentView.frame.height
         guard clipH > 0 else { return }
-        let natural = items.reduce(CGFloat(0)) { $0 + height(of: $1) }
+        if heightDirty {
+            naturalHeight = items.reduce(CGFloat(0)) { $0 + height(of: $1) }
+            heightDirty = false
+        }
+        let natural = naturalHeight
         let pad = Self.overflowInsets.top + Self.overflowInsets.bottom
         let fits = !items.isEmpty && natural + pad <= clipH
         // A thread reads from its root down: it heads the pane (§6.3),
@@ -880,8 +1061,11 @@ final class TimelineViewController: NSViewController, NSTableViewDataSource, NST
         if scroll.hasVerticalScroller == fits { scroll.hasVerticalScroller = !fits }
         let old = topSlack
         topSlack = slack
-        // Any row may have held the slack before an insert shifted it.
-        if old != slack || old > 0, !items.isEmpty {
+        // Re-notify only when the slack moved or a shift moved it to a
+        // new row 0 (same slack, same holder: nothing to tell the table).
+        let firstID = items.first?.id
+        if old != slack || (slack > 0 && slackRowID != firstID), !items.isEmpty {
+            slackRowID = slack > 0 ? firstID : nil
             table.noteHeightOfRows(withIndexesChanged: IndexSet(integersIn: 0..<items.count))
             let visible = table.rows(in: scroll.contentView.bounds)
             for i in visible.location..<(visible.location + visible.length) {

@@ -241,6 +241,75 @@ struct ReactionPicker: View {
     }
 }
 
+/// One GIF search generation (R12, hardened): only the owning request
+/// settles `searching`, so a stale response can neither stick the
+/// spinner nor land obsolete results (A→B→A keeps B until the new A
+/// arrives). Superseded requests cancel. Network failures surface as
+/// an error, distinct from genuine no-hits.
+@MainActor
+final class GifSearchSession: ObservableObject {
+    @Published private(set) var results: [KlipyGIF] = []
+    @Published private(set) var searching = false
+    @Published private(set) var error: String?
+    /// The query whose results are showing (submit picks when it
+    /// matches the field).
+    @Published private(set) var landedQuery = ""
+    private var generation = 0
+    private var task: Task<Void, Never>?
+
+    /// The fetch (`run`) is injected so tests drive generations
+    /// deterministically; production passes the services search.
+    func search(query: String, run: @escaping @MainActor (String) async -> Result<[KlipyGIF], Error>) {
+        generation += 1
+        let gen = generation
+        task?.cancel()
+        task = nil
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else {
+            results = []
+            landedQuery = ""
+            error = nil
+            searching = false
+            return
+        }
+        searching = true
+        error = nil
+        task = Task { @MainActor [weak self] in
+            let outcome = await run(q)
+            guard let self, self.generation == gen, !Task.isCancelled else { return }
+            switch outcome {
+            case .success(let found):
+                self.results = found
+                self.landedQuery = q
+                self.error = nil
+            case .failure(let e):
+                self.results = []
+                self.error = Self.message(for: e)
+            }
+            self.searching = false
+        }
+    }
+
+    func cancel() {
+        task?.cancel()
+        task = nil
+        if searching { searching = false }
+    }
+
+    /// User-facing search failure (network vs no-hits split: no-hits is
+    /// an empty success, never this).
+    static func message(for error: Error) -> String {
+        if let k = error as? KlipyError {
+            switch k {
+            case .missingKey: return "Add a Klipy API key in Settings → GIFs to search."
+            case .network(let s): return "Couldn't reach Klipy (\(s))."
+            case .badResponse(let s): return "GIF search failed (\(s))."
+            }
+        }
+        return "GIF search failed."
+    }
+}
+
 /// GIF search (Klipy). Results load when the person searches, never
 /// on appear (R24). Arrows move a highlight over the results; Return
 /// searches, or picks the highlighted GIF once its results are showing.
@@ -248,9 +317,7 @@ struct GIFPicker: View {
     let services: ConversationServices
     let pick: (KlipyGIF) -> Void
     @State private var query = ""
-    @State private var results: [KlipyGIF] = []
-    @State private var searched = ""
-    @State private var searching = false
+    @StateObject private var session = GifSearchSession()
     @State private var highlight = 0
 
     static let columns = 3
@@ -261,18 +328,22 @@ struct GIFPicker: View {
             SearchField(text: $query, placeholder: "Search GIFs", onSubmit: submit, onMove: move, focusOnAppear: true)
                 .frame(height: 24)
             Group {
-                if searching && results.isEmpty {
+                if session.searching, session.results.isEmpty {
                     ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if results.isEmpty {
-                    ContentUnavailableView(searched.isEmpty ? "Search for a GIF" : "No GIFs Found",
+                } else if let error = session.error {
+                    ContentUnavailableView("Couldn't Search GIFs",
                                            systemImage: "photo.on.rectangle.angled",
-                                           description: Text(searched.isEmpty ? "Results come from Klipy." : ""))
+                                           description: Text(error))
+                } else if session.results.isEmpty {
+                    ContentUnavailableView(session.landedQuery.isEmpty ? "Search for a GIF" : "No GIFs Found",
+                                           systemImage: "photo.on.rectangle.angled",
+                                           description: Text(session.landedQuery.isEmpty ? "Results come from Klipy." : ""))
                 } else {
                     ScrollViewReader { proxy in
                         ScrollView {
                             LazyVGrid(columns: Array(repeating: GridItem(.fixed(110), spacing: 6), count: Self.columns),
                                       spacing: 6) {
-                                ForEach(indexed(results)) { item in
+                                ForEach(indexed(session.results)) { item in
                                     Button { pick(item.entry) } label: {
                                         GIFThumb(model: services.media.image(url: item.entry.previewURL, messageID: "gif-picker"))
                                             .overlay {
@@ -297,37 +368,25 @@ struct GIFPicker: View {
         }
         .padding(12)
         .frame(width: 380, height: 320)
+        .onChange(of: session.landedQuery) { highlight = 0 }
+        .onDisappear { session.cancel() }
     }
 
     private func move(_ dx: Int, _ dy: Int) -> Bool {
-        guard !results.isEmpty else { return false }
-        highlight = GridNav.move(current: highlight, dx: dx, dy: dy, columns: Self.columns, count: results.count)
+        guard !session.results.isEmpty else { return false }
+        highlight = GridNav.move(current: highlight, dx: dx, dy: dy, columns: Self.columns,
+                                 count: session.results.count)
         return true
     }
 
     /// Return: results for THIS query showing -> pick the highlighted one;
     /// otherwise run the search.
     private func submit() {
-        if !results.isEmpty, searched == query, results.indices.contains(highlight) {
-            pick(results[highlight])
+        if !session.results.isEmpty, session.landedQuery == query,
+           session.results.indices.contains(highlight) {
+            pick(session.results[highlight])
         } else {
-            search()
-        }
-    }
-
-    private func search() {
-        let q = query
-        guard !q.trimmingCharacters(in: .whitespaces).isEmpty else { return }
-        searching = true
-        Task { @MainActor in
-            let found = await services.searchGIFs(q)
-            // Stale results are dropped (R12): only the latest query lands.
-            guard q == query else { return }
-            results = found
-            highlight = 0
-            searched = q
-            searching = false
-            for g in found { services.media.image(url: g.previewURL, messageID: "gif-picker").load() }
+            session.search(query: query) { [services] q in await services.searchGIFsResult(q) }
         }
     }
 }
@@ -446,6 +505,9 @@ private struct GIFThumb: View {
         }
         .frame(width: 110, height: 82)
         .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        // Visible-only loads: the grid materializes rows lazily, and
+        // `load()` coalesces, so only thumbs that scroll into view fetch.
+        .onAppear { model.load() }
     }
 }
 

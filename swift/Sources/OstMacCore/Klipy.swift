@@ -33,6 +33,12 @@ public enum KlipyError: Error, Sendable, Equatable {
     case network(String)
 }
 
+public extension Notification.Name {
+    /// Posted by `KlipyClient.saveKey` after a successful write (save or
+    /// clear): cached GIF-key availability must re-read.
+    static let klipyKeyDidChange = Notification.Name("dev.ostmac.klipyKeyDidChange")
+}
+
 // MARK: - Key storage (mirrors CatchUpKeyStore)
 
 /// API-key persistence seam. Live = macOS keychain; tests inject
@@ -137,7 +143,8 @@ public enum KlipyClient {
 
     /// Persist a key (trimmed; blank clears). Views call this on edit.
     /// Throws typed errors so the UI reports a failed save instead of
-    /// confirming one.
+    /// confirming one. Posts `klipyKeyDidChange` on success so cached
+    /// availability (and negative lookups) reset without relaunch.
     public static func saveKey(_ key: String, store: KlipyKeyStore = KlipySystemKeychain()) throws {
         let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
@@ -145,6 +152,7 @@ public enum KlipyClient {
         } else {
             try store.save(trimmed)
         }
+        NotificationCenter.default.post(name: .klipyKeyDidChange, object: nil)
     }
 
     /// Async bytes fetch; default is a plain URLSession data task.

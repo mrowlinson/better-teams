@@ -32,16 +32,37 @@ enum ComposerKeyPolicy {
 }
 
 /// @-mention trigger over the draft's trailing token (pure, unit-tested).
+///
+/// The caret-aware overloads are the live path: the trigger is the
+/// `@query` ending at the caret, not the draft's last `@`. A caret in
+/// the middle of a word (or past trailing text) is not a trigger, so
+/// editing around a mention never pops the picker. The caret-less
+/// entry points assume end-of-draft (tests, evidence seeding).
 enum MentionTrigger {
     /// The text typed after a trailing `@` (nil when the last token is
     /// not a mention in progress).
     static func query(in draft: String) -> String? {
-        guard let at = draft.lastIndex(of: "@") else { return nil }
-        if at > draft.startIndex {
-            let before = draft[draft.index(before: at)]
+        query(in: draft, caret: (draft as NSString).length)
+    }
+
+    /// The `@query` ending exactly at `caret` (UTF-16 offset). Nil when
+    /// the caret is not at a token end: mid-word carets keep typing.
+    static func query(in draft: String, caret: Int) -> String? {
+        let ns = draft as NSString
+        let c = min(max(0, caret), ns.length)
+        guard let q = query(prefix: ns.substring(to: c)) else { return nil }
+        let rest = ns.substring(from: c)
+        if let first = rest.first, !first.isWhitespace { return nil }
+        return q
+    }
+
+    private static func query(prefix: String) -> String? {
+        guard let at = prefix.lastIndex(of: "@") else { return nil }
+        if at > prefix.startIndex {
+            let before = prefix[prefix.index(before: at)]
             guard before.isWhitespace else { return nil }
         }
-        let q = draft[draft.index(after: at)...]
+        let q = prefix[prefix.index(after: at)...]
         guard !q.contains(where: { $0.isNewline }), q.count <= 40,
               !q.hasPrefix(" "), !(q.count > 1 && q.hasSuffix("  "))
         else { return nil }
@@ -53,6 +74,22 @@ enum MentionTrigger {
         guard let q = query(in: draft) else { return MentionCompose.insert(name, into: draft) }
         let base = String(draft.dropLast(q.count + 1))
         return MentionCompose.insert(name, into: base)
+    }
+
+    /// Replaces the `@query` ending at `caret`, preserving the tail.
+    /// Returns the completed text and the caret after the inserted token.
+    /// No trigger at the caret: falls back to the end-of-draft form.
+    static func complete(_ draft: String, with name: String, caret: Int) -> (String, Int) {
+        let ns = draft as NSString
+        let c = min(max(0, caret), ns.length)
+        let prefix = ns.substring(to: c)
+        guard let q = query(prefix: prefix) else {
+            let done = complete(draft, with: name)
+            return (done, (done as NSString).length)
+        }
+        let base = String(prefix.dropLast(q.count + 1))
+        let inserted = MentionCompose.insert(name, into: base)
+        return (inserted + ns.substring(from: c), (inserted as NSString).length)
     }
 }
 
@@ -97,7 +134,7 @@ struct Composer: View {
     /// People to mention: other people in this conversation (you are
     /// never offered), newest speaker first.
     private var roster: [String] {
-        let query = MentionTrigger.query(in: composer.draft(chatID)) ?? ""
+        let query = MentionTrigger.query(in: composer.draft(chatID), caret: composer.lastCaret) ?? ""
         let people = MentionCompose.filtered(MentionCompose.roster(from: conv.messages.filter { !$0.isOwn },
                                                                    excluding: conv.ownDisplayName),
                                              query: query)
@@ -116,7 +153,7 @@ struct Composer: View {
         guard let model, model.options.demo,
               let teams = model.app?.teams.teams,
               let (team, _) = TeamsListPane.locate(chatID, in: teams) else { return [] }
-        let query = MentionTrigger.query(in: composer.draft(chatID)) ?? ""
+        let query = MentionTrigger.query(in: composer.draft(chatID), caret: composer.lastCaret) ?? ""
         return TeamTags.mentionCandidates(TeamTagsStore.demoTags(teamID: team.teamId), query: query)
     }
 
@@ -236,8 +273,9 @@ struct Composer: View {
                 .popover(item: popoverBinding(only: [.sticker]), arrowEdge: .top) { p in popoverContent(p) }
             if let canned = model?.app?.canned {
                 TemplatesMenu(store: canned) { body in
-                    let d = composer.draft(chatID)
-                    composer.setDraft(d.isEmpty ? body : d + (d.hasSuffix(" ") ? "" : " ") + body, for: chatID)
+                    // One insert rule (APPEND, never clobbers): the same
+                    // whitespace handling the Settings preview uses.
+                    composer.setDraft(CannedResponses.insert(body, into: composer.draft(chatID)), for: chatID)
                     composer.requestFocus(chatID: chatID)
                 }
             }
@@ -345,7 +383,17 @@ struct Composer: View {
             text: draft, height: $fieldHeight, focusRequest: composer.focusRequest(for: chatID), scale: scale,
             formatSeq: formatSeq, formatAction: formatAction,
             onSubmit: submit, onCommand: handleCommand,
-            onFormat: requestFormat,
+            onFormat: requestFormat, composer: composer,
+            onSelection: { range, marked in
+                composer.lastCaret = range.location
+                composer.composing = marked
+                // Caret moves re-evaluate the trigger (moving out of the
+                // token dismisses the picker); drafts without `@` and a
+                // closed picker cost one substring scan.
+                if composer.popover == .mention || composer.draft(chatID).contains("@") {
+                    draftChanged(composer.draft(chatID))
+                }
+            },
             onPasteFiles: { attachments.stage(urls: $0) })
             .frame(minWidth: Self.minFieldWidth)
             .frame(height: fieldHeight)
@@ -489,15 +537,27 @@ struct Composer: View {
     // MARK: behavior
 
     private func draftChanged(_ text: String) {
-        if MentionTrigger.query(in: text) != nil {
-            if composer.popover == nil { mentionIndex = 0; composer.show(.mention) }
-        } else if composer.popover == .mention {
+        // The trigger ends at the caret, not the draft end; while IME
+        // composition runs the picker neither opens nor closes (keys
+        // belong to the input method until it commits).
+        let query = MentionTrigger.query(in: text, caret: composer.lastCaret)
+        if query != nil {
+            if composer.popover == nil, !composer.composing { mentionIndex = 0; composer.show(.mention) }
+        } else if composer.popover == .mention, !composer.composing {
             composer.popover = nil
+        }
+        // The list narrowed under the highlight: keep it on a real row
+        // (Return then selects, never sends).
+        if composer.popover == .mention {
+            let n = roster.count
+            mentionIndex = n == 0 ? 0 : min(max(mentionIndex, 0), n - 1)
         }
     }
 
     /// Keys the text view offers first: the mention list takes arrows,
-    /// Return/Tab (pick) and Esc while it is open.
+    /// Return/Tab (pick) and Esc while it is open. IME already had its
+    /// turn (`doCommand` holds marked-text keys), so reaching here with
+    /// Return/Tab is an explicit select, never a send.
     private func handleCommand(_ sel: Selector) -> Bool {
         guard composer.popover == .mention else { return false }
         let names = roster
@@ -509,8 +569,10 @@ struct Composer: View {
             mentionIndex = max(mentionIndex - 1, 0)
             return true
         case #selector(NSResponder.insertNewline(_:)), #selector(NSResponder.insertTab(_:)):
-            guard names.indices.contains(mentionIndex) else { return false }
-            pickMention(names[mentionIndex])
+            guard !names.isEmpty else { return false }
+            let idx = min(max(mentionIndex, 0), names.count - 1)
+            mentionIndex = idx
+            pickMention(names[idx])
             return true
         case #selector(NSResponder.cancelOperation(_:)):
             composer.popover = nil
@@ -521,7 +583,11 @@ struct Composer: View {
     }
 
     private func pickMention(_ name: String) {
-        composer.setDraft(MentionTrigger.complete(composer.draft(chatID), with: name), for: chatID)
+        let (completed, caret) = MentionTrigger.complete(composer.draft(chatID), with: name,
+                                                         caret: composer.lastCaret)
+        composer.pendingCaret = caret
+        composer.lastCaret = caret
+        composer.setDraft(completed, for: chatID)
         composer.popover = nil
         composer.requestFocus(chatID: chatID)
     }
@@ -907,7 +973,10 @@ final class ComposerNSTextView: NSTextView {
     }
 
     override func doCommand(by selector: Selector) {
-        if let onCommand, onCommand(selector) { return }
+        // IME first: while marked text is in progress, Return/Tab commit
+        // it — the mention picker never sees them (offering them first
+        // sent the message instead of selecting).
+        if !hasMarkedText(), let onCommand, onCommand(selector) { return }
         super.doCommand(by: selector)
     }
 
@@ -919,7 +988,10 @@ final class ComposerNSTextView: NSTextView {
         // Only where the composer wired a handler; elsewhere AppKit
         // keeps the keys.
         if let onFormat, !hasMarkedText(),
-           let action = ComposerFormat.shortcutAction(keyCode: event.keyCode, modifiers: event.modifierFlags)
+           let action = ComposerFormat.shortcutAction(
+               charactersIgnoringModifiers: event.charactersIgnoringModifiers,
+               modifiers: event.modifierFlags)
+           ?? ComposerFormat.shortcutAction(keyCode: event.keyCode, modifiers: event.modifierFlags)
         {
             onFormat(action)
             return
@@ -996,12 +1068,20 @@ struct ComposerTextView: NSViewRepresentable {
     /// Nil outside the conversation composer (channel reply island):
     /// without it ⌘B/I/U fall through to AppKit untouched.
     let onFormat: ((ComposerFormatAction) -> Void)?
+    /// Selection + IME reports (the mention trigger reads the caret,
+    /// not the draft end). Nil outside the conversation composer.
+    var onSelection: ((NSRange, Bool) -> Void)?
+    /// Restores a mid-draft caret after a completion's draft swap
+    /// (nil elsewhere). Plain object: consuming sets a plain var, never
+    /// SwiftUI state, so it is safe inside the update cycle.
+    var composer: ComposerModel?
     let onPasteFiles: ([URL]) -> Void
 
     init(text: Binding<String>, height: Binding<CGFloat>, focusRequest: Int, scale: Double,
          formatSeq: Int = 0, formatAction: ComposerFormatAction = .bold,
          onSubmit: @escaping () -> Void, onCommand: @escaping (Selector) -> Bool,
-         onFormat: ((ComposerFormatAction) -> Void)? = nil,
+         onFormat: ((ComposerFormatAction) -> Void)? = nil, composer: ComposerModel? = nil,
+         onSelection: ((NSRange, Bool) -> Void)? = nil,
          onPasteFiles: @escaping ([URL]) -> Void)
     {
         _text = text
@@ -1013,6 +1093,8 @@ struct ComposerTextView: NSViewRepresentable {
         self.onSubmit = onSubmit
         self.onCommand = onCommand
         self.onFormat = onFormat
+        self.composer = composer
+        self.onSelection = onSelection
         self.onPasteFiles = onPasteFiles
     }
 
@@ -1061,6 +1143,10 @@ struct ComposerTextView: NSViewRepresentable {
         return scroll
     }
 
+    static func dismantleNSView(_ scroll: NSScrollView, coordinator: Coordinator) {
+        coordinator.teardown()
+    }
+
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         let c = context.coordinator
         c.parent = self
@@ -1070,22 +1156,36 @@ struct ComposerTextView: NSViewRepresentable {
         tv.onFormat = onFormat
         tv.onPasteFiles = onPasteFiles
         if formatSeq != c.lastFormatSeq {
-            c.lastFormatSeq = formatSeq
+            let seq = formatSeq
+            c.lastFormatSeq = seq
             let action = formatAction
-            // Outside the update cycle: applying mutates the draft
-            // binding (same as a typed edit).
-            DispatchQueue.main.async { tv.applyFormat(action) }
+            // Outside the update cycle, against the live editor only: a
+            // queued request must not land on a replaced text view, nor
+            // a stale one after a newer request superseded it.
+            DispatchQueue.main.async { [weak c] in
+                guard let tv = c?.textView, c?.lastFormatSeq == seq else { return }
+                tv.applyFormat(action)
+            }
         }
         tv.refusesFocus = context.environment.windowModel?.options.evidence == true
         var changed = false
         let f = Self.font(scale)
         if tv.font != f { tv.font = f; changed = true }
         if tv.string != text, !tv.hasMarkedText() {
+            c.suppressEcho = true
             tv.string = text
-            tv.setSelectedRange(NSRange(location: (text as NSString).length, length: 0))
+            if let pc = composer?.pendingCaret {
+                composer?.pendingCaret = nil
+                tv.setSelectedRange(NSRange(location: min(max(0, pc), (text as NSString).length), length: 0))
+            } else {
+                tv.setSelectedRange(NSRange(location: (text as NSString).length, length: 0))
+            }
+            c.suppressEcho = false
             changed = true
         }
-        if changed { c.remeasure() }
+        // The height binding is SwiftUI state: never mutate it
+        // synchronously inside the update cycle.
+        if changed { DispatchQueue.main.async { [weak c] in c?.remeasure() } }
         if focusRequest != c.lastFocus {
             c.lastFocus = focusRequest
             c.focus()
@@ -1120,7 +1220,11 @@ struct ComposerTextView: NSViewRepresentable {
         weak var scroll: NSScrollView?
         var lastFocus = -1
         var lastFormatSeq = 0
-        private var observer: NSObjectProtocol?
+        /// Programmatic selection sets (the update cycle restoring the
+        /// caret) do not re-evaluate the mention trigger; only the
+        /// person's own caret moves do.
+        var suppressEcho = false
+        var observer: NSObjectProtocol?
 
         init(_ parent: ComposerTextView) { self.parent = parent }
 
@@ -1133,10 +1237,30 @@ struct ComposerTextView: NSViewRepresentable {
             ) { [weak self] _ in MainActor.assumeIsolated { self?.remeasure() } }
         }
 
+        /// Removes the frame observer and drops the views (dismantle):
+        /// a torn-down coordinator owns nothing.
+        func teardown() {
+            if let o = observer {
+                NotificationCenter.default.removeObserver(o)
+                observer = nil
+            }
+            textView = nil
+            scroll = nil
+        }
+
         func textDidChange(_ note: Notification) {
-            guard let tv = textView else { return }
+            // Programmatic sets from the update cycle skip everything
+            // here (the cycle re-measures asynchronously itself): only
+            // the person's own edits report and re-measure.
+            guard let tv = textView, !suppressEcho else { return }
+            parent.onSelection?(tv.selectedRange(), tv.hasMarkedText())
             if parent.text != tv.string { parent.text = tv.string }
             remeasure()
+        }
+
+        func textViewDidChangeSelection(_ note: Notification) {
+            guard let tv = textView, !suppressEcho else { return }
+            parent.onSelection?(tv.selectedRange(), tv.hasMarkedText())
         }
 
         func remeasure() {

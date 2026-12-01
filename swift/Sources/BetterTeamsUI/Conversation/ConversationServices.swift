@@ -91,6 +91,14 @@ final class ComposerModel: ObservableObject {
     /// presents the reaction picker.
     private var timelineRefs: [WeakTimeline] = []
     private struct WeakTimeline { weak var value: AnyObject? }
+    /// Caret the field last reported, and whether IME composition was
+    /// in progress then. Plain vars (never re-render): the mention
+    /// trigger reads the caret, not the draft end.
+    var lastCaret = 0
+    var composing = false
+    /// Caret to restore after the next applied draft swap (a mention
+    /// completion landing mid-draft), consumed by the text view.
+    var pendingCaret: Int?
 
     func register(timeline: AnyObject) {
         timelineRefs.removeAll { $0.value == nil }
@@ -370,13 +378,42 @@ final class ConversationServices {
     private var attachmentStores: [String: ComposeAttachmentsStore] = [:]
     let isDemo: Bool
     private var gifKey: String?
+    /// When the last empty read happened: empty (and denied) reads are
+    /// negatively cached for one interval instead of hitting the
+    /// keychain on every body evaluation.
+    private var gifKeyEmptyAt: Date?
+    /// Re-read empty availability at most this often (a Settings save
+    /// posts `klipyKeyDidChange` and resets immediately regardless).
+    static let gifKeyRecheckInterval: TimeInterval = 5
     /// Key source (tests inject memory; live reads the keychain).
     var keyStore: KlipyKeyStore = KlipySystemKeychain()
+    private var gifKeyObserver: NSObjectProtocol?
 
     init(demo: Bool) {
         isDemo = demo
         translation = TranslationStore(defaults: demo ? MemoryDefaults() : .standard)
         media = MediaLoader(demo: demo)
+        // Synchronous delivery (queue nil): every `saveKey` caller runs
+        // on the main thread (Settings, tests), so a save invalidates
+        // the caches before the next read — a later-saved key applies
+        // without relaunch, with no async gap for a body check to slip
+        // through on the stale negative cache.
+        gifKeyObserver = NotificationCenter.default.addObserver(
+            forName: .klipyKeyDidChange, object: nil, queue: nil
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.noteKeyChanged() }
+        }
+    }
+
+    deinit {
+        if let o = gifKeyObserver { NotificationCenter.default.removeObserver(o) }
+    }
+
+    /// A key write (save or clear) invalidates both caches now: the next
+    /// read re-reads instead of waiting out the negative cache.
+    private func noteKeyChanged() {
+        gifKey = nil
+        gifKeyEmptyAt = nil
     }
 
     /// Builds per-chat attachment stores. Tests replace this with
@@ -438,28 +475,47 @@ final class ConversationServices {
     }
 
     /// GIF search needs a Klipy key (§6.2.2): demo uses canned GIFs and
-    /// never reads the keychain; live reads it lazily and re-reads
-    /// while empty, so a later-saved key applies without relaunch
-    /// (SPECFIX-P2 #17). A set key stays cached (no keychain hit per
-    /// check).
+    /// never reads the keychain; live reads it lazily. A set key stays
+    /// cached (no keychain hit per check); an empty read is negatively
+    /// cached for one interval, and any Settings save resets both
+    /// immediately (SPECFIX-P2 #17: a later-saved key applies without
+    /// relaunch, a cleared key revokes without relaunch).
     var hasGIFKey: Bool {
         if isDemo { return true }
         // A denied keychain read degrades to "no GIF key" for this
         // availability gate only (try?): it never wipes, and an explicit
         // Save Key still reports its own typed failure in Settings.
-        if gifKey?.isEmpty ?? true { gifKey = try? KlipyClient.storedKey(store: keyStore) }
-        return !(gifKey ?? "").isEmpty
+        if let k = gifKey, !k.isEmpty { return true }
+        if let at = gifKeyEmptyAt,
+           Date().timeIntervalSince(at) < Self.gifKeyRecheckInterval { return false }
+        gifKeyEmptyAt = Date()
+        if let k = try? KlipyClient.storedKey(store: keyStore), !k.isEmpty {
+            gifKey = k
+            gifKeyEmptyAt = nil
+            return true
+        }
+        return false
     }
 
     func searchGIFs(_ query: String) async -> [KlipyGIF] {
+        (try? await searchGIFsResult(query).get()) ?? []
+    }
+
+    /// Throwing form: distinguishes a network failure (retryable error)
+    /// from a genuine no-hits result (empty success).
+    func searchGIFsResult(_ query: String) async -> Result<[KlipyGIF], Error> {
         if isDemo {
-            return [KlipyGIF(id: "demo-gif-1", title: "Celebrate", previewURL: DemoMedia.gif1,
-                             fullURL: DemoMedia.gif1Full)]
+            return .success([KlipyGIF(id: "demo-gif-1", title: "Celebrate", previewURL: DemoMedia.gif1,
+                                      fullURL: DemoMedia.gif1Full)])
         }
-        guard hasGIFKey, let key = gifKey else { return [] }
+        guard hasGIFKey, let key = gifKey else { return .failure(KlipyError.missingKey) }
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        return (try? await (q.isEmpty ? KlipyClient.trending(apiKey: key)
-                                      : KlipyClient.search(query: q, apiKey: key))) ?? []
+        do {
+            return .success(try await (q.isEmpty ? KlipyClient.trending(apiKey: key)
+                                                 : KlipyClient.search(query: q, apiKey: key)))
+        } catch {
+            return .failure(error)
+        }
     }
 
     /// Demo keeps its own queue in the app's temporary directory, so a
@@ -468,8 +524,12 @@ final class ConversationServices {
         path: FileManager.default.temporaryDirectory
             .appendingPathComponent("BetterTeams-demo-scheduled-\(ProcessInfo.processInfo.processIdentifier).json").path)
 
+    /// The one injected set: the composer's queue is the app's queue
+    /// (demo and live), so the Settings list, the timer, and the send
+    /// box all act on the same store. The local demo queue only serves
+    /// tests and windows with no app.
     func scheduled(_ m: WindowModel?) -> ScheduledSendStore? {
-        isDemo ? demoScheduled : m?.app?.scheduled
+        m?.app?.scheduled ?? (isDemo ? demoScheduled : nil)
     }
 
     /// Per-chat notification level, mute and hide (§6.2 Info). Demo keeps
@@ -485,8 +545,10 @@ final class ConversationServices {
         return r
     }()
 
+    /// Same single-set rule as the queue: the app's rules when there is
+    /// an app (demo and live), the local demo copy only without one.
     func rules(_ m: WindowModel?) -> RulesStore {
-        if !isDemo, let r = m?.app?.rules { return r }
+        if let r = m?.app?.rules { return r }
         return localRules
     }
 

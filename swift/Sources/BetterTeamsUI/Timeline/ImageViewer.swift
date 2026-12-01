@@ -143,15 +143,36 @@ final class ImageViewerController: NSWindowController, NSWindowDelegate {
         return min(max(px, ImageDecode.viewerMaxPixels), 4096)
     }
 
+    /// Session cache bound: the current item plus its step neighbours.
+    /// Anything older is dropped (original bytes live in RichMediaCache),
+    /// so a long ←/→ session cannot pin every visited original.
+    private func trimModels(around nav: ImageViewerNav) {
+        var keep = Set<ImageViewerItem>()
+        keep.insert(nav.current)
+        var fwd = nav
+        var back = nav
+        if fwd.move(by: 1) { keep.insert(fwd.current) }
+        if back.move(by: -1) { keep.insert(back.current) }
+        models = models.filter { keep.contains($0.key) }
+    }
+
     private func present(resetZoom: Bool) {
         guard let nav else { return }
+        // Stop the previous ticker before showing the new item: a GIF
+        // left running would keep painting its frames over the newcomer.
+        gif.stop()
         let m = model(nav.current)
+        trimModels(around: nav)
         watch = m.objectWillChange.receive(on: RunLoop.main).sink { [weak self] _ in self?.refresh(swap: true) }
         m.load()
         shownFull = false
         docSize = .zero
         if resetZoom { userZoomed = false }
         window?.title = nav.current.alt.isEmpty ? "Image" : nav.current.alt
+        // Clear-before-show: the frame never displays the previous image
+        // while the new one loads (its thumbnail when there is one,
+        // blank — not stale — when there isn't).
+        imageView.image = m.displayImage
         refresh(swap: false)
         // Warm the neighbours so ←/→ lands on the full image.
         for d in [-1, 1] {
@@ -169,6 +190,10 @@ final class ImageViewerController: NSWindowController, NSWindowDelegate {
         // size/aspect letterboxes at fit inside the open frame.
         if let img = m.displayImage, docSize == .zero || full != shownFull {
             layoutImage(img, model: m, isFull: full)
+        } else if m.displayImage == nil {
+            // Failure with no thumbnail: blank, never the previous item.
+            imageView.image = nil
+            docSize = .zero
         }
         startGif(full ? m.gif : nil, still: m.displayImage)
         switch m.phase {
@@ -382,6 +407,11 @@ final class ImageViewerController: NSWindowController, NSWindowDelegate {
         watch = nil
         models = [:]
         nav = nil
+        // Release the providers: closures capturing stores/handlers must
+        // not outlive the viewer.
+        thumbs = { _ in nil }
+        saver = nil
+        fetcher = nil
         imageView.image = nil
         docSize = .zero
         openID += 1
