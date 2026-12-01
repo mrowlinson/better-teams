@@ -22,6 +22,11 @@ protocol ShellHost: AnyObject {
     func applyTitle(_ title: String, subtitle: String)
     func clearSearchField()
     func focusSearchField(placeholder: String)
+    /// A programmatic search replaces typed input: drop the pending
+    /// debounce so it cannot reopen a stale query after navigation.
+    func cancelPendingSearchInput()
+    /// Show a programmatic query in the field (⌘E sets the selection).
+    func showSearchQuery(_ query: String)
     /// Rail item height changed (sidebar icon size, §5.2): the window's
     /// minimum height follows so fixed rail items never overflow.
     func applyMinimumWindowHeight(_ height: CGFloat)
@@ -29,6 +34,8 @@ protocol ShellHost: AnyObject {
 
 extension ShellHost {
     func applyMinimumWindowHeight(_ height: CGFloat) {}
+    func cancelPendingSearchInput() {}
+    func showSearchQuery(_ query: String) {}
 }
 
 /// Sections whose provider has an inspector (§5.3 table).
@@ -189,6 +196,7 @@ public final class Navigator {
     // MARK: search mode (§5.5)
 
     public func beginSearch(query: String, scope: SearchScope = .all) {
+        host?.cancelPendingSearchInput()
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return endSearch() }
         let restore = nav.search.map { ($0.restoreSection, $0.restoreSelection) }
@@ -197,6 +205,25 @@ public final class Navigator {
                                   restoreSection: restore.0, restoreSelection: restore.1), token)
         model.search.setQuery(q, scope: scope)
         applyAll()
+    }
+
+    /// ⌘E (Edit ▸ Use Selection for Find): the selection becomes a
+    /// conversation-scoped search. One op sets scope, query, field and
+    /// detail together — never a query with no search state and no
+    /// field text (the old focusSearch + setQuery split).
+    public func beginSelectionSearch(_ text: String) {
+        host?.cancelPendingSearchInput()
+        endPageFind()
+        let q = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return focusSearch(.conversation) }
+        if let c = conversationOnScreen() {
+            model.search.prepare(conversation: c)
+            model.search.setConversationScopeActive()
+        } else {
+            model.search.prepare(conversation: nil)
+        }
+        beginSearch(query: q, scope: model.search.scope)
+        host?.showSearchQuery(q)
     }
 
     /// Esc or the clear button: restores the exact prior section,
@@ -212,6 +239,7 @@ public final class Navigator {
 
     private func exitSearchState(restore: Bool) {
         guard let s = nav.search else { return }
+        host?.cancelPendingSearchInput()
         nav.setSearch(nil, token)
         model.search.setQuery("", scope: .all)
         if restore {
@@ -241,6 +269,7 @@ public final class Navigator {
             host?.focusSearchField(placeholder: "Find in Page")
             return
         }
+        host?.cancelPendingSearchInput()
         endPageFind()
         let scope = mode == .conversation ? conversationOnScreen() : nil
         model.search.prepare(conversation: scope)
@@ -263,19 +292,27 @@ public final class Navigator {
     }
 
     private func conversationOnScreen() -> SearchConversationScope? {
-        let id: String?
-        switch nav.section {
-        case .chat: id = nav.selection(in: .chat)?.id
-        case .activity: id = nav.selection(in: .activity)?.id.flatMap { model.app?.activity.item(id: $0)?.chatID }
-        default: id = nil
+        // One resolution for the toolbar and ⌘F (ConversationToolbar.chatID):
+        // the search detail's conversation while searching, the selected
+        // chat, the opened Activity item (saved rows included; missed calls
+        // and items without a chat show none).
+        if let id = ConversationToolbar.chatID(model), !id.isEmpty { return conversationScope(id) }
+        // Teams shows a channel, which the conversation toolbar does not own.
+        if case .teams = nav.section,
+           let channel = TeamsSelection(nav.selection(in: .teams))?.channelID, !channel.isEmpty {
+            return conversationScope(channel)
         }
-        guard let id, !id.isEmpty else { return nil }
-        return conversationScope(id)
+        return nil
     }
 
     private func conversationScope(_ id: String) -> SearchConversationScope {
         let conv = model.graph.conv
         var name: String? = model.graph.chats.chat(id: id)?.name
+        if name == nil {
+            for team in model.app?.teams.teams ?? [] {
+                if let c = team.channels.first(where: { $0.channelId == id }) { name = "#\(c.name)"; break }
+            }
+        }
         if name == nil { name = model.app?.chatNameOrNil(for: id) }
         // Demo names before the header title: at launch the header is
         // still the "Conversation" placeholder (the list has not loaded).

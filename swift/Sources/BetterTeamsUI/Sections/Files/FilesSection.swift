@@ -330,7 +330,10 @@ final class FilesSection: SectionProvider, InspectorCapable {
         switch c {
         case FilesCommands.open: return .enabled
         case FilesCommands.openWindow: return CommandValidation(enabled: file && it.row != nil)
-        case FilesCommands.openInBrowser: return CommandValidation(enabled: it.webURL != nil)
+        case FilesCommands.openInBrowser:
+            // Demo never opens the browser (copy-only, §9.4): validating
+            // true would bless a no-op.
+            return CommandValidation(enabled: !m.options.demo && it.webURL != nil)
         case FilesCommands.quickLook: return CommandValidation(enabled: file)
         case FilesCommands.showInFinder:
             let saved = it.row.flatMap { app.unifiedFiles.localPath(for: $0) }
@@ -431,15 +434,30 @@ final class FilesSection: SectionProvider, InspectorCapable {
     /// (drive root excluded live: the site root, not the channel folder —
     /// drill in first), else the drive root behind the index. Demo always
     /// allows it (in-memory rows).
-    func canMkdir(_ m: WindowModel) -> Bool {
-        guard m.nav.section == .files, let app = m.app else { return false }
-        guard Self.source(m).acceptsUpload else { return false }
-        if m.options.demo { return true }
+    func canMkdir(_ m: WindowModel) -> Bool { mkdirDestination(m) != nil }
+
+    /// The resolved writable destination behind New Folder, if any: a
+    /// channel's open folder (crumbs carry the drive item), else the
+    /// unified index's anchor drive — the same anchor the stores mkdir
+    /// into. One resolution for the button, the menu/shortcut validation
+    /// and dispatch, not a row count.
+    enum MkdirDestination: Equatable {
+        case channel(driveID: String, itemID: String)
+        case unified(driveID: String)
+    }
+
+    func mkdirDestination(_ m: WindowModel) -> MkdirDestination? {
+        guard m.nav.section == .files, let app = m.app else { return nil }
+        guard Self.source(m).acceptsUpload else { return nil }
+        if m.options.demo { return .unified(driveID: "demo-drive-1") }
         switch Self.source(m) {
         case .channel:
-            return library.crumbs.last?.driveID != nil
+            guard let crumb = library.crumbs.last, !crumb.driveID.isEmpty else { return nil }
+            return .channel(driveID: crumb.driveID, itemID: crumb.itemID)
         default:
-            return app.unifiedFiles.rows.contains { $0.file.drive_id != nil }
+            guard let drive = app.unifiedFiles.rows.first(where: { $0.file.drive_id != nil })?.file.drive_id,
+                  !drive.isEmpty else { return nil }
+            return .unified(driveID: drive)
         }
     }
 

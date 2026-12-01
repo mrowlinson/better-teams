@@ -134,10 +134,29 @@ struct FileItem: Identifiable, Equatable {
                  modifiedBy: "", size: t.size, location: t.origin, locationID: t.originID)
     }
 
-    /// Finder icon for the name (folders get the folder icon).
+    /// Finder icon for the name (folders get the folder icon), cached
+    /// by extension: the table asks per row per rebuild and
+    /// `NSWorkspace.icon(for:)` is not free.
     var icon: NSImage {
-        let type: UTType = isFolder ? .folder : (UTType(filenameExtension: (name as NSString).pathExtension) ?? .data)
-        return NSWorkspace.shared.icon(for: type)
+        if isFolder { return Self.icon(forKey: "folder") { NSWorkspace.shared.icon(for: .folder) } }
+        let ext = (name as NSString).pathExtension.lowercased()
+        return Self.icon(forKey: "ext:\(ext)") {
+            NSWorkspace.shared.icon(for: UTType(filenameExtension: ext) ?? .data)
+        }
+    }
+
+    private static let iconCache: NSCache<NSString, NSImage> = {
+        let c = NSCache<NSString, NSImage>()
+        c.countLimit = 64
+        return c
+    }()
+
+    private static func icon(forKey key: String, make: () -> NSImage) -> NSImage {
+        let k = key as NSString
+        if let hit = iconCache.object(forKey: k) { return hit }
+        let image = make()
+        iconCache.setObject(image, forKey: k)
+        return image
     }
 
     var kindLabel: String {
@@ -196,6 +215,17 @@ enum FilesFormat {
     }
 
     static func size(_ bytes: UInt64) -> String {
-        ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
+        // Clamping: a hostile size past Int64.max must format, not trap.
+        ByteCountFormatter.string(fromByteCount: Int64(clamping: bytes), countStyle: .file)
+    }
+
+    /// Validated downloaded-byte count for transfer rows: NaN/negative
+    /// reads as 0, completion reads as the total, and the Double math
+    /// can never round up out of UInt64 range.
+    static func doneBytes(total: UInt64, progress: Double?) -> UInt64 {
+        let p = progress ?? 0
+        guard !p.isNaN, p > 0 else { return 0 }
+        if p >= 1 { return total }
+        return UInt64(exactly: (Double(total) * p).rounded()) ?? total
     }
 }

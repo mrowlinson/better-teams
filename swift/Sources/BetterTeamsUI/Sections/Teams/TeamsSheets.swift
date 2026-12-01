@@ -90,10 +90,11 @@ struct CreateTeamSheet: View {
         let n = trimmed(name)
         let d = trimmed(about)
         submitted = true
+        let gen = model?.sheetGeneration
         Task { @MainActor in
             await teams.createTeam(name: n, description: d.isEmpty ? nil : d)
             guard teams.teamCreateError == nil, let team = teams.teams.last(where: { $0.name == n }) else { return }
-            model?.dismissSheet()
+            model?.dismissSheet(generation: gen)
             model?.navigator?.select(section: .teams)
             model?.navigator?.select(TeamsSelection(teamID: team.teamId).selection, in: .teams)
         }
@@ -224,10 +225,11 @@ struct JoinTeamSheet: View {
         let id = target
         let hit = pickedTeam
         submitted = true
+        let gen = model?.sheetGeneration
         Task { @MainActor in
             if let hit { await teams.join(publicTeam: hit) } else { await teams.join(teamID: id) }
             guard teams.joinError == nil else { return }
-            model?.dismissSheet()
+            model?.dismissSheet(generation: gen)
             if teams.teams.contains(where: { $0.teamId == id }) {
                 model?.navigator?.select(section: .teams)
                 model?.navigator?.select(TeamsSelection(teamID: id).selection, in: .teams)
@@ -301,6 +303,7 @@ struct CreateChannelSheet: View {
         let kind = kind
         submitted = true
         creating = true
+        let gen = model?.sheetGeneration
         Task { @MainActor in
             await teams.createChannel(teamID: team, name: n, description: d.isEmpty ? nil : d,
                                       membershipType: kind.membershipType)
@@ -308,7 +311,7 @@ struct CreateChannelSheet: View {
             guard teams.createError == nil,
                   let ch = teams.teams.first(where: { $0.teamId == team })?.channels.last(where: { $0.name == n })
             else { return }
-            model?.dismissSheet()
+            model?.dismissSheet(generation: gen)
             model?.navigator?.select(section: .teams)
             model?.navigator?.select(TeamsSelection(teamID: team, channelID: ch.channelId).selection, in: .teams)
         }
@@ -464,6 +467,7 @@ private struct EditChannelForm: View {
         let newReplies: WhoCanReply? = (canModerate && replies != current.replies) ? replies : nil
         submitted = true
         saving = true
+        let gen = model?.sheetGeneration
         Task { @MainActor in
             var ok = await teams.updateChannel(teamID: teamID, channelID: id, name: newName, description: newAbout)
             if newPosts != nil || newReplies != nil {
@@ -471,7 +475,7 @@ private struct EditChannelForm: View {
                                                   posts: newPosts, replies: newReplies) && ok
             }
             saving = false
-            if ok { model?.dismissSheet() }
+            if ok { model?.dismissSheet(generation: gen) }
         }
     }
 }
@@ -599,6 +603,7 @@ private struct EditTeamForm: View {
         let id = team.teamId
         submitted = true
         saving = true
+        let gen = model?.sheetGeneration
         Task { @MainActor in
             var ok = true
             if newName != nil || newAbout != nil {
@@ -609,7 +614,7 @@ private struct EditTeamForm: View {
                 if ok { photoData = nil }
             }
             saving = false
-            if ok { model?.dismissSheet() }
+            if ok { model?.dismissSheet(generation: gen) }
         }
     }
 }
@@ -640,11 +645,12 @@ struct AddMemberSheet: View {
     private func add() {
         let u = trimmed(user)
         adding = true
+        let gen = model?.sheetGeneration
         Task { @MainActor in
             await roster.add(user: u, owner: owner)
             adding = false
             if case .error = roster.state { return }
-            model?.dismissSheet()
+            model?.dismissSheet(generation: gen)
         }
     }
 }

@@ -207,8 +207,10 @@ struct FileCard: View {
     let showInChat: () -> Void
     @Environment(\.contentTextScale) private var scale
     @Environment(\.windowModel) private var model
-    /// Local copy on its way for Open / Quick Look (destination path).
-    @State private var pending: (dest: String, quickLook: Bool)?
+    /// Local copy on its way for Open / Quick Look. The per-operation
+    /// completion opens it — never a store-wide savedPath observation,
+    /// which fires for any file and skips repeat destinations.
+    @State private var pending: FileFetch?
 
     var body: some View {
         PaneAnchorLayout {
@@ -254,12 +256,6 @@ struct FileCard: View {
             }
             .padding(.horizontal, 20)
         }
-        .onChange(of: shared.savedPath) { _, path in
-            guard let p = pending, path == p.dest else { return }
-            pending = nil
-            let url = URL(fileURLWithPath: p.dest)
-            if p.quickLook { FileQuickLook.shared.show(url) } else { TeamsLinkRouter.open(url) }
-        }
     }
 
     /// Download to ~/Downloads, listed in Transfers and Files ▸ Downloads
@@ -286,16 +282,70 @@ struct FileCard: View {
     /// Open and Quick Look need the bytes: a drive item downloads first.
     private var canFetch: Bool { file.drive_id != nil && !shared.savingIDs.contains(file.id) }
 
-    /// Downloads to a private temporary folder, then opens it (default
-    /// app) or previews it once `savedPath` reports that destination.
+    /// Downloads to an account-qualified private folder, then opens it
+    /// (default app) or previews it when this fetch's own completion
+    /// reports that destination.
     private func fetch(quickLook: Bool) {
-        let dir = FileManager.default.temporaryDirectory
+        let dest = FileFetchSupport.destination(account: model?.accountKey ?? "default", filename: file.name)
+        pending = FileFetch(fileID: file.id, dest: dest, quickLook: quickLook)
+        shared.saveAs(file, to: dest) { [fileID = file.id] path, _ in
+            // A superseded fetch leaves the newer pending alone.
+            guard let p = pending, p.fileID == fileID else { return }
+            guard let path, FileFetchSupport.shouldOpen(p, fileID: fileID, path: path) else {
+                pending = nil
+                return
+            }
+            pending = nil
+            let url = URL(fileURLWithPath: p.dest)
+            if p.quickLook { FileQuickLook.shared.show(url) } else { TeamsLinkRouter.open(url) }
+        }
+    }
+}
+
+/// One in-flight Open / Quick Look fetch: which file, where its bytes
+/// go, and how to present them. Keyed by file so a late or foreign
+/// completion never opens the wrong file.
+struct FileFetch: Equatable {
+    let fileID: String
+    let dest: String
+    let quickLook: Bool
+}
+
+/// Per-operation plumbing for FileCard fetches (no store-wide
+/// observation): account-qualified unique destinations with stale-dir
+/// pruning, and completion matching.
+enum FileFetchSupport {
+    /// Unique destination for one fetch: `tmp/BetterTeams-Open/<account>/
+/// <uuid>/<filename>`. Prunes sibling fetch dirs older than a day
+    /// (best-effort; an old viewer holding a file keeps its handle).
+    static func destination(account: String, filename: String) -> String {
+        var safe = account.filter { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }
+        if safe.isEmpty { safe = "default" }
+        let accountDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("BetterTeams-Open", isDirectory: true)
-            .appendingPathComponent(CardLinks.safeName(file.id), isDirectory: true)
+            .appendingPathComponent(safe, isDirectory: true)
+        let dir = accountDir.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let dest = dir.appendingPathComponent((file.name as NSString).lastPathComponent).path
-        pending = (dest, quickLook)
-        shared.saveAs(file, to: dest)
+        prune(accountDir: accountDir)
+        return dir.appendingPathComponent((filename as NSString).lastPathComponent).path
+    }
+
+    /// Whether a completed save opens: it must be this fetch's
+    /// destination for this file.
+    static func shouldOpen(_ pending: FileFetch?, fileID: String, path: String?) -> Bool {
+        guard let pending, let path else { return false }
+        return pending.fileID == fileID && pending.dest == path
+    }
+
+    private static func prune(accountDir: URL) {
+        let dayAgo = Date().addingTimeInterval(-24 * 3600)
+        let kids = (try? FileManager.default.contentsOfDirectory(
+            at: accountDir, includingPropertiesForKeys: [.contentModificationDateKey],
+            options: .skipsHiddenFiles)) ?? []
+        for kid in kids {
+            let date = (try? kid.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+            if (date ?? .distantPast) < dayAgo { try? FileManager.default.removeItem(at: kid) }
+        }
     }
 }
 

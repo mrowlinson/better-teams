@@ -98,13 +98,13 @@ struct ConversationDetail: View {
                 }
                 Divider()
                 Composer(chatID: ref, chatName: name, placeholder: "Message \(name)", conv: conv,
-                         composer: services.composer, attachments: services.attachments, services: services)
+                         composer: services.composer, attachments: services.attachments(for: ref), services: services)
             }
             // Files dropped onto the conversation attach to the draft.
             .dropDestination(for: URL.self) { urls, _ in
                 let files = urls.filter(\.isFileURL)
                 guard !files.isEmpty else { return false }
-                services.attachments.stage(urls: files)
+                services.attachments(for: ref).stage(urls: files)
                 return true
             }
             // The Translate action needs a live session (TranslationStore

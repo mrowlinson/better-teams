@@ -279,11 +279,19 @@ final class ShellToolbarController: NSObject, NSToolbarDelegate, NSSearchFieldDe
             owner?.navigator.endSearch()
             return
         }
-        debounce.schedule { [weak self] in
-            guard let owner = self?.owner else { return }
-            owner.navigator.beginSearch(query: text, scope: owner.model.nav.search?.scope
-                                            ?? Navigator.initialScope(for: owner.model.nav.section))
+        debounce.schedule { [weak self] in self?.commitSearch(text) }
+    }
+
+    /// Run the query now (debounce expired, or Return flushed pending
+    /// text): one navigator op, never a stale hit.
+    private func commitSearch(_ text: String) {
+        guard let owner else { return }
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            owner.navigator.endSearch()
+            return
         }
+        owner.navigator.beginSearch(query: text, scope: owner.model.nav.search?.scope
+                                        ?? Navigator.initialScope(for: owner.model.nav.section))
     }
 
     func searchFieldDidEndSearching(_ sender: NSSearchField) {
@@ -314,7 +322,16 @@ final class ShellToolbarController: NSObject, NSToolbarDelegate, NSSearchFieldDe
         guard m.nav.search != nil else { return false }
         switch sel {
         case #selector(NSResponder.insertNewline(_:)):
-            m.search.activate(m.search.selected)
+            // The field text is newer than the running query (debounce
+            // pending): run it now instead of opening the previous
+            // query's hit.
+            if let field = searchItem?.searchField,
+               m.search.query != field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) {
+                debounce.cancel()
+                commitSearch(field.stringValue)
+            } else {
+                m.search.activate(m.search.selected)
+            }
         case #selector(NSResponder.moveDown(_:)):
             m.search.step(1)
         case #selector(NSResponder.moveUp(_:)):
@@ -334,6 +351,17 @@ final class ShellToolbarController: NSObject, NSToolbarDelegate, NSSearchFieldDe
         debounce.cancel()
         searchItem?.searchField.stringValue = ""
         searchItem?.searchField.placeholderString = "Search"
+    }
+
+    /// Drop pending typed input (a programmatic search or navigation
+    /// replaces it).
+    func cancelSearchInput() { debounce.cancel() }
+
+    /// Show a programmatic query (⌘E puts the selection in the field).
+    func showSearchQuery(_ query: String) {
+        guard let field = searchItem?.searchField else { return }
+        field.stringValue = query
+        field.window?.makeFirstResponder(field)
     }
 
     /// Shows the active query (a search begun by route or Go To) without

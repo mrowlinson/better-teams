@@ -40,7 +40,8 @@ struct AIPane: View {
                 Picker(selection: $catchUp.mode) {
                     ForEach(CatchUpMode.allCases) { Text($0.title).tag($0) }
                 } label: {
-                    InfoLabel(title: "Catch Up", subject: "Catch Up", text: Self.footer(catchUp.mode))
+                    InfoLabel(title: "Catch Up", subject: "Catch Up",
+                              text: Self.footer(catchUp.mode, provider: Self.effectiveProvider(catchUp)))
                 }
                 .pickerStyle(.radioGroup)
             }
@@ -82,15 +83,39 @@ struct AIPane: View {
         .fixedSize(horizontal: false, vertical: true)
     }
 
-    /// What the chosen setting does, in plain words.
-    static func footer(_ mode: CatchUpMode) -> String {
+    /// The provider that actually summarizes (the deprecated picker is
+    /// inert unless its hidden key is set, so this is on-device then).
+    static func effectiveProvider(_ catchUp: CatchUpStore) -> CatchUpProvider {
+        catchUp.deprecatedProvidersEnabled ? catchUp.config.provider : .onDevice
+    }
+
+    /// What the chosen setting does, in plain words. The on-Mac promise
+    /// holds ONLY for the on-device provider: a deprecated provider
+    /// sends conversation text off this Mac (disclosed before it runs).
+    static func footer(_ mode: CatchUpMode, provider: CatchUpProvider = .onDevice) -> String {
         switch mode {
         case .off:
             "The Catch Up button is hidden and nothing is summarized."
-        case .onClick:
+        case .onClick where provider == .onDevice:
             "Click Catch Up in a conversation to get a summary and its action items. Messages that mention you or everyone are listed first. Everything stays on this Mac."
-        case .alwaysUpToDate:
+        case .alwaysUpToDate where provider == .onDevice:
             "Conversations with new messages are summarized in the background, so you can keep Catch Up open in its own window (Window \u{25B8} Open Catch Up in New Window). Messages that mention you or everyone are listed first. Updates pause in Low Power Mode and while this Mac is hot. Everything stays on this Mac."
+        case .onClick:
+            "Click Catch Up in a conversation to get a summary and its action items. Messages that mention you or everyone are listed first. \(offMacNote(provider))"
+        case .alwaysUpToDate:
+            "Conversations with new messages are summarized in the background, so you can keep Catch Up open in its own window (Window \u{25B8} Open Catch Up in New Window). Messages that mention you or everyone are listed first. Updates pause in Low Power Mode and while this Mac is hot. \(offMacNote(provider))"
+        }
+    }
+
+    /// Pre-transmission disclosure for a deprecated provider.
+    static func offMacNote(_ provider: CatchUpProvider) -> String {
+        switch provider {
+        case .onDevice:
+            "Everything stays on this Mac."
+        case .openCodeCLI:
+            "Summaries run through the CLI's model service. Text leaves this Mac."
+        case .openAICompatible:
+            "Summaries are sent to the configured URL. Text leaves this Mac."
         }
     }
 
@@ -112,6 +137,10 @@ struct AIPane: View {
             Picker("Provider", selection: Binding(get: { catchUp.config.provider },
                                                   set: { catchUp.selectProvider($0) })) {
                 ForEach(CatchUpProvider.allCases) { Text($0.title).tag($0) }
+            }
+            if catchUp.config.provider != .onDevice {
+                InfoLabel(title: "Leaves this Mac", subject: "Deprecated provider",
+                          text: Self.offMacNote(catchUp.config.provider))
             }
             if catchUp.config.provider == .openAICompatible {
                 TextField("Base URL", text: $catchUp.config.baseURL)

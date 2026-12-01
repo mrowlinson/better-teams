@@ -81,7 +81,7 @@ enum ConversationEvidence {
         }
         // Polls lane: open the create sheet from the route (bound to
         // shared composer state, so it is up on first appear).
-        if route.query["pollsheet"] == "1" { services.composer.showPollSheet = true }
+        if route.query["pollsheet"] == "1" { services.composer.openPoll(for: chatID) }
         // ADAPTIVE-ACTIONS: ShowCards start expanded for captures.
         if route.query["cards"] == "expanded" { CardDemo.expandShowCards = true }
         let seeds = Set((route.query["seed"] ?? "").split(separator: ",").map(String.init))
@@ -165,7 +165,7 @@ enum ConversationEvidence {
             }
         }
         if seeds.contains("edit"), let target = own.last { services.composer.beginEdit(target, chatID: chatID) }
-        if seeds.contains("attach") { services.attachments.stage(paths: demoFiles()) }
+        if seeds.contains("attach") { services.attachments(for: chatID).stage(paths: demoFiles()) }
         if seeds.contains("typing"), let typing = m.app?.typing {
             typing.timeout = 3600
             let json = #"{"chat_id":"\#(chatID)","sender":"Megan Harper","time":"\#(Date().ISO8601Format())"}"#

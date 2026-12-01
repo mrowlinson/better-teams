@@ -52,8 +52,34 @@ public struct FileTransfer: Identifiable, Equatable, Codable, Sendable {
         self.path = path
         self.size = size
         self.date = date
-        self.progress = progress
+        self.progress = Self.clampProgress(progress)
         self.status = status
+    }
+
+    /// Validated 0…1 progress for every entry point (init, update,
+    /// decode): NaN and negatives read as 0, overshoot reads as 1.
+    /// Views convert without trapping on unvalidated input.
+    public static func clampProgress(_ p: Double?) -> Double? {
+        p.map { $0.isNaN ? 0 : min(1, max(0, $0)) }
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, direction, origin, originID, path, size, date, progress, status, cleared
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        direction = try c.decode(Direction.self, forKey: .direction)
+        origin = try c.decode(String.self, forKey: .origin)
+        originID = try c.decodeIfPresent(String.self, forKey: .originID)
+        path = try c.decodeIfPresent(String.self, forKey: .path)
+        size = try c.decode(UInt64.self, forKey: .size)
+        date = try c.decode(Date.self, forKey: .date)
+        progress = Self.clampProgress(try c.decodeIfPresent(Double.self, forKey: .progress))
+        status = try c.decode(Status.self, forKey: .status)
+        cleared = try c.decodeIfPresent(Bool.self, forKey: .cleared) ?? false
     }
 
     public var isRunning: Bool { status == .running }
@@ -96,7 +122,7 @@ public final class TransferStore: ObservableObject {
     }
 
     public func update(_ id: String, progress: Double?) {
-        mutate(id) { $0.progress = progress.map { min(1, max(0, $0)) } }
+        mutate(id) { $0.progress = FileTransfer.clampProgress(progress) }
     }
 
     public func finish(_ id: String, path: String? = nil, size: UInt64? = nil) {

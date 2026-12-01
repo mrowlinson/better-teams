@@ -7,12 +7,30 @@ import SwiftUI
 
 // MARK: list (sources)
 
+/// Explicit per-team disclosure for the Files source list: a user
+/// choice per team, never derived state. A team the selection moves
+/// into reveals (its override clears); a manual expand/collapse
+/// otherwise persists — selecting a channel never collapses a manually
+/// expanded team. Unit-tested (MsgS7bTests).
+struct FilesExpansion: Equatable {
+    private var explicit: [String: Bool] = [:]
+
+    /// Visible expansion: the explicit choice, else whether the team
+    /// holds the selection.
+    func isExpanded(team: String, holdsSelection: Bool) -> Bool {
+        explicit[team] ?? holdsSelection
+    }
+
+    mutating func set(_ open: Bool, team: String) { explicit[team] = open }
+
+    /// Selection moved into `team`: reveal it (drop the override).
+    mutating func reveal(_ team: String) { explicit.removeValue(forKey: team) }
+}
+
 struct FilesSourceList: View {
     @ObservedObject var teams: TeamsViewModel
     @Environment(\.windowModel) private var model
-    /// Teams whose disclosure the user flipped from its default (open
-    /// when it holds the selected channel, else closed).
-    @State private var flipped: Set<String> = []
+    @State private var expansion = FilesExpansion()
 
     var body: some View {
         if let model {
@@ -22,6 +40,12 @@ struct FilesSourceList: View {
 
     private func list(_ m: WindowModel) -> some View {
         let current = FilesSection.source(m)
+        let selectedTeam: String? = {
+            if case .channel(let id) = current {
+                return teams.teams.first { $0.channels.contains { $0.channelId == id } }?.teamId
+            }
+            return nil
+        }()
         let selection = Binding<String?>(
             get: { current.key },
             set: { key in
@@ -64,6 +88,11 @@ struct FilesSourceList: View {
             }
         }
         .listStyle(.inset)
+        .onChange(of: selectedTeam) { _, team in
+            // Selection moved into a team: reveal it. Any other team's
+            // explicit choice persists untouched.
+            if let team { expansion.reveal(team) }
+        }
     }
 
     private func row(_ s: FilesSource) -> some View {
@@ -76,11 +105,8 @@ struct FilesSourceList: View {
             return false
         }()
         return Binding(
-            get: { holdsSelection != flipped.contains(team.teamId) },
-            set: { open in
-                guard open != (holdsSelection != flipped.contains(team.teamId)) else { return }
-                if flipped.contains(team.teamId) { flipped.remove(team.teamId) } else { flipped.insert(team.teamId) }
-            })
+            get: { expansion.isExpanded(team: team.teamId, holdsSelection: holdsSelection) },
+            set: { expansion.set($0, team: team.teamId) })
     }
 }
 
@@ -89,7 +115,11 @@ struct FilesSourceList: View {
 struct FilesDetailPane: View {
     @ObservedObject var unified: UnifiedFilesStore
     @ObservedObject var library: SharedFilesStore
-    @ObservedObject var transfers: TransferStore
+    /// Held, not observed: this pane reads no transfer state, so
+    /// progress ticks must not rebuild the whole table (re-sort,
+    /// re-parse, re-icon). The Transfers popover observes the store
+    /// itself.
+    var transfers: TransferStore
     @ObservedObject var teams: TeamsViewModel
     let section: FilesSection
     @Environment(\.windowModel) private var model
@@ -247,9 +277,12 @@ struct FileTableView: View {
                         _ = m.provider(.files).perform(FilesCommands.upload, arg: nil, m)
                     }
                     // Sections only (a conversation tab drills into folders
-                    // instead): the same prompt as the toolbar item.
+                    // instead): the same prompt as the toolbar item, gated
+                    // by the same validation menus and dispatch use — never
+                    // an enabled button over an unwritable destination.
                     if argPrefix.isEmpty,
-                       let folderTitle = CommandCatalog.command(FilesCommands.newFolder)?.title {
+                       let folderTitle = CommandCatalog.command(FilesCommands.newFolder)?.title,
+                       m.provider(.files).validate(FilesCommands.newFolder, arg: nil, m).enabled {
                         Button(folderTitle) {
                             _ = m.provider(.files).perform(FilesCommands.newFolder, arg: nil, m)
                         }
@@ -329,7 +362,9 @@ struct FolderCrumbs: View {
 struct FilesInspector: View {
     @ObservedObject var unified: UnifiedFilesStore
     @ObservedObject var library: SharedFilesStore
-    @ObservedObject var transfers: TransferStore
+    /// Held, not observed (see FilesDetailPane): progress ticks must
+    /// not rebuild the inspector.
+    var transfers: TransferStore
     @ObservedObject var versions: FileVersionsStore
     let section: FilesSection
     @Environment(\.windowModel) private var model

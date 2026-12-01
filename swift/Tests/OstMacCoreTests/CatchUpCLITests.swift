@@ -45,8 +45,9 @@ final class CatchUpCLITests: XCTestCase {
     }
 
     func testCLIArgumentsShape() {
-        let args = CatchUpCLI.arguments(model: "m1", prompt: "hello")
-        XCTAssertEqual(args, ["run", "--format", "json", "--model", "m1", "hello"])
+        // Flags only: the prompt travels on stdin, never argv (ps-visible).
+        let args = CatchUpCLI.arguments(model: "m1")
+        XCTAssertEqual(args, ["run", "--format", "json", "--model", "m1"])
     }
 
     func testParseOutputFindsLastAssistantMessage() throws {
@@ -240,6 +241,37 @@ final class CatchUpCLITests: XCTestCase {
         XCTAssertEqual(res.exitCode, 0)
         XCTAssertGreaterThanOrEqual(res.stdout.count, 300_000)
         XCTAssertGreaterThanOrEqual(res.stderr.count, 200_000)
+    }
+
+    /// The prompt travels on stdin; argv carries flags only (a `ps`
+    /// listing must never show conversation text).
+    func testPromptTravelsOnStdinNeverArgv() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("fake-opencode-argv-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let argvFile = dir.appendingPathComponent("argv.txt").path
+        let stdinFile = dir.appendingPathComponent("stdin.txt").path
+        let exe = dir.appendingPathComponent("opencode")
+        try """
+        #!/bin/sh
+        echo "$*" > "\(argvFile)"
+        cat > "\(stdinFile)"
+        echo '{"type":"message","role":"assistant","content":"SUMMARY: stdin ok"}'
+        """.write(to: exe, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: exe.path)
+        let oldPath = ProcessInfo.processInfo.environment["PATH"] ?? ""
+        setenv("PATH", "\(dir.path):\(oldPath)", 1)
+        defer { setenv("PATH", oldPath, 1) }
+        let prompt = "MARKER-secret-transcript-PROMPT-xyz"
+        let runner = ProcessCatchUpCLIRunner()
+        let res = try await runner.run(model: "m", prompt: prompt, timeoutSeconds: 10)
+        XCTAssertEqual(res.exitCode, 0)
+        let argv = (try? String(contentsOfFile: argvFile, encoding: .utf8)) ?? ""
+        XCTAssertFalse(argv.contains("MARKER-secret-transcript-PROMPT-xyz"), "prompt must not appear in argv: \(argv)")
+        let stdin = (try? String(contentsOfFile: stdinFile, encoding: .utf8)) ?? ""
+        XCTAssertEqual(stdin, prompt, "prompt must arrive whole on stdin")
+        XCTAssertEqual(res.stdout.contains("SUMMARY: stdin ok"), true)
     }
 
     /// Cancelling the run task must terminate the child and surface

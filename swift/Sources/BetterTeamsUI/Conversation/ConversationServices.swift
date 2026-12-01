@@ -57,14 +57,30 @@ final class ComposerModel: ObservableObject {
     @Published var importanceLevels: [String: MessageImportance] = [:]
     @Published var subjects: [String: String] = [:]
     @Published var popover: ComposerPopover?
-    /// Polls lane: the create sheet. Set by the composer's Poll button
-    /// or by evidence (`pollsheet=1`); the sheet binds to this so it
-    /// opens on first appear, not from a possibly-missed onAppear flip.
-    @Published var showPollSheet = false
-    /// Own message being edited (Return saves through `conv.edit`).
-    @Published var editing: ChatMessage?
-    /// Bumped to ask the composer's text view to take focus.
+    /// Polls lane: the create sheet, per chat (message §5 row 2). Set by
+    /// the composer's Poll button or by evidence (`pollsheet=1`); each
+    /// composer's sheet binds to its own chat so a sheet staged in one
+    /// window never opens in another.
+    @Published private(set) var pollSheetChatID: String?
+    /// Own message being edited, per chat (message §5 row 2): the staged
+    /// message plus the draft it displaced, so Save/Cancel restores the
+    /// pre-edit draft instead of clearing it.
+    struct EditSession {
+        var message: ChatMessage
+        var preEditDraft: String
+    }
+    @Published private var editSessions: [String: EditSession] = [:]
+    /// Latest focus bump (any chat). Per-chat generations are in
+    /// `focusGenerations`; views observe this counter's changes.
     @Published var focusRequest = 0
+    /// Chats with a claimed send in flight (message §5 row 3). Every
+    /// composer input path funnels through one claim, so a second
+    /// submit — button, Return, ⌘Return — cannot start while the first
+    /// is still uploading or posting.
+    @Published private var sendClaims: Set<String> = []
+    /// Per-chat focus generations (message §5 row 2): a popout's focus
+    /// request no longer steals focus from the main composer.
+    private var focusGenerations: [String: Int] = [:]
     /// The message a confirmation alert (Delete…) acts on: the timeline
     /// marks it while the alert is up.
     @Published var markedMessageID: String?
@@ -117,16 +133,100 @@ final class ComposerModel: ObservableObject {
         subjects.removeValue(forKey: chatID)
     }
 
-    func beginEdit(_ m: ChatMessage, chatID: String) {
+    /// Account boundary (message §5 row 1): drops every account-owned
+    /// composer cache.
+    func resetForAccount() {
+        drafts = [:]
+        importanceLevels = [:]
+        subjects = [:]
         popover = nil
-        editing = m
-        setDraft(m.content, for: chatID)
-        focusRequest += 1
+        pollSheetChatID = nil
+        editSessions = [:]
+        focusRequest = 0
+        focusGenerations = [:]
+        markedMessageID = nil
+        sendClaims = []
     }
 
+    /// The message being edited in `chatID`, if any (Return saves it
+    /// through `conv.edit`).
+    func edit(for chatID: String) -> ChatMessage? {
+        editSessions[chatID]?.message
+    }
+
+    /// All edit sessions, keyed by chat (message §5 row 2). Views bound
+    /// to one conversation at a time (the timeline) filter by the chat
+    /// they currently show — a popout's edit never marks a main-window
+    /// row.
+    func editSessionsPublisher() -> AnyPublisher<[String: EditSession], Never> {
+        $editSessions.eraseToAnyPublisher()
+    }
+
+    func beginEdit(_ m: ChatMessage, chatID: String) {
+        popover = nil
+        // A second beginEdit on the same chat keeps the ORIGINAL draft:
+        // re-staging must not clobber what Save/Cancel will restore.
+        let pre = editSessions[chatID]?.preEditDraft ?? drafts[chatID] ?? ""
+        editSessions[chatID] = EditSession(message: m, preEditDraft: pre)
+        setDraft(m.content, for: chatID)
+        requestFocus(chatID: chatID)
+    }
+
+    /// Ends the edit, restoring the draft the edit displaced (message
+    /// §5 row 2: Save/Cancel preserves the pre-edit draft).
     func endEdit(chatID: String) {
-        editing = nil
-        setDraft("", for: chatID)
+        let pre = editSessions[chatID]?.preEditDraft ?? ""
+        editSessions.removeValue(forKey: chatID)
+        setDraft(pre, for: chatID)
+    }
+
+    /// Cancels any edit in `chatID` (e.g. starting a reply), restoring
+    /// the pre-edit draft.
+    func cancelEdit(chatID: String) {
+        guard editSessions[chatID] != nil else { return }
+        endEdit(chatID: chatID)
+    }
+
+    /// Ask one chat's composer to take focus (message §5 row 2). Bumps
+    /// the shared counter (observed by every composer) and records the
+    /// generation for that chat; a composer only reacts to its own chat.
+    func requestFocus(chatID: String) {
+        focusRequest += 1
+        focusGenerations[chatID] = focusRequest
+    }
+
+    /// The focus generation for `chatID` (0 = never requested).
+    func focusRequest(for chatID: String) -> Int {
+        focusGenerations[chatID] ?? 0
+    }
+
+    /// Opens the poll sheet for `chatID` (message §5 row 2).
+    func openPoll(for chatID: String) {
+        pollSheetChatID = chatID
+    }
+
+    /// Closes the poll sheet if it belongs to `chatID`.
+    func closePoll(for chatID: String) {
+        if pollSheetChatID == chatID { pollSheetChatID = nil }
+    }
+
+    /// Claims the one send for `chatID` (message §5 row 3). Returns
+    /// false when a send is already in flight — the caller must not
+    /// start another.
+    func claimSend(chatID: String) -> Bool {
+        guard !sendClaims.contains(chatID) else { return false }
+        sendClaims.insert(chatID)
+        return true
+    }
+
+    /// True while `chatID` has a claimed send in flight.
+    func sendClaimed(chatID: String) -> Bool {
+        sendClaims.contains(chatID)
+    }
+
+    /// Releases `chatID`'s send claim (always paired with a claim).
+    func releaseSend(chatID: String) {
+        sendClaims.remove(chatID)
     }
 
     /// Opens a popover; a second request replaces the first (never two).
@@ -138,11 +238,34 @@ final class ComposerModel: ObservableObject {
 /// observe. Keyed by URL (+ message for images, the cache key).
 @MainActor
 final class MediaLoader {
+    /// Bound: handles evict oldest-first past the cap (message §5 row 1).
+    /// The handles are cheap — decoded bytes stay in the shared,
+    /// already-bounded byte caches — so the cap only bounds handle +
+    /// observation cost, and a re-prefetch after eviction reloads from
+    /// those caches. Tests pin the caps (`MsgS5aRegressionTests`).
+    static let maxImages = 500
+    static let maxPreviews = 300
     private var images: [String: RemoteImageModel] = [:]
+    private var imageOrder: [String] = []
     private var previews: [String: LinkPreviewModel] = [:]
+    private var previewOrder: [String] = []
     private let demo: Bool
 
     init(demo: Bool) { self.demo = demo }
+
+    /// Handle counts (tests).
+    var imageCount: Int { images.count }
+    var previewCount: Int { previews.count }
+
+    /// Account boundary (switch/logout): drops every handle (message §5
+    /// row 1). Rows keep their own refs; a later prefetch rebuilds from
+    /// the shared byte caches.
+    func reset() {
+        images = [:]
+        imageOrder = []
+        previews = [:]
+        previewOrder = []
+    }
 
     func image(url: String, messageID: String) -> RemoteImageModel {
         let key = messageID + "\n" + url
@@ -150,6 +273,8 @@ final class MediaLoader {
         let m = RemoteImageModel(url: url, messageID: messageID,
                                  fetcher: demo ? { @Sendable url in try DemoMedia.data(for: url) } : nil)
         images[key] = m
+        imageOrder.append(key)
+        evictImagesIfNeeded()
         return m
     }
 
@@ -160,7 +285,23 @@ final class MediaLoader {
             Data("<html><head><title>\(MediaLoader.demoTitle(u))</title></head></html>".utf8)
         } : nil)
         previews[url] = m
+        previewOrder.append(url)
+        evictPreviewsIfNeeded()
         return m
+    }
+
+    private func evictImagesIfNeeded() {
+        while images.count > Self.maxImages, let oldest = imageOrder.first {
+            imageOrder.removeFirst()
+            images.removeValue(forKey: oldest)
+        }
+    }
+
+    private func evictPreviewsIfNeeded() {
+        while previews.count > Self.maxPreviews, let oldest = previewOrder.first {
+            previewOrder.removeFirst()
+            previews.removeValue(forKey: oldest)
+        }
     }
 
     nonisolated static func demoTitle(_ url: URL) -> String {
@@ -224,7 +365,9 @@ final class ConversationServices {
     /// reads or writes the real target language.
     let translation: TranslationStore
     let media: MediaLoader
-    let attachments: ComposeAttachmentsStore
+    /// Staged attachments, per chat (message §5 row 2): files staged in
+    /// one conversation can never send from another's composer.
+    private var attachmentStores: [String: ComposeAttachmentsStore] = [:]
     let isDemo: Bool
     private var gifKey: String?
     /// Key source (tests inject memory; live reads the keychain).
@@ -234,9 +377,64 @@ final class ConversationServices {
         isDemo = demo
         translation = TranslationStore(defaults: demo ? MemoryDefaults() : .standard)
         media = MediaLoader(demo: demo)
-        // Demo uploads are fabricated by `uploadPending(isDemo:)`.
-        // §106: chat file sends keep one client message id across Retry.
-        attachments = ComposeAttachmentsStore(uploadIdem: ComposeAttachmentsStore.liveIdemUpload)
+    }
+
+    /// Builds per-chat attachment stores. Tests replace this with
+    /// injected upload/size seams; production keeps the live idempotent
+    /// uploader (§106: one client message id per row across Retry).
+    var makeAttachmentStore: () -> ComposeAttachmentsStore = {
+        ComposeAttachmentsStore(uploadIdem: ComposeAttachmentsStore.liveIdemUpload)
+    }
+
+    /// The staged-attachment store for `chatID`, created on first use
+    /// (message §5 row 2: scoped to the conversation).
+    /// Demo uploads are fabricated by `uploadPending(isDemo:)`.
+    func attachments(for chatID: String) -> ComposeAttachmentsStore {
+        if let s = attachmentStores[chatID] { return s }
+        let s = makeAttachmentStore()
+        attachmentStores[chatID] = s
+        return s
+    }
+
+    /// Executes a claimed send (message §5 row 3): uploads the request's
+    /// attachments first so text and files send together, revalidates
+    /// owner + target + reply after the upload, then posts the text.
+    /// Returns whether the text was accepted (`conv.send`'s return is
+    /// the durable acceptance: optimistic bubble + journal). The caller
+    /// clears the draft and send options only on `true`; everything else
+    /// preserves user data — failed rows stay for Retry with the store's
+    /// error banner, and a moved target restores the text instead of
+    /// posting it into the wrong conversation.
+    @discardableResult
+    func performSend(_ request: ComposerSendRequest, conv: ConversationStore, currentAccountKey: String?) async -> Bool {
+        let store = attachments(for: request.chatID)
+        let files = await store.uploadPending(chatID: request.chatID, isDemo: isDemo)
+        // Uploaded rows are transient either way (their messages posted
+        // on upload); failed rows stay staged for Retry.
+        defer { store.clearFinished() }
+        guard currentAccountKey == request.accountKey, conv.chatID == request.chatID else {
+            // Navigated or switched mid-upload: nothing posts anywhere.
+            composer.setDraft(request.body, for: request.chatID)
+            return false
+        }
+        if conv.replyTarget?.id != request.reply?.id {
+            // Reply state moved during the upload (cancel or re-arm):
+            // the claimed request no longer matches user intent.
+            composer.setDraft(request.body, for: request.chatID)
+            return false
+        }
+        if !request.body.isEmpty {
+            conv.send(text: request.body, importance: request.importance,
+                      subject: request.subject, mentions: request.mentions)
+            return true
+        }
+        if isDemo, !files.isEmpty {
+            conv.send(text: files.map { "📎 \($0.name)" }.joined(separator: "\n"))
+            return true
+        }
+        // Live files-only send: each file posted its own message on
+        // upload; there is no text to accept.
+        return false
     }
 
     /// GIF search needs a Klipy key (§6.2.2): demo uses canned GIFs and
@@ -342,17 +540,32 @@ final class ConversationServices {
             }
     }
 
-    private static var registry: [ObjectIdentifier: ConversationServices] = [:]
-
-    /// The window's services (created on first use, live as long as the
-    /// window model: one per account window).
+    /// The window's services, owned by the window model itself (message §5
+    /// row 1): no static registry, so closing a window releases its
+    /// services, and a recycled object address can never alias a live
+    /// window's state.
     static func of(_ m: WindowModel) -> ConversationServices {
-        let k = ObjectIdentifier(m)
-        if let s = registry[k] { return s }
-        let s = ConversationServices(demo: m.options.demo)
-        registry[k] = s
-        s.syncListPreviews(m)
-        return s
+        m.conversationServices
+    }
+
+    /// Account boundary (switch/logout, message §5 row 1): drops every
+    /// account-owned cache the window held — drafts, send options, edit
+    /// sessions, polls, focus, marks, media handles, staged attachments,
+    /// failure marks, the GIF-key cache and cached translations — cancels
+    /// the list-preview subscription and resubscribes it to the new
+    /// graph's stores. The new account never paints the old one's state.
+    func resetForAccount(_ m: WindowModel) {
+        composer.resetForAccount()
+        media.reset()
+        // Staged rows reference local files that must not send as
+        // another account.
+        attachmentStores = [:]
+        sendFailures.clear()
+        gifKey = nil
+        translation.resetForAccount()
+        previewSync?.cancel()
+        previewSync = nil
+        syncListPreviews(m)
     }
 }
 
@@ -364,5 +577,10 @@ final class SendFailures: ObservableObject {
     func set(chatID: String, failed: Bool) {
         guard chatIDs.contains(chatID) != failed else { return }
         if failed { chatIDs.insert(chatID) } else { chatIDs.remove(chatID) }
+    }
+
+    /// Account boundary: failure marks belong to the old account's rows.
+    func clear() {
+        chatIDs = []
     }
 }

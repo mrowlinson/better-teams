@@ -66,6 +66,9 @@ struct NewMeetingSheet: View {
     @State private var online = true
     @State private var channel: ChannelTarget?
     @State private var submitted = false
+    /// The presentation this submit belongs to: the landing event closes
+    /// only it, never a sheet opened meanwhile.
+    @State private var submitGeneration: Int?
     @Environment(\.windowModel) private var model
 
     var body: some View {
@@ -89,7 +92,7 @@ struct NewMeetingSheet: View {
         }
         .onChange(of: week.scheduling) { _, busy in
             // Async (live) path: close once the created event landed.
-            if !busy, submitted, week.scheduleError == nil { model?.dismissSheet() }
+            if !busy, submitted, week.scheduleError == nil { model?.dismissSheet(generation: submitGeneration) }
         }
     }
 
@@ -103,6 +106,7 @@ struct NewMeetingSheet: View {
 
     private func schedule() {
         submitted = true
+        submitGeneration = model?.sheetGeneration
         week.schedule(subject: subject, start: CalWeek.graphDateTime(start),
                       end: CalWeek.graphDateTime(end), online: online, channel: channel)
         // Local (demo) path completes synchronously.
@@ -516,6 +520,7 @@ struct EditEventSheet: View {
         let p = patch
         let request = optionsRequest
         let wantOptions = optionsChanged
+        let gen = model?.sheetGeneration
         Task {
             if !p.isEmpty {
                 guard await week.update(meeting, patch: p, series: wholeSeries) else { return }
@@ -528,7 +533,7 @@ struct EditEventSheet: View {
                       await week.saveOptions(meeting, lobby: request.lobby, presenters: request.presenters) != nil
                 else { return }
             }
-            model?.dismissSheet()
+            model?.dismissSheet(generation: gen)
         }
     }
 }
@@ -607,8 +612,9 @@ struct DuplicateEventSheet: View {
 
     private func save() {
         let d = edited
+        let gen = model?.sheetGeneration
         Task {
-            if await week.create(d) != nil { model?.dismissSheet() }
+            if await week.create(d) != nil { model?.dismissSheet(generation: gen) }
         }
     }
 }

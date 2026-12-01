@@ -629,8 +629,11 @@ public enum CatchUpCLI {
     public static let installCommand = "curl -fsSL https://opencode.ai/install | bash"
     public static let loginCommand = "opencode auth login"
 
-    public static func arguments(model: String, prompt: String) -> [String] {
-        ["run", "--format", "json", "--model", model, prompt]
+    /// Flags only: the prompt travels on stdin (never argv — process
+    /// arguments are visible to other users via `ps`). `opencode run`
+    /// reads a piped message as the prompt.
+    public static func arguments(model: String) -> [String] {
+        ["run", "--format", "json", "--model", model]
     }
 
     /// True when a nonzero-exit blob looks like expired/missing CLI
@@ -785,17 +788,18 @@ public protocol CatchUpCLIRunner: Sendable {
 }
 
 /// Live runner: resolves `opencode` on PATH (+ brew locations GUI
-/// apps miss), runs `opencode run --format json --model <m> <prompt>`
-/// with a timeout, captures stdout/stderr.
+/// apps miss), runs `opencode run --format json --model <m>` with the
+/// prompt on stdin and a timeout, captures stdout/stderr.
 ///
-/// Each pipe drains on its OWN blocking-pool worker from first byte
+/// The prompt travels on stdin, never argv (visible via `ps`). Each
+/// pipe drains on its OWN blocking-pool worker from first byte
 /// to EOF while the supervisor only polls liveness: waiting for exit
 /// before the first read deadlocks once a pipe buffer fills, and
 /// sequential availableData polls deadlock too (an empty pipe blocks
 /// while the child fills the other one). The deadline is monotonic;
 /// cancellation and the timeout both terminate (TERM, grace, SIGKILL)
-/// and reap the child. stdin is closed: the child can never block on
-/// our input.
+/// and reap the child. stdin carries one bounded write, then closes:
+/// the child can never block on our input.
 public struct ProcessCatchUpCLIRunner: CatchUpCLIRunner {
     /// Test seam: explicit executable (live resolves `opencode`).
     public var executableURL: URL?
@@ -818,17 +822,26 @@ public struct ProcessCatchUpCLIRunner: CatchUpCLIRunner {
         }
         let process = Process()
         process.executableURL = executable
-        process.arguments = CatchUpCLI.arguments(model: model, prompt: prompt)
+        process.arguments = CatchUpCLI.arguments(model: model)
         let outPipe = Pipe()
         let errPipe = Pipe()
+        let inPipe = Pipe()
         process.standardOutput = outPipe
         process.standardError = errPipe
-        process.standardInput = FileHandle.nullDevice
+        process.standardInput = inPipe
         do {
             try process.run()
         } catch {
             throw Self.launchError(error)
         }
+        // One bounded stdin write, then close: prompts fit the chunk
+        // budget (single-digit KB, far under the 64KB pipe buffer), so
+        // this cannot block; closing delivers EOF even if the child
+        // never reads, so it can never block on our input either.
+        if let data = prompt.data(using: .utf8) {
+            try? inPipe.fileHandleForWriting.write(contentsOf: data)
+        }
+        try? inPipe.fileHandleForWriting.close()
         // Concurrent pumps: blocking chunk reads to EOF on pool
         // workers. The supervisor below never touches the pipes.
         let outPump = Task.blocking(priority: .utility) {

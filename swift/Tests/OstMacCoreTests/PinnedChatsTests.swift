@@ -468,7 +468,8 @@ final class PinnedChatsTests: XCTestCase {
         model.pin("8:c")
         XCTAssertEqual(model.displayChats.map(\.id), ["8:a", "8:b", "8:c"])
         // The Pinned section's .onMove drives this: first row to last.
-        model.movePinned(from: IndexSet(integer: 0), to: 3)
+        model.movePinned(visibleIDs: model.displayChats.map(\.id),
+                         from: IndexSet(integer: 0), to: 3)
         XCTAssertEqual(model.displayChats.map(\.id), ["8:b", "8:c", "8:a"])
         // Stored rows stay recency-ordered (existing contract).
         XCTAssertEqual(model.chats.map(\.id), ["8:a", "8:b", "8:c"])

@@ -100,6 +100,7 @@ struct TimeOffRequestSheet: View {
     private func save() {
         busy = true
         error = nil
+        let gen = model?.sheetGeneration
         Task {
             do {
                 let stamp: (Date) -> String = { graphStamp($0) }
@@ -109,7 +110,7 @@ struct TimeOffRequestSheet: View {
                                                          in: .whitespacesAndNewlines).isEmpty
                                                          ? nil : message)
                 store.note("Time-off request sent.")
-                model?.dismissSheet()
+                model?.dismissSheet(generation: gen)
             } catch {
                 self.error = shiftsWriteError(error)
             }
@@ -168,6 +169,7 @@ struct AddShiftSheet: View {
     private func save() {
         busy = true
         error = nil
+        let gen = model?.sheetGeneration
         Task {
             do {
                 let cal = Calendar.current
@@ -181,7 +183,7 @@ struct AddShiftSheet: View {
                 try await store.createShift(userID: userID, start: at(start), end: at(end),
                                             displayName: name, theme: theme, notes: notes)
                 store.note("Draft shift added. Publish to share it.")
-                model?.dismissSheet()
+                model?.dismissSheet(generation: gen)
             } catch {
                 self.error = shiftsWriteError(error)
             }
@@ -228,6 +230,7 @@ struct SwapRequestSheet: View {
     private func save() {
         busy = true
         error = nil
+        let gen = model?.sheetGeneration
         Task {
             do {
                 try await store.createSwapRequest(shiftID: shiftID, receiverUserID: receiverID,
@@ -235,7 +238,7 @@ struct SwapRequestSheet: View {
                                                      in: .whitespacesAndNewlines).isEmpty
                                                      ? nil : message)
                 store.note("Swap request sent.")
-                model?.dismissSheet()
+                model?.dismissSheet(generation: gen)
             } catch {
                 self.error = shiftsWriteError(error)
             }

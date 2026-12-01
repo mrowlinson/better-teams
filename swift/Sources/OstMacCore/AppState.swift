@@ -1154,6 +1154,7 @@ public final class AppState: ObservableObject {
             // muted + unread): the same adoption a fetched page gets.
             rules.adoptServerMutes(DemoData.chats)
             chats.deletePolicy = .allowed
+            chats.allowsLocalDelete = true // demo has no server delete
             chats.manage = .demo // GAPL2: rename / add / remove stay in memory
             unread.seed(ChatListSeed.unreadSeeds(DemoData.chats, mutedIDs: Set(DemoData.chats.filter { $0.muted == true }.map(\.id))))
         } else {
@@ -1806,7 +1807,7 @@ public final class AppState: ObservableObject {
         calWeek.accountID = id
         calWeek.refresh()
         approvals.resetForAccount()
-        actionItems.reset()
+        actionItems.invalidateForAccountChange()
         notes.resetForAccount(accountID: id)
         filePeople.clear()
         contacts.resetForAccount(pinKey: ContactsStore.pinKey(for: id))
@@ -4534,6 +4535,12 @@ public final class AppState: ObservableObject {
                 // withdraws its reminders through the subscriber.
                 // Expiry/refresh failures keep them for re-sign-in.
                 meetings.resetForAccount()
+                // msg-s8a: sign-out destroys the catch-up session too —
+                // summaries, mentions and action items are account-private
+                // and must not survive logout (same keep-on-expiry rule).
+                catchUp.invalidateForAccountChange()
+                catchUpDigest.invalidateForAccountChange()
+                actionItems.invalidateForAccountChange()
             }
             unread.markAllRead() // om-notifbadge: counts clear on sign-out
             mentions.markAllRead() // om-mention-alerts: flags + dock clear on sign-out

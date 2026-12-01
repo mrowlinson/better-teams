@@ -197,7 +197,7 @@ struct ChatListPane: View {
                 Section {
                     if !state.isCollapsed(.pinned) {
                         ForEach(pinned) { c in row(c, pinned: true, now: now) }
-                            .onMove(perform: chats.movePinned)
+                            .onMove { chats.movePinned(visibleIDs: pinned.map(\.id), from: $0, to: $1) }
                     }
                 } header: {
                     ChatSectionHeader(section: .pinned, state: state, model: m)

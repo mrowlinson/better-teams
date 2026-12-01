@@ -229,7 +229,10 @@ public final class SearchModel {
 
     /// Return / double-click: open the result in its section and leave
     /// search mode (§5.5 "Return on a top hit opens it and exits").
+    /// An implicit top hit never opens while results are still landing:
+    /// that hit belongs to the previous query.
     func activate(_ id: SearchResultID?) {
+        if id == nil && isSearching { return }
         guard let id = id ?? firstResult(), let m = window, let nav = m.navigator else { return }
         m.app?.searchRecents.record(query)
         switch id {

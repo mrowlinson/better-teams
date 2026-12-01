@@ -81,8 +81,16 @@ struct Composer: View {
         composer.draft(chatID).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    /// One eligibility gate for every input path (message §5 row 3):
+    /// button, Return, ⌘Return and Send Now all funnel through
+    /// `submit`, so the keyboard can no longer bypass `canSend`.
     private var canSend: Bool {
-        !trimmed.isEmpty || (!attachments.attachments.isEmpty && composer.editing == nil && !attachments.uploading)
+        ComposerSendPolicy.canSend(
+            hasBody: !trimmed.isEmpty,
+            hasStaged: !attachments.attachments.isEmpty,
+            editing: composer.edit(for: chatID) != nil,
+            uploading: attachments.uploading,
+            sendClaimed: composer.sendClaimed(chatID: chatID))
     }
 
     /// People to mention: other people in this conversation (you are
@@ -119,7 +127,7 @@ struct Composer: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
           VStack(alignment: .leading, spacing: 6) {
-            if let editing = composer.editing {
+            if let editing = composer.edit(for: chatID) {
                 chip(symbol: "pencil", title: "Editing Message", detail: ConversationStore.quotePreview(editing.content),
                      cancel: "Cancel Editing") { composer.endEdit(chatID: chatID) }
             } else if let reply = conv.replyTarget {
@@ -153,16 +161,17 @@ struct Composer: View {
             // Evidence captures leave the field unfocused: a focused
             // field draws the system input-source bubble at its caret,
             // over the accessory buttons.
-            if !(model?.options.evidence ?? false) { composer.focusRequest += 1 }
+            if !(model?.options.evidence ?? false) { composer.requestFocus(chatID: chatID) }
             if evidenceFormatBar { showFormat = true }
             applyEvidencePopover()
         }
         .onChange(of: chatID) {
             composer.popover = nil
-            composer.editing = nil
+            // Per-chat edit sessions survive chat switches (message §5
+            // row 2): no cross-chat clear.
             // Same evidence guard as onAppear: a route that lands on a
             // chat after launch must not focus the field either.
-            if !(model?.options.evidence ?? false) { composer.focusRequest += 1 }
+            if !(model?.options.evidence ?? false) { composer.requestFocus(chatID: chatID) }
         }
     }
 
@@ -205,11 +214,11 @@ struct Composer: View {
             importanceMenu
             iconButton("paperclip", "Attach Files") { attach() }
             iconButton("face.smiling", "Emoji & Symbols") {
-                composer.focusRequest += 1
+                composer.requestFocus(chatID: chatID)
                 NSApp.orderFrontCharacterPalette(nil)
             }
-            iconButton("chart.bar", "Create Poll") { composer.showPollSheet = true }
-                .sheet(isPresented: $composer.showPollSheet) {
+            iconButton("chart.bar", "Create Poll") { composer.openPoll(for: chatID) }
+                .sheet(isPresented: pollSheetBinding) {
                     PollComposerSheet(conv: conv)
                 }
             if services.hasGIFKey {
@@ -228,7 +237,7 @@ struct Composer: View {
                 TemplatesMenu(store: canned) { body in
                     let d = composer.draft(chatID)
                     composer.setDraft(d.isEmpty ? body : d + (d.hasSuffix(" ") ? "" : " ") + body, for: chatID)
-                    composer.focusRequest += 1
+                    composer.requestFocus(chatID: chatID)
                 }
             }
         }
@@ -306,6 +315,13 @@ struct Composer: View {
                 set: { composer.setSubject($0, for: chatID) })
     }
 
+    /// This composer's poll-sheet binding: scoped to its chat (message §5
+    /// row 2), so a sheet staged in one window never opens in another.
+    private var pollSheetBinding: Binding<Bool> {
+        Binding(get: { composer.pollSheetChatID == chatID },
+                set: { if !$0 { composer.closePoll(for: chatID) } })
+    }
+
     /// Routes a bar tap or shortcut through the text view (single path,
     /// so both see the same selection + IME guard).
     private func requestFormat(_ action: ComposerFormatAction) {
@@ -325,7 +341,7 @@ struct Composer: View {
 
     private var field: some View {
         ComposerTextView(
-            text: draft, height: $fieldHeight, focusRequest: composer.focusRequest, scale: scale,
+            text: draft, height: $fieldHeight, focusRequest: composer.focusRequest(for: chatID), scale: scale,
             formatSeq: formatSeq, formatAction: formatAction,
             onSubmit: submit, onCommand: handleCommand,
             onFormat: requestFormat,
@@ -334,7 +350,7 @@ struct Composer: View {
             .frame(height: fieldHeight)
             .overlay(alignment: .topLeading) {
                 if composer.draft(chatID).isEmpty {
-                    Text(composer.editing != nil ? "Edit message" : placeholder)
+                    Text(composer.edit(for: chatID) != nil ? "Edit message" : placeholder)
                         .font(AppFont.body(scale))
                         .foregroundStyle(.tertiary)
                         .lineLimit(1)
@@ -362,7 +378,7 @@ struct Composer: View {
 
     @ViewBuilder
     private var sendButton: some View {
-        if composer.editing != nil {
+        if composer.edit(for: chatID) != nil {
             // Editing saves in place: no Send Later, so no pull-down
             // chevron (§6.2.2), just the Save Edit button.
             Button(action: submit) {
@@ -506,41 +522,51 @@ struct Composer: View {
     private func pickMention(_ name: String) {
         composer.setDraft(MentionTrigger.complete(composer.draft(chatID), with: name), for: chatID)
         composer.popover = nil
-        composer.focusRequest += 1
+        composer.requestFocus(chatID: chatID)
     }
 
     private func submit() {
+        // Every input path funnels here (message §5 row 3).
+        guard canSend else { return }
         let text = composer.draft(chatID)
-        if let editing = composer.editing {
+        if let editing = composer.edit(for: chatID) {
             let body = CodeBlocks.sendBody(for: text)
             guard !body.isEmpty else { return }
             if body != editing.content { conv.edit(messageID: editing.id, text: body) }
+            // Save/Cancel restores the pre-edit draft (row 2).
             composer.endEdit(chatID: chatID)
             return
         }
         let body = CodeBlocks.sendBody(for: text)
-        if !attachments.attachments.isEmpty {
-            let store = attachments
-            let demo = services.isDemo
-            let id = chatID
-            Task { @MainActor in
-                let files = await store.uploadPending(chatID: id, isDemo: demo)
-                if demo, !files.isEmpty {
-                    conv.send(text: files.map { "📎 \($0.name)" }.joined(separator: "\n"))
-                }
-                store.clearFinished()
+        // The one immutable claim for this send (message §5 row 3):
+        // owner, target, reply, options and staged attachment IDs are
+        // frozen here, once, for all input paths.
+        let request = ComposerSendRequest(
+            accountKey: model?.accountKey ?? "",
+            chatID: chatID,
+            body: body,
+            // COMPOSER-B: thread importance/subject/mentions (a fresh
+            // post starts plain — reset only after acceptance).
+            importance: composer.importance(for: chatID),
+            subject: isChannel ? composer.subject(for: chatID) : "",
+            mentions: MentionWire.resolve(in: body, channel: isChannel),
+            reply: conv.replyTarget,
+            attachmentIDs: attachments.pendingUploads.map(\.id))
+        guard !request.body.isEmpty || !request.attachmentIDs.isEmpty else { return }
+        guard composer.claimSend(chatID: chatID) else { return }
+        Task { @MainActor in
+            defer { composer.releaseSend(chatID: request.chatID) }
+            guard await services.performSend(request, conv: conv, currentAccountKey: model?.accountKey) else { return }
+            // Durably accepted (message §5 row 3): a fresh post starts
+            // plain — options and draft clear only here, never before.
+            composer.resetSendOptions(chatID: chatID)
+            // Mid-upload draft edits win over the claimed body: only
+            // clear an untouched draft, never the user's new typing.
+            if composer.draft(request.chatID) == request.body {
+                composer.setDraft("", for: request.chatID)
             }
+            composer.popover = nil
         }
-        guard !body.isEmpty else { composer.setDraft("", for: chatID); return }
-        // COMPOSER-B: thread importance/subject/mentions, then reset (a
-        // fresh post starts plain).
-        conv.send(text: body,
-                  importance: composer.importance(for: chatID),
-                  subject: isChannel ? composer.subject(for: chatID) : "",
-                  mentions: MentionWire.resolve(in: body, channel: isChannel))
-        composer.resetSendOptions(chatID: chatID)
-        composer.setDraft("", for: chatID)
-        composer.popover = nil
     }
 
     private func attach() {

@@ -63,6 +63,78 @@ final class CatchUpOnDeviceTests: XCTestCase {
                           CatchUpChunker.contextTokens)
     }
 
+    func testTruncationIsInEstimatedBytesNotCharacters() {
+        // 漢 is 3 UTF-8 bytes: a character-count cut would overshoot ~3x.
+        let cjk = "Ava Stone: " + String(repeating: "漢", count: 3000)
+        for c in CatchUpChunker.chunks([cjk]) {
+            XCTAssertLessThanOrEqual(CatchUpChunker.estimateTokens(c), CatchUpChunker.inputBudget)
+        }
+        // Small budget pins the unit: 8 CJK chars fit 24 bytes, not 24 chars.
+        let small = CatchUpChunker.chunks(["Ava Stone: " + String(repeating: "漢", count: 20)], budget: 10)
+        XCTAssertEqual(small.count, 1)
+        XCTAssertLessThanOrEqual(CatchUpChunker.estimateTokens(small[0]), 10)
+        // Emoji (4-byte scalars) never split: the cut lands on a boundary.
+        let emoji = CatchUpChunker.chunks([String(repeating: "😀", count: 100)], budget: 10)
+        XCTAssertEqual(emoji.count, 1)
+        XCTAssertLessThanOrEqual(CatchUpChunker.estimateTokens(emoji[0]), 10)
+        // Degenerate budgets pack nothing instead of overflowing.
+        XCTAssertEqual(CatchUpChunker.chunks(["Ava Stone: hi"], budget: 0), [])
+        XCTAssertEqual(CatchUpChunker.chunks(["Ava Stone: hi"], budget: -3), [])
+    }
+
+    /// Streaming-capable transport that records the maxTokens it gets.
+    private final class RecordingStreamTransport: CatchUpStreamingTransport, @unchecked Sendable {
+        struct Call { let prompt: String; let maxTokens: Int? }
+        private(set) var calls: [Call] = []
+        var stub = "SUMMARY: ok"
+        func complete(baseURL _: String, apiKey _: String, model _: String, prompt: String) async throws -> String {
+            calls.append(Call(prompt: prompt, maxTokens: nil))
+            return stub
+        }
+        func stream(prompt: String, maxTokens: Int?,
+                    onPartial: @escaping @Sendable (String) -> Void) async throws -> String
+        {
+            calls.append(Call(prompt: prompt, maxTokens: maxTokens))
+            onPartial(stub)
+            return stub
+        }
+    }
+
+    func testMapNotesHonorMaxTokensWithoutPartials() async throws {
+        // Long thread, NO onPartial: map/notes must still carry limits.
+        let t = RecordingStreamTransport()
+        let engine = OnDeviceCatchUpEngine(transport: t)
+        let long = (10 ..< 99).map { msg("\($0)", content: String(repeating: "status update ", count: 40)) }
+        guard case let .mapReduce(n) = OnDeviceCatchUpEngine.plan(messages: long, previous: nil) else {
+            return XCTFail("long thread must chunk")
+        }
+        _ = try await engine.summarize(messages: long)
+        XCTAssertEqual(t.calls.count, n + 1, "one notes call per chunk + one combine")
+        for c in t.calls.dropLast() {
+            XCTAssertEqual(c.maxTokens, CatchUpChunker.notesResponseTokens, "map calls are capped")
+        }
+        XCTAssertEqual(t.calls.last!.maxTokens, CatchUpChunker.finalResponseTokens, "combine is capped")
+    }
+
+    func testNoProgressReduceStillFitsEstimate() async throws {
+        // Notes the model never caps: every note alone overflows, so no
+        // reduce pass shrinks and the combine must split, not overshoot.
+        let note = String(repeating: "wxyz ", count: 1800) // ~3000 tokens
+        let t = CatchUpCannedTransport(stub: note)
+        let engine = OnDeviceCatchUpEngine(transport: t)
+        let long = (10 ..< 99).map { msg("\($0)", content: String(repeating: "status update ", count: 40)) }
+        guard case let .mapReduce(n) = OnDeviceCatchUpEngine.plan(messages: long, previous: nil) else {
+            return XCTFail("long thread must chunk")
+        }
+        _ = try await engine.summarize(messages: long)
+        XCTAssertEqual(t.prompts.count, n + 1, "map calls + one combine still issued")
+        let combine = t.prompts.last!
+        XCTAssertLessThanOrEqual(
+            CatchUpChunker.estimateTokens(combine),
+            CatchUpChunker.inputBudget + CatchUpChunker.overheadTokens,
+            "split combine stays inside the window")
+    }
+
     func testPromptsCarryNoExampleContent() {
         let p = CatchUpPrompts.final(transcript: "")
         for bad in ["Thursday", "Ava", "onboarding", "e.g.", "for example", "Example"] {

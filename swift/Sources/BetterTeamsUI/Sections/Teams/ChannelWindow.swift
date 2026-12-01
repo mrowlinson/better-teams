@@ -116,7 +116,8 @@ struct ChannelPopoutView: View {
                 Divider()
                 Composer(chatID: channel.channelId, chatName: channel.name,
                          placeholder: "Start a post in #\(channel.name)", conv: conv,
-                         composer: services.composer, attachments: services.attachments, services: services)
+                         composer: services.composer, attachments: services.attachments(for: channel.channelId),
+                         services: services)
             }
             .translationTask(TranslationSession.Configuration(target: services.translation.sessionTarget)) { session in
                 services.translation.attached(session)

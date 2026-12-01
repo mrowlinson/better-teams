@@ -1934,7 +1934,9 @@ public final class FrameHost {
         // The popup's own navigations (every frame) pass the same Teams
         // web guard as the pane (R8): the sheet is its navigation delegate.
         sheet.guardHost = self
-        guard window.presenter?.present(sheet, request: SheetRequest("webPopup", in: window.nav.section)) == true
+        // An external native end (no Cancel/finish) still drops the popup.
+        guard window.presenter?.present(sheet, request: SheetRequest("webPopup", in: window.nav.section),
+                                        onExternalClose: { [weak self] in self?.closePopup(child) }) != nil
         else { return nil }
         popup = child
         return child
@@ -1949,13 +1951,20 @@ public final class FrameHost {
         else { return false }
         let web = makeSignInWebView()
         return await withCheckedContinuation { cont in
-            let sheet = WebAuthSheet(web: web, start: start, redirectURI: TeamsJSPolicy.nativeRedirect) { [weak self] cb in
+            var done = false
+            let finish: (Bool) -> Void = { [weak self] ok in
+                guard !done else { return }
+                done = true
                 if self?.popup === web { self?.popup = nil }
                 self?.window?.dismissSheet()
-                cont.resume(returning: cb.map(TeamsJSPolicy.consentGranted(callbackURL:)) ?? false)
+                cont.resume(returning: ok)
+            }
+            let sheet = WebAuthSheet(web: web, start: start, redirectURI: TeamsJSPolicy.nativeRedirect) { cb in
+                finish(cb.map(TeamsJSPolicy.consentGranted(callbackURL:)) ?? false)
             }
             sheet.guardHost = self
-            guard window.presenter?.present(sheet, request: SheetRequest("webPopup", in: window.nav.section)) == true
+            guard window.presenter?.present(sheet, request: SheetRequest("webPopup", in: window.nav.section),
+                                            onExternalClose: { finish(false) }) != nil
             else { return cont.resume(returning: false) }
             popup = web
         }
@@ -1999,7 +2008,8 @@ public final class FrameHost {
             js.onAuthResult = { ok, result in finish(ok, result) }
             let sheet = WebAuthSheet(web: web, start: url, redirectURI: "") { _ in finish(false, "CancelledByUser") }
             sheet.guardHost = self
-            guard window.presenter?.present(sheet, request: SheetRequest("webPopup", in: window.nav.section)) == true
+            guard window.presenter?.present(sheet, request: SheetRequest("webPopup", in: window.nav.section),
+                                            onExternalClose: { finish(false, "CancelledByUser") }) != nil
             else { return finish(false, "CancelledByUser") }
             once.shown = true
             popup = web

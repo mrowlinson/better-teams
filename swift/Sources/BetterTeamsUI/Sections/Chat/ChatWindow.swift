@@ -327,12 +327,12 @@ struct ChatPopoutView: View {
                 }
                 Divider()
                 Composer(chatID: chatID, chatName: name, placeholder: "Message \(name)", conv: conv,
-                         composer: services.composer, attachments: services.attachments, services: services)
+                         composer: services.composer, attachments: services.attachments(for: chatID), services: services)
             }
             .dropDestination(for: URL.self) { urls, _ in
                 let files = urls.filter(\.isFileURL)
                 guard !files.isEmpty else { return false }
-                services.attachments.stage(urls: files)
+                services.attachments(for: chatID).stage(urls: files)
                 return true
             }
             .translationTask(TranslationSession.Configuration(target: services.translation.sessionTarget)) { session in

@@ -21,6 +21,10 @@ public final class WindowModel {
     @ObservationIgnored public private(set) var accountKey: String
     @ObservationIgnored public let options: LaunchOptions
     @ObservationIgnored public let frameHost: FrameHost
+    /// Window-owned conversation services (message §5 row 1): created
+    /// with the window, invalidated on account transition, released with
+    /// it — no static registry, no recycled-address keys.
+    @ObservationIgnored let conversationServices: ConversationServices
     public let nav = NavigationModel()
     public let rail: RailModel
     public let search = SearchModel()
@@ -50,6 +54,8 @@ public final class WindowModel {
         self.options = options
         self.rail = RailModel(accountKey: accountKey, persist: !options.evidence)
         self.frameHost = FrameHost(accountKey: accountKey)
+        self.conversationServices = ConversationServices(demo: options.demo)
+        conversationServices.syncListPreviews(self)
         search.window = self
         frameHost.window = self
         if let store = (graph as? AppState)?.density {
@@ -71,6 +77,9 @@ public final class WindowModel {
         providers = [:]
         rail.resetForAccount(id)
         frameHost.resetForAccount(id)
+        // Message §5 row 1: the window's conversation caches belong to
+        // the old account — drafts, media, attachments, translations.
+        conversationServices.resetForAccount(self)
         if !options.evidence {
             frameHost.library.onCatalogPinned = { [weak self] ids in self?.seedCatalogPins(ids) }
         }
@@ -119,9 +128,18 @@ public final class WindowModel {
     func setSheet(_ r: SheetRequest?) { sheet = r }
 
     /// Presents a section-declared sheet (refused while one is up, R17).
-    public func presentSheet(_ r: SheetRequest) { presenter?.present(r) }
+    /// Returns the presentation token, nil when refused.
+    @discardableResult
+    public func presentSheet(_ r: SheetRequest) -> Int? { presenter?.present(r) }
 
-    public func dismissSheet() { presenter?.dismiss() }
+    /// The token of the current presentation, if any. Sheets capture it
+    /// at action start and dismiss with it when async work completes, so
+    /// a late completion never closes a newer sheet.
+    public var sheetGeneration: Int? { presenter?.currentGeneration }
+
+    /// Dismisses the visible sheet, or only the presentation matching
+    /// `generation` (async write completions pass their captured token).
+    public func dismissSheet(generation: Int? = nil) { presenter?.dismiss(generation: generation) }
 
     /// Destructive confirmation alert (§9.5), through the one presenter.
     func confirm(title: String, message: String, action: String, perform: @escaping () -> Void,

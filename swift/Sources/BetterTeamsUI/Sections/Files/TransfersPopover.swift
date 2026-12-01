@@ -140,7 +140,7 @@ struct TransferRow: View {
     private var sizeLine: String {
         let total = transfer.size
         guard total > 0 else { return transfer.origin }
-        let done = UInt64(Double(total) * (transfer.progress ?? 0))
+        let done = FilesFormat.doneBytes(total: total, progress: transfer.progress)
         return "\(FilesFormat.size(done)) of \(FilesFormat.size(total))"
     }
 }

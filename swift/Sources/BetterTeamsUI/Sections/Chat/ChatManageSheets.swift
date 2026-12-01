@@ -89,10 +89,11 @@ struct RenameChatSheet: View {
         guard !saving else { return }
         saving = true
         failure = nil
+        let gen = model?.sheetGeneration
         Task { @MainActor in
             let ok = await chats.renameChat(chatID: chatID, topic: topic, roster: roster, ownUserID: ownUserID)
             saving = false
-            if ok { model?.dismissSheet() } else { failure = chats.manageError }
+            if ok { model?.dismissSheet(generation: gen) } else { failure = chats.manageError }
         }
     }
 }
@@ -201,11 +202,12 @@ struct AddPeopleSheet: View {
         failure = nil
         let chosen = people
         let share = history
+        let gen = model?.sheetGeneration
         Task { @MainActor in
             let failed = await chats.addPeople(chatID: chatID, people: chosen, history: share, roster: roster)
             adding = false
             if failed.isEmpty, chats.manageError == nil {
-                model?.dismissSheet()
+                model?.dismissSheet(generation: gen)
             } else {
                 // Keep only the people who were not added, so Add again
                 // retries just those (the others are already members).

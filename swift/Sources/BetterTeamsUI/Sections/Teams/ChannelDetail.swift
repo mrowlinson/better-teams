@@ -79,10 +79,11 @@ struct ChannelDetail: View {
         return nil
     }
 
-    /// Manage controls need the live store open on this channel (never
-    /// in demo: the demo row is seeded, not fetched).
+    /// Manage controls need the live store open on this channel under
+    /// this account (never in demo: the demo row is seeded, not fetched).
     private func canManage(_ m: WindowModel) -> Bool {
         !m.options.demo && tabsStore.channelID == channel.channelId
+            && tabsStore.accountKey == m.accountKey
     }
 
     var body: some View {
@@ -111,13 +112,12 @@ struct ChannelDetail: View {
                 case .add:
                     ChannelTabAddSheet(name: $draftName, url: $draftURL) {
                         Task {
-                            await tabsStore.add(
-                                name: draftName, url: Self.blankToNil(draftURL))
-                            if tabsStore.manageError != nil {
+                            if let added = await tabsStore.add(
+                                name: draftName, url: Self.blankToNil(draftURL)) {
+                                select(tab: .web(added.id), model)
+                            } else if tabsStore.manageError != nil {
                                 manageFailed = tabsStore.manageError
                                 tabsStore.clearManageError()
-                            } else if let added = tabsStore.tabs.first(where: { $0.name == draftName }) {
-                                select(tab: .web(added.id), model)
                             }
                             manageSheet = nil
                         }
@@ -256,12 +256,13 @@ struct ChannelDetail: View {
                 Divider()
                 Composer(chatID: channel.channelId, chatName: channel.name,
                          placeholder: "Start a post in #\(channel.name)", conv: conv,
-                         composer: services.composer, attachments: services.attachments, services: services)
+                         composer: services.composer, attachments: services.attachments(for: channel.channelId),
+                         services: services)
             }
             .dropDestination(for: URL.self) { urls, _ in
                 let files = urls.filter(\.isFileURL)
                 guard !files.isEmpty else { return false }
-                services.attachments.stage(urls: files)
+                services.attachments(for: channel.channelId).stage(urls: files)
                 return true
             }
             .translationTask(TranslationSession.Configuration(target: services.translation.sessionTarget)) { session in

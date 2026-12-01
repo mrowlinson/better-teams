@@ -84,8 +84,11 @@ public enum CatchUpChunker {
 
     /// Greedy line packing: every chunk's estimate stays within
     /// `budget` (a single oversized line is truncated to fit). Keeps
-    /// only the newest `maxChunks` chunks, oldest first.
+    /// only the newest `maxChunks` chunks, oldest first. A degenerate
+    /// budget packs nothing (the engine then reports empty, never an
+    /// oversized prompt).
     public static func chunks(_ lines: [String], budget: Int = inputBudget, maxChunks: Int = maxChunks) -> [String] {
+        guard budget > 0, maxChunks > 0 else { return [] }
         var out: [String] = []
         var cur: [String] = []
         var curTokens = 0
@@ -93,7 +96,9 @@ public enum CatchUpChunker {
         for raw in lines.reversed() {
             var line = raw
             if estimateTokens(line) + 1 > budget {
-                line = String(line.prefix(max(0, (budget - 2) * 3)))
+                // The estimate counts UTF-8 BYTES, so the cut must too:
+                // a character-count prefix overshoots ~3x on CJK/emoji.
+                line = truncate(line, toByteBudget: max(0, (budget - 2) * 3))
             }
             let t = estimateTokens(line) + 1 // + newline
             if curTokens + t > budget, !cur.isEmpty {
@@ -107,6 +112,19 @@ public enum CatchUpChunker {
         }
         if !cur.isEmpty, out.count < maxChunks { out.append(cur.reversed().joined(separator: "\n")) }
         return out.reversed()
+    }
+
+    /// Truncate to a UTF-8 byte budget at a scalar boundary (never
+    /// splits a character; the cut byte is always ASCII or a lead
+    /// byte, so the prefix is valid UTF-8 as-is).
+    static func truncate(_ line: String, toByteBudget bytes: Int) -> String {
+        if bytes <= 0 { return "" }
+        let utf8 = line.utf8
+        guard utf8.count > bytes else { return line }
+        var end = bytes
+        // Back off over continuation bytes to a scalar boundary.
+        while end > 0, utf8[utf8.index(utf8.startIndex, offsetBy: end)] & 0xC0 == 0x80 { end -= 1 }
+        return String(decoding: utf8.prefix(end), as: UTF8.self)
     }
 }
 
@@ -349,7 +367,9 @@ public struct OnDeviceCatchUpEngine: Sendable {
                 let n = try await call(CatchUpPrompts.notes(chunk: c), maxTokens: CatchUpChunker.notesResponseTokens, onPartial: nil)
                 notes.append(n.trimmingCharacters(in: .whitespacesAndNewlines))
             }
-            // Hierarchical reduce: combine groups until one fits.
+            // Hierarchical reduce: combine groups until one fits. A
+            // pass that cannot shrink the notes must not issue an
+            // oversized combine: split (newest notes that fit) instead.
             var joined = notes.joined(separator: "\n")
             while CatchUpChunker.estimateTokens(joined) > CatchUpChunker.inputBudget, notes.count > 1 {
                 let groups = CatchUpChunker.chunks(notes, maxChunks: .max)
@@ -362,10 +382,36 @@ public struct OnDeviceCatchUpEngine: Sendable {
                 notes = next
                 joined = notes.joined(separator: "\n")
             }
+            if CatchUpChunker.estimateTokens(joined) > CatchUpChunker.inputBudget {
+                joined = Self.fitNotes(notes)
+            }
             try Task.checkCancellation()
             return try await call(CatchUpPrompts.combine(notes: joined),
                                   maxTokens: CatchUpChunker.finalResponseTokens, onPartial: onPartial)
         }
+    }
+
+    /// No-progress backstop for the hierarchical reduce: the newest
+    /// notes that fit the estimate (same newest-wins policy as
+    /// chunks). One oversized newest note is cut to the estimate
+    /// rather than dropped; an empty result cannot happen (the loop
+    /// only calls this when at least one note exists).
+    static func fitNotes(_ notes: [String]) -> String {
+        var kept: [String] = []
+        var used = 0
+        for n in notes.reversed() {
+            if kept.isEmpty {
+                let cut = CatchUpChunker.truncate(n, toByteBudget: max(0, (CatchUpChunker.inputBudget - 1) * 3))
+                kept.append(cut)
+                used = CatchUpChunker.estimateTokens(cut) + 1
+            } else {
+                let t = CatchUpChunker.estimateTokens(n) + 1
+                guard used + t <= CatchUpChunker.inputBudget else { break }
+                kept.append(n)
+                used += t
+            }
+        }
+        return kept.reversed().joined(separator: "\n")
     }
 
     /// Lines after `id` (nil when `id` is no longer in the window —
@@ -377,8 +423,12 @@ public struct OnDeviceCatchUpEngine: Sendable {
 
     private func call(_ prompt: String, maxTokens: Int, onPartial: (@Sendable (String) -> Void)?) async throws -> String {
         let text: String
-        if let onPartial, let s = transport as? any CatchUpStreamingTransport {
-            text = try await s.stream(prompt: prompt, maxTokens: maxTokens, onPartial: onPartial)
+        if let s = transport as? any CatchUpStreamingTransport {
+            // Response limits bind on every path: streaming-capable
+            // transports get maxTokens even for map/notes calls whose
+            // partials nobody shows (dropped here, not lost).
+            let partial: @Sendable (String) -> Void = onPartial ?? { _ in }
+            text = try await s.stream(prompt: prompt, maxTokens: maxTokens, onPartial: partial)
         } else {
             text = try await transport.complete(baseURL: "", apiKey: "", model: "", prompt: prompt)
         }

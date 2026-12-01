@@ -96,9 +96,9 @@ final class TimelineActions {
     func moreReactions(_ m: ChatMessage) { services.composer.show(.reaction(messageID: m.id)) }
 
     func reply(_ m: ChatMessage) {
-        services.composer.editing = nil
+        if let id = chatID { services.composer.cancelEdit(chatID: id) }
         conv.beginReply(to: m)
-        services.composer.focusRequest += 1
+        if let id = chatID { services.composer.requestFocus(chatID: id) }
     }
 
     func forward(_ m: ChatMessage) {

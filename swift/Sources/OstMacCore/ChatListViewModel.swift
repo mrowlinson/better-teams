@@ -70,8 +70,13 @@ public final class ChatListViewModel: ObservableObject, ChatSelection {
     /// Last refused Mark as read/unread (AppState sets it).
     @Published public var readStateError: String?
     /// Delete chat for the owner (chat id, newest message ms); nil = no
-    /// server delete (demo removes locally).
+    /// server delete (refused unless `allowsLocalDelete`).
     public var deleter: (@MainActor (String, Int64?) async throws -> Void)?
+    /// Demo/evidence escape hatch: local-only removal without a server
+    /// delete (the app's demo sets it). Live graphs leave it off, so a
+    /// missing transport refuses with `deleteError` instead of silently
+    /// dropping the row.
+    public var allowsLocalDelete = false
     /// When the newest list fetch started (read-state seeds use it to
     /// ignore answers older than a local change).
     public private(set) var lastFetchStartedAt: Date = .distantPast
@@ -180,15 +185,25 @@ public final class ChatListViewModel: ObservableObject, ChatSelection {
         pins.unpin(id)
     }
 
-    /// Drag-reorder the Pinned section (List `.onMove` source). The
-    /// visible pinned rows in their new order replace the pin order's
-    /// head; pins outside the current fetch window keep their relative
-    /// order behind them (never pruned by a reorder).
-    public func movePinned(from source: IndexSet, to destination: Int) {
-        var visible = PinnedChats.sorted(chats, pins: pins.orderedIDs)
-            .filter { pins.isPinned($0.id) }.map(\.id)
-        visible.bt_move(fromOffsets: source, toOffset: destination)
-        pins.reorder(visible)
+    /// Drag-reorder the Pinned section (List `.onMove` source). The pane
+    /// passes the rendered pinned ids, so the offsets are in the order
+    /// the user saw: only those rows move, spliced back by stable id.
+    /// Pins hidden by the filter or beyond the fetch window keep their
+    /// exact places (never pruned by a reorder).
+    public func movePinned(visibleIDs: [String], from source: IndexSet, to destination: Int) {
+        var seen = Set<String>()
+        let visible = visibleIDs.filter { seen.insert($0).inserted && pins.isPinned($0) }
+        guard !visible.isEmpty else { return }
+        var moved = visible
+        moved.bt_move(fromOffsets: source, toOffset: destination)
+        guard moved != visible else { return }
+        let inScope = Set(visible)
+        var queue = moved
+        let next = pins.orderedIDs.map { id -> String in
+            guard inScope.contains(id), !queue.isEmpty else { return id }
+            return queue.removeFirst()
+        }
+        pins.reorder(next)
     }
 
     /// BUILDFIX: last-good chat list snapshot (nil = memory only / demo).
@@ -423,32 +438,48 @@ public final class ChatListViewModel: ObservableObject, ChatSelection {
     }
 
     /// Pure list merge, recency-ordered. `complete` (the fetch reached the
-    /// last page) replaces the rows outright. Otherwise fetched rows are
-    /// upserted; an absent row is kept when it is older than the oldest
-    /// fetched row (it lives on a page not re-read), and dropped when
-    /// newer (it would have been in the window: left, hidden, or now
-    /// filtered) unless `dropNewerAbsent` is false (a single older page).
+    /// last page) replaces the rows outright, except a row already on
+    /// screen that is newer than its fetched twin (realtime arrived
+    /// mid-fetch — the fetch is a stale snapshot of that row). A
+    /// duplicated page never doubles a row (first twin wins). Otherwise
+    /// fetched rows are upserted; an absent row is kept when it is older
+    /// than the oldest fetched row (it lives on a page not re-read), and
+    /// dropped when newer (it would have been in the window: left,
+    /// hidden, or now filtered) unless `dropNewerAbsent` is false
+    /// (a single older page).
     public nonisolated static func merged(
         existing: [ChatItem], fetched: [ChatItem], complete: Bool,
         dropNewerAbsent: Bool = true
     ) -> [ChatItem] {
-        if complete { return recencyOrdered(fetched) }
-        var seen = Set<String>()
-        var out: [ChatItem] = []
-        out.reserveCapacity(existing.count + fetched.count)
-        for c in fetched where seen.insert(c.id).inserted { out.append(c) }
-        let oldest = fetched.compactMap { $0.last_message_time.flatMap(ChatListFormat.parse) }.min()
-        for c in existing where !seen.contains(c.id) {
+        // Dedupe the fetch (first row wins).
+        var rows: [String: ChatItem] = [:]
+        rows.reserveCapacity(existing.count + fetched.count)
+        for c in fetched where rows[c.id] == nil { rows[c.id] = c }
+        let oldest = rows.values.compactMap { $0.last_message_time.flatMap(ChatListFormat.parse) }.min()
+        for c in existing {
+            if let f = rows[c.id] {
+                if Self.isNewer(c, than: f) { rows[c.id] = c }
+                continue
+            }
+            if complete { continue }
             if dropNewerAbsent {
                 guard let oldest,
                       let t = c.last_message_time.flatMap(ChatListFormat.parse),
                       t < oldest
                 else { continue }
             }
-            seen.insert(c.id)
-            out.append(c)
+            rows[c.id] = c
         }
-        return recencyOrdered(out)
+        return recencyOrdered(Array(rows.values))
+    }
+
+    /// Strictly-newer row compare (a row with no parseable time never
+    /// wins: unknown times keep the fetched twin).
+    nonisolated static func isNewer(_ a: ChatItem, than b: ChatItem) -> Bool {
+        guard let x = a.last_message_time.flatMap(ChatListFormat.parse),
+              let y = b.last_message_time.flatMap(ChatListFormat.parse)
+        else { return false }
+        return x > y
     }
 
     /// Leave one group chat: call core, then drop the row locally and
@@ -459,7 +490,10 @@ public final class ChatListViewModel: ObservableObject, ChatSelection {
     public func leave(chatID: String) async {
         let id = chatID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !id.isEmpty else { return }
-        guard chatByID[id] != nil else { return }
+        guard let row = chatByID[id] else { return }
+        // Teams leaves group chats; a 1:1 row has no leave (the row
+        // menu gates the same way).
+        guard row.is_group else { return }
         guard !leavingIDs.contains(id) else { return }
         leavingIDs.insert(id)
         leaveError = nil
@@ -485,6 +519,9 @@ public final class ChatListViewModel: ObservableObject, ChatSelection {
         let id = chatID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !id.isEmpty else { return }
         guard let row = chatByID[id] else { return }
+        // Teams blocks 1:1 threads only: never a group, never the
+        // owner's own notes chat (both menus gate the same way).
+        guard !row.is_group, !ChatListFilter.isSelfChat(id) else { return }
         blocked.block(chatID: id, name: row.name, mateID: mateID)
         removeLocally(chatID: id)
     }
@@ -526,6 +563,9 @@ public final class ChatListViewModel: ObservableObject, ChatSelection {
         do {
             if let deleter {
                 try await deleter(id, CoreReads.arrivalMs(id: nil, time: row.last_message_time))
+            } else if !allowsLocalDelete {
+                deleteError = "Delete isn't available for this chat."
+                return
             }
             removeLocally(chatID: id)
         } catch {
@@ -674,6 +714,12 @@ public final class ChatListViewModel: ObservableObject, ChatSelection {
     ) -> (ChatItem, SidebarIngest.Outcome)? {
         let outcome = SidebarIngest.decide(message: message, chatName: old.name)
         guard outcome != .skip else { return nil }
+        // An arrival older than the row's newest preview never rewrites
+        // it (out-of-order realtime keeps the newest text and place).
+        // Unparseable times pass through, as before.
+        if let msgTime = ChatListFormat.parse(message.time),
+           let oldTime = old.last_message_time.flatMap(ChatListFormat.parse),
+           msgTime < oldTime { return nil }
         let isMeeting = MeetingSignal.isMeetingThread(old.chatId)
         // Meeting previews are last user text: mine the human card lines;
         // nothing human → keep the row. Image-only keeps its sender line.
@@ -700,7 +746,11 @@ public final class ChatListViewModel: ObservableObject, ChatSelection {
             chatId: old.chatId, name: old.name, is_group: old.is_group,
             last_message_time: message.time,
             last_message_sender: sender,
-            last_message_preview: preview)
+            last_message_preview: preview,
+            muted: old.muted, unread: old.unread,
+            read_horizon: old.read_horizon,
+            read_bookmark: old.read_bookmark,
+            is_creator: old.is_creator)
         return (updated, outcome)
     }
 

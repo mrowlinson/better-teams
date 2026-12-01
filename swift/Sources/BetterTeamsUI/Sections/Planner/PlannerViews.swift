@@ -677,10 +677,12 @@ private struct DeleteTaskButton: View {
     }
 }
 
-/// New-plan sheet: team picker + title (depth).
+/// New-plan sheet: team picker + title (depth). Dismissal goes through
+/// the window's presenter like every AppKit-hosted sheet — never the
+/// SwiftUI dismiss environment, which the outer presenter cannot see.
 struct NewPlanSheet: View {
     @ObservedObject var planner: PlannerViewModel
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.windowModel) private var model
     @Environment(\.contentTextScale) private var scale
     @State private var teamID = ""
     @State private var title = ""
@@ -699,11 +701,11 @@ struct NewPlanSheet: View {
             Section {
                 HStack {
                     Spacer()
-                    Button("Cancel") { dismiss() }
+                    Button("Cancel") { model?.dismissSheet() }
                         .keyboardShortcut(.cancelAction)
                     Button("Create Plan") {
                         planner.createPlan(teamID: teamID, title: title)
-                        dismiss()
+                        model?.dismissSheet()
                     }
                     .keyboardShortcut(.defaultAction)
                     .disabled(teamID.isEmpty || title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)

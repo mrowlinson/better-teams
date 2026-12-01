@@ -74,9 +74,12 @@ final class TeamsSection: SectionProvider, InspectorCapable {
     }
 
     /// Channel tabs for one channel (§6.3, from `ChannelTab.target`).
+    /// The store is shared across channels (and side-window graphs), so
+    /// a channel only sees rows read for it under this account.
     func tabs(_ channelID: String, _ m: WindowModel) -> [ChannelTab] {
         if m.options.demo { return DemoTeams.tabs(for: channelID) }
-        return tabsStore.channelID == channelID ? tabsStore.tabs : []
+        guard tabsStore.channelID == channelID, tabsStore.accountKey == m.accountKey else { return [] }
+        return tabsStore.tabs
     }
 
     /// Demo: a pinned channel, a hidden one, a collapsed team, unread
@@ -208,7 +211,9 @@ final class TeamsSection: SectionProvider, InspectorCapable {
             if m.graph.openChatID != ch {
                 app.openChannel(channelID: ch, channelName: channelName(ch, app.teams.teams) ?? "Channel")
             }
-            if !m.options.demo, tabsStore.channelID != ch { tabsStore.open(channelID: ch) }
+            if !m.options.demo, tabsStore.channelID != ch || tabsStore.accountKey != m.accountKey {
+                tabsStore.open(channelID: ch, accountKey: m.accountKey)
+            }
         }
         let r = roster(s.teamID, m)
         if rosterLoaded.insert(s.teamID).inserted { Task { await r.load() } }

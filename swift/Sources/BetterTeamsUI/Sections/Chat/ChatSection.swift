@@ -422,8 +422,8 @@ final class ChatSection: SectionProvider, InspectorCapable {
             SpeechReader.stop()
         case ChatCommands.compose:
             // Teams ⇧⌘X: the open conversation's composer takes focus.
-            guard ConversationToolbar.chatID(m) != nil else { return false }
-            ConversationServices.of(m).composer.focusRequest += 1
+            guard let id = ConversationToolbar.chatID(m) else { return false }
+            ConversationServices.of(m).composer.requestFocus(chatID: id)
         case ChatCommands.markImportant:
             // SHORTCUTS-R2: toggle Important on the open conversation's
             // draft through the C1 compose path (the send carries it).

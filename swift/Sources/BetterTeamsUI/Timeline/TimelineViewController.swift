@@ -365,9 +365,10 @@ final class TimelineViewController: NSViewController, NSTableViewDataSource, NST
                     self?.updateMarked()
                 }
                 .store(in: &cancellables)
-            composer.$editing
-                .sink { [weak self] m in
-                    self?.editTargetID = m?.id
+            composer.editSessionsPublisher()
+                .sink { [weak self] sessions in
+                    let id = self?.conv.chatID
+                    self?.editTargetID = id.flatMap { sessions[$0]?.message.id }
                     self?.updateMarked()
                 }
                 .store(in: &cancellables)

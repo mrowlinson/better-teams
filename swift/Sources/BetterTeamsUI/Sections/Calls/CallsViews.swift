@@ -428,6 +428,7 @@ struct NewCallSheet: View {
         starting = true
         failure = nil
         let chosen = people
+        let gen = m.sheetGeneration
         Task { @MainActor in
             let target = await app.startCall(with: chosen) { t in
                 m.beginCall(.person(name: t.name, thread: t.threadID),
@@ -436,7 +437,7 @@ struct NewCallSheet: View {
             starting = false
             if target != nil || app.startCallError == nil {
                 // Placed, or aborted because a running call came forward.
-                m.dismissSheet()
+                m.dismissSheet(generation: gen)
             } else {
                 failure = app.startCallError
             }

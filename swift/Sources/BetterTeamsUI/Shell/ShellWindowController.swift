@@ -275,6 +275,10 @@ public final class ShellWindowController: NSWindowController, NSWindowDelegate, 
 
     func clearSearchField() { toolbarController.clearSearch() }
 
+    func cancelPendingSearchInput() { toolbarController.cancelSearchInput() }
+
+    func showSearchQuery(_ query: String) { toolbarController.showSearchQuery(query) }
+
     func focusSearchField(placeholder: String) {
         guard showingShell, let window, let item = toolbarController.searchItem else { return }
         if let tb = window.toolbar, !tb.isVisible { tb.isVisible = true }
@@ -456,6 +460,12 @@ public final class ShellWindowController: NSWindowController, NSWindowDelegate, 
             // Never swap back while the account has data (§5.7).
             showSignIn()
         }
+        if !signed {
+            // Message §5 row 1: explicit sign-out/logout drops the
+            // window's conversation caches (drafts, media, attachments,
+            // translations) like an account transition does.
+            model.conversationServices.resetForAccount(model)
+        }
     }
 
     // MARK: commands (R19)
@@ -504,8 +514,7 @@ public final class ShellWindowController: NSWindowController, NSWindowDelegate, 
             if model.frameHost.findKey != nil {
                 model.frameHost.usePageSelectionForFind()
             } else if let text = Self.selectedText, !text.isEmpty {
-                navigator.focusSearch(.conversation)
-                model.search.setQuery(text, scope: model.search.scope)
+                navigator.beginSelectionSearch(text)
             }
         case ShellCommand.inspector: navigator.toggleInspector()
         case ShellCommand.tabChat, ShellCommand.tabFiles, ShellCommand.tabNotes:
@@ -534,7 +543,7 @@ public final class ShellWindowController: NSWindowController, NSWindowDelegate, 
             guard let d = model.graph.conv.takeUndoDelete() else { return }
             let services = ConversationServices.of(model)
             services.composer.setDraft(d.text, for: d.chatID)
-            services.composer.focusRequest += 1
+            services.composer.requestFocus(chatID: d.chatID)
         case ShellCommand.help: HelpWindowController.shared.show()
         case ShellCommand.shortcuts: HelpWindowController.shared.showShortcuts()
         case ShellCommand.settings: SettingsWindowController.shared.show()
@@ -775,7 +784,7 @@ public final class ShellWindowController: NSWindowController, NSWindowDelegate, 
                                       adding: vm) { [weak app] vm in
             app?.completePendingAdd(vm)
         }
-        if !sheets.present(vc, request: SheetRequest("addAccount", in: model.nav.section)) {
+        if sheets.present(vc, request: SheetRequest("addAccount", in: model.nav.section)) == nil {
             app.accounts.pruneUnactivated(vm.profile)
         }
     }

@@ -355,7 +355,8 @@ struct SchedulingAssistantSheet: View {
 
     private func move(_ m: MeetingItem, to slot: DateInterval) {
         let patch = CalendarEventPatch(start: CalWeek.graphDateTime(slot.start), end: CalWeek.graphDateTime(slot.end))
-        Task { if await week.update(m, patch: patch) { model?.dismissSheet() } }
+        let gen = model?.sheetGeneration
+        Task { if await week.update(m, patch: patch) { model?.dismissSheet(generation: gen) } }
     }
 
     private func newMeeting(_ slot: DateInterval) {

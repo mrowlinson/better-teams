@@ -169,6 +169,11 @@ public final class CatchUpDigestStore: ObservableObject {
     private var debounceTask: Task<Void, Never>?
     /// The active cycle, if any (cancelled on manual refresh, mode change).
     private var cycleTask: Task<Void, Never>?
+    /// Whether the active cycle was user-initiated: thermal/low-power
+    /// pauses stop automatic work already underway, never a cycle the
+    /// user explicitly asked for. Set in `launch`, read only while
+    /// `cycleTask != nil`.
+    private var cycleUserInitiated = false
     /// Retires in-flight mutations: bumped on every mode change and
     /// manual refresh. Post-suspension work applies only to its owner.
     private var runGen = 0
@@ -241,7 +246,11 @@ public final class CatchUpDigestStore: ObservableObject {
         let fresh = CatchUpBound.messages(messages, period: .longest, now: now())
         guard !fresh.isEmpty else { return }
         merge(chatID: chatID, chatName: chatName, messages: fresh)
-        flagMentions(in: fresh, chatID: chatID, chatName: threads[chatID]?.name ?? chatName)
+        // Re-flag the whole held thread (replace semantics below), so an
+        // edit or detag that drops a mention clears it instead of leaving
+        // the stale flag behind.
+        let held = threads[chatID]?.messages ?? fresh
+        flagMentions(in: held, chatID: chatID, chatName: threads[chatID]?.name ?? chatName)
         order.removeAll { $0 == chatID }
         order.append(chatID)
         let at = now()
@@ -315,6 +324,7 @@ public final class CatchUpDigestStore: ObservableObject {
             debounceTask = nil
             cycleTask?.cancel()
             cycleTask = nil
+            cycleUserInitiated = false
             running = false
             seedIfNeeded()
         case .alwaysUpToDate:
@@ -323,6 +333,7 @@ public final class CatchUpDigestStore: ObservableObject {
             debounceTask = nil
             cycleTask?.cancel()
             cycleTask = nil
+            cycleUserInitiated = false
             running = false
             seedIfNeeded()
             schedule(after: .seconds(2))
@@ -339,6 +350,7 @@ public final class CatchUpDigestStore: ObservableObject {
         debounceTask = nil
         cycleTask?.cancel()
         cycleTask = nil
+        cycleUserInitiated = false
         // Synchronous release: the retired cycle's defer skips it (its
         // generation is stale), so without this no cycle could launch.
         running = false
@@ -375,6 +387,7 @@ public final class CatchUpDigestStore: ObservableObject {
         debounceTask = nil
         cycleTask?.cancel()
         cycleTask = nil
+        cycleUserInitiated = false
         running = false
         launch(userInitiated: true)
     }
@@ -456,8 +469,12 @@ public final class CatchUpDigestStore: ObservableObject {
     private func prune(at: Date) {
         let floor = CatchUpPeriod.longest.cutoff(now: at)
         for (id, var t) in threads {
+            // Two-ended: drop aged-out history AND future-dated rows (clock
+            // skew), so neither occupies the per-thread cap nor re-ages
+            // into a later comparison.
             let kept = t.messages.filter {
-                (CatchUpBound.date($0) ?? .distantPast) >= floor
+                let d = CatchUpBound.date($0) ?? .distantPast
+                return d >= floor && d <= at
             }
             if kept.count != t.messages.count {
                 t.messages = kept
@@ -472,7 +489,8 @@ public final class CatchUpDigestStore: ObservableObject {
     private func publishMentions(_ at: Date) {
         let cutoff = period.cutoff(now: at)
         let m = Array(allMentions.filter {
-            (TeamsTime.parseISO($0.timestamp.trimmingCharacters(in: .whitespaces)) ?? .distantPast) >= cutoff
+            let ts = TeamsTime.parseISO($0.timestamp.trimmingCharacters(in: .whitespaces)) ?? .distantPast
+            return ts >= cutoff && ts <= at
         }.prefix(Self.maxMentions))
         if m != mentions { mentions = m }
     }
@@ -494,6 +512,7 @@ public final class CatchUpDigestStore: ObservableObject {
     /// Starts the active cycle unless one is already running.
     private func launch(userInitiated: Bool) {
         guard cycleTask == nil, !running else { return }
+        cycleUserInitiated = userInitiated
         cycleTask = Task { [weak self] in
             await self?.runCycle(userInitiated: userInitiated)
         }
@@ -526,6 +545,17 @@ public final class CatchUpDigestStore: ObservableObject {
         if p != nil {
             debounceTask?.cancel()
             debounceTask = nil
+            // A power/thermal pause stops automatic work already underway
+            // (a user-initiated cycle keeps running: the user asked). The
+            // generation bump retires the cycle's post-suspension writes;
+            // the cancellation reaches its worker via the handler below.
+            if cycleTask != nil, !cycleUserInitiated {
+                runGen += 1
+                cycleTask?.cancel()
+                cycleTask = nil
+                cycleUserInitiated = false
+                running = false
+            }
         } else {
             schedule(after: .seconds(5))
         }
@@ -573,7 +603,8 @@ public final class CatchUpDigestStore: ObservableObject {
                 let kept = CatchUpBound.messages(page.messages, period: .longest, now: at)
                 if !kept.isEmpty {
                     merge(chatID: chatID, chatName: "", messages: kept)
-                    flagMentions(in: kept, chatID: chatID, chatName: threads[chatID]?.name ?? "")
+                    let held = threads[chatID]?.messages ?? kept
+                    flagMentions(in: held, chatID: chatID, chatName: threads[chatID]?.name ?? "")
                 }
                 // A truncated or failed read must not assert completeness:
                 // without `complete` the next cycle pages again.
@@ -610,7 +641,14 @@ public final class CatchUpDigestStore: ObservableObject {
                 // there under load (measured: 3 summaries took 216 s vs
                 // ~7–11 s each at default; 0 of 15 arrivals summarized in
                 // 404 s). Utility stays energy-efficient and still yields.
-                let text = try await Task.blocking(priority: .utility) {
+                //
+                // The model call runs detached on the blocking executor,
+                // so the cycle's own cancellation never reaches it alone:
+                // forward it into the worker (the engine checks
+                // cancellation at chunk boundaries, surfacing here as
+                // CancellationError, which the stale-generation guard
+                // below then keeps out of every cache and cursor).
+                let worker = Task.blocking(priority: .utility) {
                     let raw = try await engine.summarize(messages: input, previous: previous) { [weak self] snapshot in
                         Task { @MainActor [weak self] in
                             guard let self, self.runGen == gen, self.working == chatID else { return }
@@ -619,7 +657,12 @@ public final class CatchUpDigestStore: ObservableObject {
                         }
                     }
                     return CatchUpPipeline.refine(raw, ctx)
-                }.value
+                }
+                let text = try await withTaskCancellationHandler {
+                    try await worker.value
+                } onCancel: {
+                    worker.cancel()
+                }
                 guard !Task.isCancelled, gen == runGen, mode() != .off else { break }
                 apply(chatID: chatID, name: t.name, text: text, lastActivity: input.last?.timestamp ?? "", period: p)
                 // Success only: a failed attempt must not record the
@@ -649,7 +692,10 @@ public final class CatchUpDigestStore: ObservableObject {
         }
         // The launch handle belongs to the owner: a superseding launch
         // replaced it (and bumped the generation); only clear our own.
-        if gen == runGen { cycleTask = nil }
+        if gen == runGen {
+            cycleTask = nil
+            cycleUserInitiated = false
+        }
         // Stale (superseded or Off): leave every cursor and flag to the
         // newer generation; just park the UI slot this cycle owned.
         guard gen == runGen, mode() != .off else {
@@ -695,14 +741,15 @@ public final class CatchUpDigestStore: ObservableObject {
     }
 
     private func flagMentions(in messages: [ChatMessage], chatID: String, chatName: String) {
+        // Replace, never just upsert: every caller passes the full held
+        // thread, so a mention dropped by an edit or detag disappears
+        // with it (an empty re-flag still clears this conversation).
         let found = CatchUpMentions.flag(messages, chatID: chatID, chatName: chatName,
                                          ownerMRI: ownerMRI(), ownerDisplayName: ownerDisplayName(),
                                          ownerTags: ownerTags())
-        guard !found.isEmpty else { return }
         var next = allMentions
-        for f in found {
-            if let i = next.firstIndex(where: { $0.id == f.id }) { next[i] = f } else { next.append(f) }
-        }
+        next.removeAll { $0.chatID == chatID }
+        next.append(contentsOf: found)
         next.sort { ($0.timestamp, $0.id) > ($1.timestamp, $1.id) }
         if next.count > Self.maxMentions * 4 { next.removeLast(next.count - Self.maxMentions * 4) }
         allMentions = next

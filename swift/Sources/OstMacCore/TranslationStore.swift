@@ -401,6 +401,19 @@ public final class TranslationStore: ObservableObject {
         (hub as? TranslationSessionHub)?.detach()
     }
 
+    /// Account boundary (switch/logout): drops cached entries and the
+    /// last failure, and retires in-flight translates — their responses
+    /// land against a stale generation and are dropped instead of
+    /// overwriting the new account's entries (message §5 row 1).
+    public func resetForAccount() {
+        entries = [:]
+        lastFailure = nil
+        translateGeneration &+= 1
+        if #available(macOS 15, *) {
+            (hub as? TranslationSessionHub)?.invalidate()
+        }
+    }
+
     /// Session target for the timeline's translationTask (re-evaluated
     /// when the published target changes → fresh session per language).
     @available(macOS 15, *)

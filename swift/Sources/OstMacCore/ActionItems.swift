@@ -396,10 +396,18 @@ public final class ActionItemsStore: ObservableObject {
 
     /// Back to idle (card reopen, source switch, popover dismiss).
     /// Bumps the generation so an in-flight run can no longer publish.
+    /// The extraction cache survives: the same source re-tap replays it.
     public func reset() {
         generation += 1
         state = .idle
         lastError = nil
+    }
+
+    /// Account/session boundary (switch, explicit sign-out): the cache
+    /// holds the previous account's bullets, so it goes with the run.
+    public func invalidateForAccountChange() {
+        cache.reset()
+        reset()
     }
 
     /// Owns in-flight runs: each run captures the generation and only

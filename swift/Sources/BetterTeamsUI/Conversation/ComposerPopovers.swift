@@ -46,7 +46,7 @@ struct ComposerPopoverContent: View {
                 let d = composer.draft(chatID)
                 composer.setDraft(d.isEmpty ? gif.fullURL : "\(d) \(gif.fullURL)", for: chatID)
                 composer.popover = nil
-                composer.focusRequest += 1
+                composer.requestFocus(chatID: chatID)
             }
         case .praise:
             PraiseComposer(conv: conv, composer: composer)
@@ -56,7 +56,7 @@ struct ComposerPopoverContent: View {
             StickerPicker { pngPath, label in
                 conv.sendSticker(pngPath: pngPath, label: label)
                 composer.popover = nil
-                composer.focusRequest += 1
+                composer.requestFocus(chatID: chatID)
             } cancel: {
                 composer.popover = nil
             }
