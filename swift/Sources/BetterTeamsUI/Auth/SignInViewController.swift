@@ -82,12 +82,19 @@ final class SignInViewController: NSViewController {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) unavailable") }
 
-    private var auth: AuthViewModel { injectedAuth ?? adding ?? model.app?.auth ?? AuthViewModel() }
+    /// The single auth VM for this controller's lifetime. Never the
+    /// per-access fallback: a fresh `AuthViewModel()` per read would
+    /// orphan every flow the screen started.
+    private lazy var auth: AuthViewModel = injectedAuth ?? adding ?? model.app?.auth ?? AuthViewModel()
+    /// Browser session the embedded web view currently shows (nil =
+    /// start/code screen). Tracks replacement starts so the page never
+    /// shows a superseded session.
+    private var shownBrowserSession: String?
 
     override func loadView() {
         let auth = self.auth
         let root = SignInView(auth: auth, evidence: evidence, asSheet: asSheet) { [weak self] in
-            self?.model.dismissSheet()
+            self?.cancelAndDismiss()
         }
         // Content-sized host (`preferredContentSize` tracks the SwiftUI
         // fitting size), so the window can follow each screen's height.
@@ -189,9 +196,56 @@ final class SignInViewController: NSViewController {
                 if asSheet { preferredContentSize = Self.sheetSize } else { resizeWindow(to: fittingContentSize) }
             }
         }
-        if case .browser(let info) = state, webSignIn == nil, let url = URL(string: info.authorizeURL) {
-            showWeb(url, redirectURI: info.redirectURI, auth: auth)
+        // Evidence pages are static: no install, no teardown.
+        guard evidence == nil else { return }
+        if case let .browser(info) = state, let url = URL(string: info.authorizeURL) {
+            if webSignIn == nil || shownBrowserSession != info.session {
+                // Fresh install, or a replacement start (row 12): the
+                // page always shows the current session, never a
+                // superseded one.
+                hideWeb()
+                showWeb(url, redirectURI: info.redirectURI, auth: auth)
+                shownBrowserSession = info.session
+            }
+        } else if webSignIn != nil {
+            // Inverse transition: the flow left .browser (error,
+            // cancel, repoint, sign-out) — take the page down with it.
+            hideWeb()
         }
+    }
+
+    /// Sheet Cancel (and any close through the view): invalidate the
+    /// pending add/sign-in flow, prune an `adding` VM that never signed
+    /// in, then dismiss.
+    private func cancelAndDismiss() {
+        if asSheet {
+            cancelInflight()
+            if let adding, adding.state != .signedIn {
+                model.app?.accounts.pruneUnactivated(adding.profile)
+            }
+        }
+        model.dismissSheet()
+    }
+
+    /// Cancel whatever this controller started, if still in flight.
+    /// Browser page leaves first so its session is disposed while the
+    /// state still names it; the device side follows.
+    private func cancelInflight() {
+        switch auth.state {
+        case .starting, .code, .polling, .browser, .browserWorking:
+            auth.cancelBrowser()
+            auth.cancel()
+        default:
+            break
+        }
+    }
+
+    override func viewWillDisappear() {
+        super.viewWillDisappear()
+        // Window closure (or content swap) with a flow still in flight:
+        // dispose it — no session may outlive its screen. Settled
+        // states are untouched.
+        cancelInflight()
     }
 
     /// Embed Microsoft sign-in over the start screen: same store as the
@@ -215,6 +269,9 @@ final class SignInViewController: NSViewController {
         }, onUseCode: { [weak self] in
             guard let self else { return }
             self.hideWeb()
+            // Evidence: the fake page's fallback never reaches the live
+            // core — its code screen is static.
+            guard self.evidence == nil else { return }
             auth.cancelBrowser()
             Task { await auth.signIn() }
         })
@@ -228,8 +285,9 @@ final class SignInViewController: NSViewController {
     }
 
     private func hideWeb() {
-        guard let vc = webSignIn else { return }
+        guard let vc = webSignIn else { shownBrowserSession = nil; return }
         webSignIn = nil
+        shownBrowserSession = nil
         vc.view.removeFromSuperview()
         vc.removeFromParent()
         if let hosted = host?.view { pin(hosted) }

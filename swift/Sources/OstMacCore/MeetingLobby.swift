@@ -132,6 +132,9 @@ public enum MeetingLobbyInfo {
     public static let admitActionID = "OM_LOBBY_ADMIT"
     public static let admitTitle = "Admit"
     public static let participantIDKey = "OMLobbyParticipantID"
+    /// The exact call session (lobby queue) that posted the banner.
+    /// The handler admits only when the live session still matches.
+    public static let sessionTokenKey = "OMLobbySession"
 
     public static func requestID(participantID: String) -> String { "lobby-\(participantID)" }
 
@@ -144,7 +147,9 @@ public enum MeetingLobbyInfo {
         "\(p.displayName) is waiting in the lobby"
     }
 
-    public static func makeContent(_ p: CallLobbyParticipant, accountID: String? = nil) -> UNMutableNotificationContent {
+    public static func makeContent(
+        _ p: CallLobbyParticipant, accountID: String? = nil, sessionToken: String? = nil
+    ) -> UNMutableNotificationContent {
         let content = UNMutableNotificationContent()
         content.title = title(for: p)
         content.sound = .default
@@ -152,10 +157,15 @@ public enum MeetingLobbyInfo {
         content.categoryIdentifier = categoryID
         content.threadIdentifier = "lobby"
         // The owning account (nil = active) rides the same key message
-        // banners use, so Admit verifies before acting.
+        // banners use, so Admit verifies before acting. The session
+        // token names the exact lobby queue that posted, so a tap can
+        // never admit into a newer call.
         var info: [AnyHashable: Any] = [participantIDKey: p.id]
         if let accountID, !accountID.isEmpty {
             info[OmReplyInfo.accountIDKey] = accountID
+        }
+        if let sessionToken, !sessionToken.isEmpty {
+            info[sessionTokenKey] = sessionToken
         }
         content.userInfo = info
         return content

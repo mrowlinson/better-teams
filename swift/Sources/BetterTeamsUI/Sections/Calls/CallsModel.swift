@@ -2,8 +2,9 @@
 // the local call history (`CallHistoryStore`) plus missed calls the
 // history never saw — the realtime missed-call rows in the Activity
 // feed (core-a `Event/Call`, carrying `ActivityItem.callerID`). A feed
-// row for a caller the history already has within
-// `ActivityStore.missedCallWindow` is the same call and is dropped.
+// row whose call the history already finalized (call identity: the
+// record-path row id embeds the record id) is the same call and is
+// dropped; event-path rows carry no record identity and always list.
 import Foundation
 import OstMacCore
 
@@ -33,7 +34,17 @@ struct CallsRowModel: Identifiable, Equatable {
     static let demoPersonAlias = "demo-person"
     static let demoPersonID = activityPrefix + "missedCall:-:demo-missed"
 
-    /// Newest first. `hidden` = feed rows removed from Recents.
+    /// Call identity of a history record's Activity twin (the
+    /// record-path row id embeds the record id).
+    static func recordRowID(_ r: CallRecord) -> String {
+        ActivityItem.makeID(kind: .missedCall, chatID: r.thread, messageID: r.id)
+    }
+
+    /// Newest first. `hidden` = feed rows removed from Recents. A feed
+    /// row whose call the history already finalized (its record-path
+    /// twin) is the same call, not a second one; event-path rows carry
+    /// no record identity and always stay, so two genuinely distinct
+    /// missed calls both list.
     static func rows(history: [CallRecord], activity: [ActivityItem],
                      hidden: Set<String> = []) -> [CallsRowModel] {
         var out = history.map { r in
@@ -41,14 +52,10 @@ struct CallsRowModel: Identifiable, Equatable {
                           personID: r.peer.isEmpty ? nil : r.peer, name: r.displayName, direction: r.direction,
                           at: r.startedAt, durationSecs: r.durationSecs, thread: r.thread)
         }
+        let recorded = Set(history.map(Self.recordRowID))
         for item in activity where item.kind == .missedCall && !hidden.contains(item.id) {
+            guard !recorded.contains(item.id) else { continue }
             let caller = item.callerID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let seen = history.contains { r in
-                guard r.isMissed, !caller.isEmpty, r.peer.lowercased() == caller.lowercased() else { return false }
-                let gap = r.startedAt > item.at ? r.startedAt - item.at : item.at - r.startedAt
-                return gap <= ActivityStore.missedCallWindow
-            }
-            guard !seen else { continue }
             let name = item.actor.isEmpty ? item.chatName : item.actor
             out.append(CallsRowModel(id: activityPrefix + item.id, personKey: key(caller, name),
                                      personID: caller.isEmpty ? nil : caller, name: name, direction: .missed,

@@ -164,6 +164,18 @@ public final class Navigator {
         persist()
     }
 
+    /// Mirrors an external host's inspector into one section's shared
+    /// state (the call window toggles its own split item while the
+    /// section state stays the menu's source of truth).
+    public func setInspector(_ visible: Bool, in section: SectionID, explicit: Bool = false) {
+        guard hasInspector(section) else { return }
+        nav.setInspector(visible, in: section, token)
+        explicitInspectorRequest = explicit
+        defer { explicitInspectorRequest = false }
+        applyAll()
+        persist()
+    }
+
     /// User or system collapse reported by the shell's KVO. Equality
     /// guarded and never echoed back to the split item.
     func inspectorDidChange(collapsed: Bool) {

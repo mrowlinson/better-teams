@@ -1,5 +1,12 @@
 // CallNotify.swift — gap-g3: incoming-call system notification + ring.
 //
+// Ring policy (documented): the banner posts SILENT at interruption
+// `.active` (the OS suppresses it under Focus/DND by policy), and the
+// CallRinger loop owns all call audio — but it never starts into
+// quiet: system output mute OR the app's quiet snapshot (Focus sync,
+// quiet hours) silences the loop. The banner still posts (a muted
+// speaker must not eat the visual call too).
+//
 // G3 wires the CallCenter phase machine to the OS so a call is never
 // missed while the app is minimized or behind other windows:
 // - OmCallInfo: the OM_CALL category (Accept/Decline actions) that both
@@ -101,9 +108,10 @@ public protocol CallRinging: AnyObject {
 /// Looped system-sound ring (native NSSound only). start() is idempotent
 /// (a second ring for the same call never layers); stop() always silences.
 /// No system sound resolves headless → silent no-op, never a crash.
-/// gap-g4: start() consults mutedCheck first — a ring into a muted
-/// output never starts (the banner still posts; silence must not eat
-/// the visual call too). Nil check = ring unconditionally (legacy).
+/// Ring policy: start() stays silent into output mute (mutedCheck) or
+/// app quiet — Focus/DND, quiet hours (quietCheck). The banner still
+/// posts; silence must not eat the visual call too. Nil checks = ring
+/// unconditionally (legacy).
 public final class CallRinger: CallRinging {
     /// Preferred ring sounds, first resolvable wins.
     public static let soundNames = ["Glass", "Ping", "Tink"]
@@ -111,6 +119,11 @@ public final class CallRinger: CallRinging {
     /// System-mute probe (the app installs SystemAudioMute's;
     /// tests inject a stub). Consulted on every start().
     public var mutedCheck: (() -> Bool)?
+
+    /// App-quiet probe (the app installs its quiet snapshot: Focus
+    /// sync OR quiet hours; tests inject a stub). Consulted on every
+    /// start().
+    public var quietCheck: (() -> Bool)?
 
     private var sound: NSSound?
 
@@ -120,6 +133,7 @@ public final class CallRinger: CallRinging {
 
     public func start() {
         if mutedCheck?() == true { return }
+        if quietCheck?() == true { return }
         if isRinging { return }
         if sound == nil {
             sound = Self.soundNames.lazy.compactMap { NSSound(named: $0) }.first

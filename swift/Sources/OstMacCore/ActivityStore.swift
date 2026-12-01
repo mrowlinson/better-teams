@@ -377,9 +377,15 @@ public final class ActivityStore: ObservableObject {
             messageID: record.id)
         guard !items.contains(where: { $0.id == id }) else { return }
         // core-a: the same call may already be listed from its
-        // `Event/Call` chat event (same caller, near-same time) — a
-        // cross-path merge. A second record id is a second call.
-        guard !mergeableMissedCall(callerID: record.peer, at: record.startedAt, fromEvent: false) else { return }
+        // `Event/Call` chat event (same caller, near-same time): replace
+        // that sighting with the identity-linked record row, so the
+        // Calls list dedupes by call identity instead of suppressing
+        // every same-caller row in the window. A second record id is a
+        // second call (its own row survives).
+        if let twin = mergeableMissedCallID(callerID: record.peer, at: record.startedAt, fromEvent: false) {
+            items.removeAll { $0.id == twin }
+            saveCallEvents()
+        }
         insert(ActivityItem(
             kind: .missedCall, chatID: record.thread,
             messageID: nil, actor: record.displayName,
@@ -428,16 +434,21 @@ public final class ActivityStore: ObservableObject {
     /// two calls, even seconds apart. The stable row id is checked by
     /// the caller first; this is only the cross-path fallback.
     private func mergeableMissedCall(callerID: String, at: UInt64, fromEvent: Bool) -> Bool {
+        mergeableMissedCallID(callerID: callerID, at: at, fromEvent: fromEvent) != nil
+    }
+
+    /// The matched row's id (the sighting `noteCallRecord` replaces).
+    private func mergeableMissedCallID(callerID: String, at: UInt64, fromEvent: Bool) -> String? {
         let want = callerID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !want.isEmpty else { return false }
-        return items.contains { item in
+        guard !want.isEmpty else { return nil }
+        return items.first { item in
             guard item.kind == .missedCall,
                   let c = item.callerID?.lowercased(), c == want
             else { return false }
             if fromEvent == eventCallRowIDs.contains(item.id) { return false }
             let gap = item.at > at ? item.at - at : at - item.at
             return gap <= Self.missedCallWindow
-        }
+        }?.id
     }
 
     /// Prune event-call provenance to live rows and persist it (the

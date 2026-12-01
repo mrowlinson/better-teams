@@ -56,10 +56,16 @@ struct BreakoutRoomsSheet: View {
 
     private var rosterIDs: [String] { roster.participants.map({ $0.id }) }
 
+    /// The local plan, indexed once per render (rows read this; the
+    /// plan is not rescanned per room and row).
+    private var plan: BreakoutRoomsStore.RosterPlanIndex {
+        rooms.planIndex(roster: roster.participants)
+    }
+
     private var statusLine: String {
         let open = rooms.openCount
         let total = rooms.rooms.count
-        let un = rooms.unassigned(rosterIDs: rosterIDs).count
+        let un = plan.unassigned.count
         return String(open) + " of " + String(total) + " open · " + String(un) + " unassigned"
     }
 
@@ -143,7 +149,7 @@ struct BreakoutRoomsSheet: View {
                     DisclosureGroup {
                         ForEach(room.assigneeIDs, id: \.self) { pid in
                             HStack {
-                                Text(roster.participants.first { $0.id == pid }?.name ?? pid)
+                                Text(plan.names[pid] ?? pid)
                                 Spacer(minLength: 0)
                                 if rooms.canManage {
                                     Button("Remove") { rooms.unassign(pid) }
@@ -158,10 +164,10 @@ struct BreakoutRoomsSheet: View {
                                 }
                             }
                         }
-                        if rooms.canManage, !rooms.unassigned(rosterIDs: rosterIDs).isEmpty {
+                        if rooms.canManage, !plan.unassigned.isEmpty {
                             Menu("Assign…") {
-                                ForEach(rooms.unassigned(rosterIDs: rosterIDs), id: \.self) { pid in
-                                    Button(roster.participants.first { $0.id == pid }?.name ?? pid) {
+                                ForEach(plan.unassigned, id: \.self) { pid in
+                                    Button(plan.names[pid] ?? pid) {
                                         rooms.assign(pid, to: room.id)
                                     }
                                 }
@@ -212,21 +218,21 @@ struct LiveBreakoutRoomsContent: View {
     @State private var mode = BreakoutAssignMode.automatic
     @State private var confirmingEnd = false
     @State private var announceText = ""
+    @State private var announcePending = false
     @State private var chooseOverride: Bool?
     @State private var durationDraft: String?
+    @State private var settingsPending = false
 
-    private var rosterIDs: [String] { roster.participants.map({ $0.id }) }
-
-    private var statusLine: String {
-        let un = store.unassigned(rosterIDs: rosterIDs).count
-        return String(store.openCount) + " of " + String(store.rooms.count) + " open · " +
-            String(un) + " unassigned"
+    /// The roster plan, indexed once per render (rows read this; the
+    /// store is not rescanned per room and row).
+    private var plan: LiveBreakoutRoomsStore.LiveRosterPlanIndex {
+        store.planIndex(roster: roster.participants)
     }
 
-    private func displayName(for p: LiveBreakoutParticipant) -> String {
-        if let m = p.mri, let hit = roster.participants.first(where: { $0.id == m }) { return hit.name }
-        if let u = p.upn, let hit = roster.participants.first(where: { $0.id == u }) { return hit.name }
-        return p.mri ?? p.upn ?? p.objectID ?? "?"
+    private var statusLine: String {
+        let un = plan.unassigned.count
+        return String(store.openCount) + " of " + String(store.rooms.count) + " open · " +
+            String(un) + " unassigned"
     }
 
     var body: some View {
@@ -308,7 +314,7 @@ struct LiveBreakoutRoomsContent: View {
                     DisclosureGroup {
                         ForEach(room.participants, id: \.seatKey) { p in
                             HStack {
-                                Text(displayName(for: p))
+                                Text(plan.names[p.seatKey] ?? "?")
                                 Spacer(minLength: 0)
                                 if store.canManage {
                                     Button("Remove") {
@@ -319,10 +325,10 @@ struct LiveBreakoutRoomsContent: View {
                                 }
                             }
                         }
-                        if store.canManage, !store.unassigned(rosterIDs: rosterIDs).isEmpty {
+                        if store.canManage, !plan.unassigned.isEmpty {
                             Menu("Assign…") {
-                                ForEach(store.unassigned(rosterIDs: rosterIDs), id: \.self) { pid in
-                                    Button(roster.participants.first { $0.id == pid }?.name ?? pid) {
+                                ForEach(plan.unassigned, id: \.self) { pid in
+                                    Button(plan.rosterNames[pid] ?? pid) {
                                         if let seat = roster.participants.first(where: { $0.id == pid }) {
                                             store.assign(seat, to: room.id)
                                         }
@@ -378,13 +384,22 @@ struct LiveBreakoutRoomsContent: View {
                     Button("Save") {
                         store.saveSettings(allowChoose: chooseOverride,
                                            roomDuration: durationDraft ?? store.settings?.roomDuration)
-                        chooseOverride = nil
-                        durationDraft = nil
+                        // Retained until the save succeeds: a refused or
+                        // failed save keeps the draft for another try.
+                        settingsPending = store.working
                     }
-                    .disabled(store.working)
+                    .disabled(store.working || !store.canManage)
                 }
             }
             .padding(.top, 4)
+        }
+        .onChange(of: store.working) { _, working in
+            guard settingsPending, !working else { return }
+            settingsPending = false
+            if store.error == nil {
+                chooseOverride = nil
+                durationDraft = nil
+            }
         }
     }
 
@@ -394,10 +409,15 @@ struct LiveBreakoutRoomsContent: View {
             Button("Announce") {
                 let open = store.rooms.filter(\.isOpened).map(\.id)
                 store.announce(announceText, roomIDs: open)
-                announceText = ""
+                announcePending = store.working
             }
             .disabled(store.working || !store.canManage || store.openCount == 0 ||
                 announceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+        .onChange(of: store.working) { _, working in
+            guard announcePending, !working else { return }
+            announcePending = false
+            if store.error == nil { announceText = "" }
         }
     }
 }

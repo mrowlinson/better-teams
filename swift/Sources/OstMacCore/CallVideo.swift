@@ -183,6 +183,23 @@ public enum MeetingVideoPlan {
     /// Screen share frames this recent count as a live share.
     public static let shareFreshMs: UInt64 = 10_000
 
+    /// Camera deliveries older than this carry no live picture: the
+    /// decoder plan drops them (stale age-out). Polls run every second,
+    /// so a live source is far fresher than this bound.
+    public static let sourceStaleMs: UInt64 = 5_000
+
+    /// Fresh camera source ids in poll order (share leg included: the
+    /// caller filters it). Pure, so tests pin the age gate.
+    public static func freshSourceIDs(_ sources: [VideoSourcesPoll.Source]) -> [UInt32] {
+        sources.filter { $0.ageMs < sourceStaleMs }.map(\.id)
+    }
+
+    /// Subscribe retry backoff: 1s, 2s, 4s, then 8s. Pure, pinned.
+    public static func retryDelay(attempt: Int) -> UInt64 {
+        let shift = min(max(0, attempt - 1), 3)
+        return UInt64(1_000_000_000) << shift
+    }
+
     /// The person presenting: the first other participant whose
     /// applicationsharing-video stream is sending.
     public static func presenter(roster: [CallRosterParticipant]) -> CallRosterParticipant? {
@@ -295,6 +312,17 @@ public final class MeetingVideoModel: ObservableObject {
     public private(set) var running = false
     /// Requested sources in slot order (live only).
     public private(set) var slots: [UInt32] = []
+    /// Subscribed-but-unconfirmed plan (commit-or-retry: `slots` only
+    /// moves on a successful subscribe).
+    private var pendingSlots: [UInt32]?
+    /// Consecutive subscribe failures (drives the retry backoff).
+    private var subscribeAttempt = 0
+    /// Bumped by stop/reset: stale subscribe completions and retries
+    /// apply only when they still match.
+    private var subscribeGen = 0
+    /// Verified roster call (nil until the first verified poll): polls
+    /// for another call reset the plan instead of mixing it in.
+    private var activeCallID: String?
     private let cap: Int
     private var demoTurn = 0
     private var tick = 0
@@ -353,6 +381,9 @@ public final class MeetingVideoModel: ObservableObject {
     /// Stops polling and every decoder; clears the core subscription.
     public func stop() {
         _ = loopToken.next()
+        subscribeGen &+= 1
+        pendingSlots = nil
+        subscribeAttempt = 0
         guard running else { return }
         running = false
         for v in videos.values { v.stop() }
@@ -391,9 +422,35 @@ public final class MeetingVideoModel: ObservableObject {
         demoPresenting = true
     }
 
+    /// A new call id: drop every decoder, subscription and tile so the
+    /// next poll cannot mix two calls' plans.
+    private func resetForCall(_ callID: String) {
+        subscribeGen &+= 1
+        pendingSlots = nil
+        subscribeAttempt = 0
+        for v in videos.values { v.stop() }
+        videos = [:]
+        shareVideo?.stop()
+        shareVideo = nil
+        slots = []
+        sources = []
+        shareAgeMs = nil
+        pinnedID = nil
+        dominantID = nil
+        activeCallID = callID
+        CallVideoLog.note("meeting video: new call")
+    }
+
     /// One poll's results (live; internal for tests).
     func apply(roster r: CallRosterPoll?, sources s: VideoSourcesPoll?, media: LiveMediaStats?) {
         tick += 1
+        if let r, !demo, !r.callId.isEmpty {
+            // Bind the poll to its verified call: another call's poll
+            // resets the plan instead of mixing it in. An empty id is
+            // an older core without call tracking: the poll applies
+            // without adopting or verifying a call.
+            if r.callId != activeCallID { resetForCall(r.callId) }
+        }
         if let r {
             // Count only: raw core lines can carry user content, so they
             // stay out of the (public) unified log.
@@ -409,8 +466,10 @@ public final class MeetingVideoModel: ObservableObject {
             }
         }
         if let s {
-            // The share leg's frames are the stage, never a camera tile.
-            let ids = s.sources.map(\.id).filter { $0 != MeetingVideoPlan.shareSource }
+            // The share leg's frames are the stage, never a camera tile;
+            // stale camera deliveries age out of the decoder plan here.
+            let ids = MeetingVideoPlan.freshSourceIDs(s.sources)
+                .filter { $0 != MeetingVideoPlan.shareSource }
             if ids != sources {
                 sources = ids
                 CallVideoLog.note("sources: " + s.sources.map { "\($0.id)/\($0.frames)f" }.joined(separator: " "))
@@ -435,13 +494,47 @@ public final class MeetingVideoModel: ObservableObject {
         let wanted = MeetingVideoPlan.wanted(roster: roster, pinned: pinnedID, dominant: dominantID, cap: cap)
         let lead = pinnedID.flatMap { id in roster.first { $0.id == id && $0.videoOn }?.videoMsi }
         let next = MeetingVideoPlan.assignSlots(previous: slots, wanted: wanted, lead: lead)
-        if next != slots {
-            slots = next
-            // Cheap (a core mutex + JSON): the latest request wins in order.
-            _ = try? RustCore.videoSubscribe(next)
-            CallVideoLog.note("subscribe: [" + next.map(String.init).joined(separator: ",") + "]")
+        if next != slots, next != pendingSlots {
+            pendingSlots = next
+            subscribeAttempt = 0
+            subscribeNow(gen: subscribeGen)
         }
         syncDecoders()
+    }
+
+    /// Commit-or-retry subscribe, off the main actor: the contended
+    /// core call runs on a worker, and `slots` only moves on success.
+    /// A failure retries with backoff; a newer plan, stop or reset
+    /// (generation) supersedes the attempt.
+    private func subscribeNow(gen: Int) {
+        guard let next = pendingSlots else { return }
+        Task {
+            let result = await Task.blocking { Result { try RustCore.videoSubscribe(next) } }.value
+            await MainActor.run { [weak self] in
+                guard let self, gen == self.subscribeGen, self.running, !self.demo else { return }
+                guard self.pendingSlots == next else { return }
+                switch result {
+                case .success:
+                    self.slots = next
+                    self.pendingSlots = nil
+                    self.subscribeAttempt = 0
+                    CallVideoLog.note("subscribe: [" + next.map(String.init).joined(separator: ",") + "]")
+                    self.syncDecoders()
+                case .failure:
+                    self.subscribeAttempt += 1
+                    CallVideoLog.note("subscribe failed, retrying")
+                    let delay = MeetingVideoPlan.retryDelay(attempt: self.subscribeAttempt)
+                    Task {
+                        try? await Task.sleep(nanoseconds: delay)
+                        await MainActor.run { [weak self] in
+                            guard let self, gen == self.subscribeGen, self.running,
+                                  self.pendingSlots == next else { return }
+                            self.subscribeNow(gen: gen)
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Starts the share decoder when a remote share comes up and stops it
@@ -464,31 +557,41 @@ public final class MeetingVideoModel: ObservableObject {
     }
 
     private func syncDecoders() {
-        let flowing = Set(slots).union(sources)
+        // The explicit active-source plan: confirmed subscriptions, the
+        // in-flight request, and fresh deliveries. A decoder outside it
+        // is superseded (plan moved on) or stale (aged out) and stops.
+        let planned = Set(slots).union(pendingSlots ?? []).union(sources)
         let current = tiles
+        let byID = Dictionary(uniqueKeysWithValues: current.map { ($0.id, $0) })
         var next = videos
         var changed = false
+        var drop: [String] = []
         for t in current {
-            guard t.videoOn, let src = t.source, flowing.contains(src) else { continue }
-            if let v = next[t.id], v.source == src {
-                v.start() // idempotent; resumes after camera-off
-                continue
+            if t.videoOn, let src = t.source, planned.contains(src) {
+                if let v = next[t.id], v.source == src {
+                    v.start() // idempotent; resumes after camera-off
+                    continue
+                }
+                next[t.id]?.stop()
+                let v = LiveVideoModel(source: src)
+                v.start()
+                next[t.id] = v
+                changed = true
+            } else if let v = next[t.id] {
+                v.stop()
+                drop.append(t.id)
             }
-            next[t.id]?.stop()
-            let v = LiveVideoModel(source: src)
-            v.start()
-            next[t.id] = v
+        }
+        for (id, v) in next where byID[id] == nil {
+            v.stop()
+            drop.append(id)
+        }
+        for id in drop where next[id] != nil {
+            next[id] = nil
             changed = true
         }
-        let ids = Set(current.map(\.id))
-        for (id, v) in next {
-            if !ids.contains(id) {
-                v.stop()
-                next[id] = nil
-                changed = true
-            } else if current.first(where: { $0.id == id })?.videoOn == false {
-                v.stop() // keeps its last frame for the crossfade
-            }
+        for (id, v) in next where byID[id]?.videoOn == false {
+            v.stop() // keeps its last frame for the crossfade
         }
         if changed { videos = next }
     }

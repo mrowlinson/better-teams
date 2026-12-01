@@ -133,6 +133,38 @@ final class P4aCallTests: XCTestCase {
         XCTAssertEqual(g.rows, 2)
     }
 
+    /// msg-s4d R18: the grid maximizes the placed (floored) tile area —
+    /// a fractional leader never wins — and placed tiles are integral.
+    func testGridMaximizesPlacedArea() {
+        let sizes = [CGSize(width: 808, height: 458), CGSize(width: 1200, height: 800),
+                     CGSize(width: 500, height: 900), CGSize(width: 1366, height: 768)]
+        for size in sizes {
+            for count in 1...12 {
+                let g = TileGridLayout.grid(count: count, in: size, spacing: 8, aspect: 16.0 / 9.0)
+                XCTAssertEqual(g.tile.width, floor(g.tile.width))
+                XCTAssertEqual(g.tile.height, floor(g.tile.height))
+                for cols in 1...count {
+                    let rows = (count + cols - 1) / cols
+                    var w = (size.width - CGFloat(cols - 1) * 8) / CGFloat(cols)
+                    var h = w / (16.0 / 9.0)
+                    h = min(h, (size.height - CGFloat(rows - 1) * 8) / CGFloat(rows))
+                    w = h * (16.0 / 9.0)
+                    XCTAssertLessThanOrEqual(
+                        floor(w) * floor(h), g.tile.width * g.tile.height + 0.5,
+                        "count=\(count) size=\(size) cols=\(cols)")
+                }
+            }
+        }
+    }
+
+    /// msg-s4d R18: the spotlight strip pages at a usable minimum
+    /// instead of shrinking to nothing.
+    func testStripTileMinimum() {
+        XCTAssertEqual(SpotlightStrip.tile(height: 800).height, floor(800 * 0.22))
+        XCTAssertEqual(SpotlightStrip.tile(height: 100).height, 72)
+        XCTAssertEqual(SpotlightStrip.tile(height: 800).width, floor(floor(800 * 0.22) * 16.0 / 9.0))
+    }
+
     /// meetrecord faces: idle names the start action, active names the
     /// stop; both need a joined call. The status line carries the legs
     /// in words (never color alone).

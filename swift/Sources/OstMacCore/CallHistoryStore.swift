@@ -19,6 +19,11 @@ public final class CallHistoryStore: ObservableObject {
     /// list drops them. Persisted beside the records.
     @Published public private(set) var hiddenFeedIDs: Set<String> = []
 
+    /// Seen Calls row ids (`rec:`/`act:` row identity): the rail badge
+    /// and subtitle count only missed rows never visited. Persisted
+    /// beside the records.
+    @Published public private(set) var seenRowIDs: Set<String> = []
+
     public nonisolated static let defaultsKey = "omCallHistoryV1"
     /// Per-account key (d1-accounts): default keeps the legacy key.
     nonisolated public static func key(for accountID: String) -> String {
@@ -28,6 +33,10 @@ public final class CallHistoryStore: ObservableObject {
     /// alongside the records — it previously survived removal).
     nonisolated public static func hiddenKey(for accountID: String) -> String {
         key(for: accountID) + hiddenSuffix
+    }
+    /// Companion key for the seen split (same removal-manifest rule).
+    nonisolated public static func seenKey(for accountID: String) -> String {
+        key(for: accountID) + seenSuffix
     }
     public static let maxRecords = 100
 
@@ -47,9 +56,23 @@ public final class CallHistoryStore: ObservableObject {
         records = loaded
         recordedIDs = Set(loaded.map(\.id))
         hiddenFeedIDs = Set(defaults.stringArray(forKey: key + Self.hiddenSuffix) ?? [])
+        seenRowIDs = Set(defaults.stringArray(forKey: key + Self.seenSuffix) ?? [])
     }
 
+    /// Mark Calls rows visited (the badge clears for these rows).
+    /// Unknown ids are a no-op (no write).
+    public func markSeen(rowIDs: Set<String>) {
+        let fresh = rowIDs.subtracting(seenRowIDs)
+        guard !fresh.isEmpty else { return }
+        seenRowIDs.formUnion(fresh)
+        defaults.set(Array(seenRowIDs).sorted(), forKey: key + Self.seenSuffix)
+    }
+
+    /// True once the Calls row has been visited (it no longer badges).
+    public func isSeen(rowID: String) -> Bool { seenRowIDs.contains(rowID) }
+
     private static let hiddenSuffix = ".hiddenFeed"
+    private static let seenSuffix = ".seenRow"
 
     // MARK: - Counts (Diagnostics only)
 
@@ -141,11 +164,11 @@ public final class CallHistoryStore: ObservableObject {
     }
 
     /// Drop every record (in-flight pending survives: the live call
-    /// still lands when it ends). Persists immediately.
+    /// still lands when it ends). Cleared ids stay known as tombstones,
+    /// so a late terminal snapshot can never recreate a cleared call.
+    /// Persists immediately.
     public func clear() {
-        let ids = Set(records.map(\.id))
         records = []
-        recordedIDs.subtract(ids)
         save()
     }
 

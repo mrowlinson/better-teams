@@ -917,8 +917,11 @@ public final class AppState: ObservableObject {
         if !isDemo {
             // gap-g4: the ring respects the system output mute (a muted
             // speaker never starts the loop; the banner still posts).
+            // msg-s4d: and the app quiet snapshot (Focus/DND, quiet
+            // hours) — the loop never rings into quiet.
             let ringer = CallRinger()
             ringer.mutedCheck = { SystemAudioMute.isOutputMuted() }
+            ringer.quietCheck = { [weak self] in self?.localQuietNow ?? false }
             call.ringer = ringer
             // The ring banner carries the owning account so Accept/Decline
             // verify the profile hasn't changed underneath (msg-s4a).
@@ -1842,6 +1845,7 @@ public final class AppState: ObservableObject {
         chats.restoreSnapshot() // new account's last-good chat list
         teams.restoreSnapshot() // NOLOAD: new account's last-good list
         presence.clear()
+        meetings.resetForAccount() // A4: meetings + reminders are per-account
         // I9: per-user tag-load stamp resets here (names/loading flag
         // and digest/feedback slots reset in the A4 block above), so the
         // new account refetches for its own user.
@@ -2123,6 +2127,10 @@ public final class AppState: ObservableObject {
         }
         Task { @MainActor [weak self] in await self?.activity.refresh() }
         Task { @MainActor [weak self] in await self?.presence.pollOnce() } // 1:1 dots
+        // Reminders work from cold launch without opening Calendar: the
+        // meeting list loads in this second wave (never ahead of usable
+        // paint), and the subscriber syncs the center behind it.
+        Task { @MainActor [weak self] in self?.meetings.refresh() }
         // Second wave (after the chat list claims the core): To Do +
         // Planner in parallel, never blocking the restore below.
         Task { @MainActor [weak self] in
@@ -2152,9 +2160,10 @@ public final class AppState: ObservableObject {
             }
         }
         scheduleIdleLoads(launchStart: launchStart)
-        // top10-menubar: the meeting list loads on first Meetings-window
-        // open (that scene already refresh()es on appear) — never on the
-        // launch path.
+        // top10-menubar: the meeting list ALSO loads in the second wave
+        // above (reminders from cold launch), and on first
+        // Meetings-window open (that scene already refresh()es on
+        // appear) — never ahead of usable paint on the launch path.
         if chats.state == .loaded {
             // Core's signed_in is aad-centric; a loaded list proves
             // working auth regardless.
@@ -4502,6 +4511,12 @@ public final class AppState: ObservableObject {
             typing.clear()
             meeting.clear()
             meetingChat.clear()
+            if s == .signingOut || s == .signedOut {
+                // Explicit sign-out: the account's meetings go, which
+                // withdraws its reminders through the subscriber.
+                // Expiry/refresh failures keep them for re-sign-in.
+                meetings.resetForAccount()
+            }
             unread.markAllRead() // om-notifbadge: counts clear on sign-out
             mentions.markAllRead() // om-mention-alerts: flags + dock clear on sign-out
             receipts.clear() // om-receipts: positions clear on sign-out

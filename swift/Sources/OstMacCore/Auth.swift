@@ -204,7 +204,29 @@ public final class AuthViewModel: ObservableObject {
     }
 
     /// Read-only status check (no network): reuses the persisted session.
+    /// Never clobbers a sign-in flow in progress on this VM (an
+    /// account-wide `refreshAll` sweep hits every VM, including one
+    /// showing a device code or a browser page). Flow completions land
+    /// through `refreshStatusAfterFlow`, which skips this gate.
     public func refreshStatus() async {
+        if isDemo { return }
+        guard !isFlowActive else { return }
+        await refreshStatusAfterFlow()
+    }
+
+    /// An in-progress sign-in/out/refresh operation owns `state` until
+    /// it lands; an external status read must not publish over it.
+    private var isFlowActive: Bool {
+        switch state {
+        case .starting, .code, .polling, .browser, .browserWorking,
+             .signingOut, .refreshing:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private func refreshStatusAfterFlow() async {
         if isDemo { return }
         let fn = statusFn
         let gen = flowGeneration
@@ -240,10 +262,17 @@ public final class AuthViewModel: ObservableObject {
         stateBeforeSignIn = state
         state = .starting
         copied = false
+        browserOpenFailed = false
         let fn = startFn
         do {
             let d = try await Task.blocking { try fn() }.value
-            guard gen == flowGeneration else { return }
+            guard gen == flowGeneration else {
+                // A superseded start still allocated a live pending
+                // session: drop it so it can never complete late into
+                // the replacement.
+                DeviceAuth.Sessions.remove(d.session)
+                return
+            }
             state = .code(AuthCodeInfo(d))
         } catch {
             guard gen == flowGeneration else { return }
@@ -254,14 +283,17 @@ public final class AuthViewModel: ObservableObject {
 
     /// Open the verification page in the browser and start polling.
     /// No-op outside code/polling (polling re-opens without resetting).
+    /// A refused open still starts polling (the user may have opened
+    /// the link by hand) but records `browserOpenFailed` so the view
+    /// can say so explicitly instead of waiting silently.
     public func openBrowser() {
         if isDemo { return }
         switch state {
         case let .code(info):
-            open(info.verificationURI)
+            browserOpenFailed = !open(info.verificationURI)
             startPolling(info)
         case let .polling(info, _):
-            open(info.verificationURI)
+            browserOpenFailed = !open(info.verificationURI)
         default: break
         }
     }
@@ -290,11 +322,25 @@ public final class AuthViewModel: ObservableObject {
     /// wins while set (tests drive pollOnce manually).
     private(set) var currentPollDelay: TimeInterval = 5
 
+    /// True after `openBrowser` when the opener refused (no browser,
+    /// no helper): the view says so instead of waiting silently.
+    /// Cleared by every new flow and every cancel.
+    @Published public private(set) var browserOpenFailed = false
+
     /// Single poll step. The loop calls it; tests call it directly.
     /// pending -> polling(+1); complete -> refreshStatus; fatal -> error.
+    /// An expired code lands an explicit expired error (retry starts a
+    /// new code), never another silent wait or a generic failure.
     public func pollOnce() async {
         if isDemo { return }
         guard case let .polling(info, attempts) = state else { return }
+        if let expiry = codeExpiry, Date() >= expiry {
+            stopPolling()
+            codeExpiry = nil
+            errorRetry = .signIn
+            state = .error("That code expired. Start over for a new one.")
+            return
+        }
         let fn = pollFn
         let gen = flowGeneration
         do {
@@ -305,7 +351,7 @@ public final class AuthViewModel: ObservableObject {
             else { return }
             if p.status == "complete" {
                 stopPolling()
-                await refreshStatus()
+                await refreshStatusAfterFlow()
             } else {
                 if pollIntervalOverride == nil, let iv = p.interval {
                     // Per-iteration cadence (RFC 8628 §3.5): the server's
@@ -331,6 +377,19 @@ public final class AuthViewModel: ObservableObject {
     /// pending session is removed so a cancelled flow cannot complete
     /// late (abandoned entries are also pruned by start/poll).
     public func cancel() {
+        removeDeviceSession()
+        stopPolling()
+        flowGeneration += 1
+        copied = false
+        browserOpenFailed = false
+        state = stateBeforeSignIn ?? .signedOut
+        stateBeforeSignIn = nil
+    }
+
+    /// Drop this VM's device-code pending session, if any. Live map
+    /// (DeviceAuth.Sessions), so a repointed/replaced/cancelled flow
+    /// can never complete late into the wrong profile.
+    private func removeDeviceSession() {
         switch state {
         case let .code(info):
             DeviceAuth.Sessions.remove(info.session)
@@ -339,11 +398,6 @@ public final class AuthViewModel: ObservableObject {
         default:
             break
         }
-        stopPolling()
-        flowGeneration += 1
-        copied = false
-        state = stateBeforeSignIn ?? .signedOut
-        stateBeforeSignIn = nil
     }
 
     /// Retry a token refresh from expired/refreshFailed/error.
@@ -360,7 +414,7 @@ public final class AuthViewModel: ObservableObject {
             let r = try await Task.blocking { try fn() }.value
             guard gen == flowGeneration else { return }
             if r.refreshed {
-                await refreshStatus()
+                await refreshStatusAfterFlow()
             } else {
                 state = .refreshFailed("No refresh token stored. Sign in again.")
             }
@@ -373,8 +427,14 @@ public final class AuthViewModel: ObservableObject {
     public func signOut() async {
         if isDemo { return }
         guard state != .signingOut else { return }
+        // A sign-out abandons every pending session on this VM: drop
+        // the device entry and best-effort-cancel the browser session
+        // so neither can land after the tokens are gone.
+        removeDeviceSession()
+        disposeBrowserSession()
         stopPolling()
         flowGeneration += 1
+        browserOpenFailed = false
         let gen = flowGeneration
         state = .signingOut
         let fn = signOutFn
@@ -403,29 +463,27 @@ public final class AuthViewModel: ObservableObject {
     // MARK: - Browser-capture fallback (om-pwauth)
 
     /// Begin browser-capture flow: starting -> browser | error.
-    /// Entry from signedOut/expired/refreshFailed/error (never from inside
-    /// the device flow: cancel that first). From error the pre-failure
-    /// origin is kept so cancel skips the error screen.
+    /// Entry from signedOut/expired/refreshFailed/error, or as a
+    /// replacement from .browser/.browserWorking (the old core session
+    /// is cancelled first, below). Never from inside the device flow:
+    /// cancel that first. From error the pre-failure origin is kept so
+    /// cancel skips the error screen.
     public func startBrowserSignIn() async {
         if isDemo { return }
         switch state {
-        case .starting, .code, .polling, .browser, .browserWorking,
-             .refreshing, .signingOut: return
-        default: break
+        case .starting, .code, .polling, .refreshing, .signingOut:
+            return
+        case .browser, .browserWorking:
+            break // replace: dispose the prior session, then restart
+        default:
+            break
         }
         stopPolling()
         // Replacing a retryable browser session: drop the old core
         // session first (best-effort) so it can never complete late
         // into the replacement.
-        if case let .browser(old) = state {
-            let cancel = browserCancelFn
-            let session = old.session
-            browserCancelTask = Task.blocking { _ = try? cancel(session) }
-        } else if case let .browserWorking(old) = state {
-            let cancel = browserCancelFn
-            let session = old.session
-            browserCancelTask = Task.blocking { _ = try? cancel(session) }
-        }
+        disposeBrowserSession()
+        browserOpenFailed = false
         flowGeneration += 1
         let gen = flowGeneration
         if case .error = state {
@@ -463,14 +521,17 @@ public final class AuthViewModel: ObservableObject {
             else {
                 // Superseded after cancel/repoint/replace: dispose the
                 // returned session (best-effort) and publish nothing.
-                let cancel = browserCancelFn
-                let session = info.session
-                browserCancelTask = Task.blocking { _ = try? cancel(session) }
+                disposeBrowserSession(session: info.session)
                 return
             }
             if r.status == "complete" {
-                await refreshStatus()
+                await refreshStatusAfterFlow()
             } else {
+                // The flow left .browserWorking for .error, so no
+                // cancel path will ever see this session: dispose it
+                // here (best-effort; the ABI keeps some failed
+                // sessions alive server-side).
+                disposeBrowserSession(session: info.session)
                 errorRetry = .browser
                 state = .error("browser sign-in returned \(r.status)")
             }
@@ -479,6 +540,7 @@ public final class AuthViewModel: ObservableObject {
                   case let .browserWorking(current) = state,
                   current.session == info.session
             else { return }
+            disposeBrowserSession(session: info.session)
             errorRetry = .browser
             state = .error(Self.message(for: error))
         }
@@ -493,10 +555,8 @@ public final class AuthViewModel: ObservableObject {
     /// back to wherever sign-in started.
     public func cancelBrowser() {
         switch state {
-        case let .browser(info), let .browserWorking(info):
-            let fn = browserCancelFn
-            let session = info.session
-            browserCancelTask = Task.blocking { _ = try? fn(session) }
+        case .browser, .browserWorking:
+            disposeBrowserSession()
             flowGeneration += 1
             state = stateBeforeSignIn ?? .signedOut
             stateBeforeSignIn = nil
@@ -504,9 +564,27 @@ public final class AuthViewModel: ObservableObject {
         }
     }
 
+    /// Best-effort core cancel of this VM's browser session, if any.
+    /// Overload takes an explicit session for flows that already left
+    /// `.browserWorking` (failure paths no cancel will ever see).
+    private func disposeBrowserSession() {
+        switch state {
+        case let .browser(info), let .browserWorking(info):
+            disposeBrowserSession(session: info.session)
+        default:
+            break
+        }
+    }
+
+    private func disposeBrowserSession(session: String) {
+        let fn = browserCancelFn
+        browserCancelTask = Task.blocking { _ = try? fn(session) }
+    }
+
     public func stopPolling() {
         pollTask?.cancel()
         pollTask = nil
+        codeExpiry = nil
     }
 
     /// Account switch (d1-accounts): rebind this VM to another profile.
@@ -515,23 +593,18 @@ public final class AuthViewModel: ObservableObject {
     /// `.unknown` (never a stale sibling-account state); the caller
     /// follows with `refreshStatus()`.
     public func repoint(profile newProfile: String, live: Bool = true) {
+        // Every pending session belongs to the old profile: drop the
+        // device entry and best-effort-cancel the browser session so
+        // neither can publish into the new one.
+        removeDeviceSession()
+        disposeBrowserSession()
         stopPolling()
-        // An in-flight browser session belongs to the old profile:
-        // drop it (best-effort) so it can never publish into the new one.
-        if case let .browser(info) = state {
-            let fn = browserCancelFn
-            let session = info.session
-            browserCancelTask = Task.blocking { _ = try? fn(session) }
-        } else if case let .browserWorking(info) = state {
-            let fn = browserCancelFn
-            let session = info.session
-            browserCancelTask = Task.blocking { _ = try? fn(session) }
-        }
         flowGeneration += 1
         stateBeforeSignIn = nil
         state = .unknown
         status = nil
         copied = false
+        browserOpenFailed = false
         errorRetry = .signIn
         profile = newProfile
         if live {
@@ -544,13 +617,18 @@ public final class AuthViewModel: ObservableObject {
         }
     }
 
-    private func open(_ raw: String) {
-        guard let url = URL(string: raw) else { return }
-        _ = openURLFn(url)
+    private func open(_ raw: String) -> Bool {
+        guard let url = URL(string: raw) else { return false }
+        return openURLFn(url)
     }
+
+    /// When the current polling code lapses (RFC 8628 `expires_in`).
+    /// Checked at the top of every `pollOnce`.
+    private var codeExpiry: Date?
 
     private func startPolling(_ info: AuthCodeInfo) {
         stopPolling()
+        codeExpiry = Date().addingTimeInterval(TimeInterval(max(info.expiresIn, 0)))
         state = .polling(info, attempts: 0)
         // Seed cadence from the start response (RFC 8628 §3.5: never poll
         // faster than the server's interval); each pending response then

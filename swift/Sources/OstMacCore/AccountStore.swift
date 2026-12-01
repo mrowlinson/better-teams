@@ -272,6 +272,14 @@ public final class AccountStore: ObservableObject {
         vm(for: AccountProfile.freshID())
     }
 
+    /// Drop an add-account VM that never signed in (sheet cancelled or
+    /// presentation refused): its fresh profile must not linger in the
+    /// registry. Never touches recorded accounts.
+    public func pruneUnactivated(_ profile: String) {
+        guard !accounts.contains(where: { $0.id == profile }) else { return }
+        vms.removeValue(forKey: profile)
+    }
+
     /// Record a completed sign-in: appends the account (unknown
     /// profiles only), activates it, flips the core profile.
     /// Returns false when the core profile flip fails (record kept,

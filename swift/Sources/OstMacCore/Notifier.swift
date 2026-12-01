@@ -183,7 +183,21 @@ public final class Notifier: NSObject, @unchecked Sendable {
         center.add(req)
     }
 
+    /// Type-level gate (never touches `shared`, whose notification
+    /// center handle cannot even be created headless): demo and
+    /// evidence runs never post a system notification. The UI shell
+    /// sets this from its launch options at startup. Loud failure
+    /// paths (`reply failed`, `call action ignored`) stay quiet in
+    /// those runs instead of reaching the owner's Notification Center.
+    private static let gate = NSLock()
+    private static var _systemPostsAllowed = true
+    public static var systemPostsAllowed: Bool {
+        get { gate.lock(); defer { gate.unlock() }; return _systemPostsAllowed }
+        set { gate.lock(); defer { gate.unlock() }; _systemPostsAllowed = newValue }
+    }
+
     public func postSystem(title: String, body: String) {
+        guard Self.systemPostsAllowed else { return }
         post(title: title, body: body, id: "system-\(title)")
     }
 

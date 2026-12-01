@@ -105,7 +105,10 @@ struct DialPadView: View {
     @State private var dialing: String?
     @State private var dialStart = Date()
     @State private var now = Date()
-    private let timer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
+    /// Demo-call clock: connected only while a simulated call runs
+    /// (never always-on).
+    private let timer = Timer.publish(every: 1, on: .main, in: .common)
+    @State private var timerToken: (any Cancellable)?
 
     var body: some View {
         VStack(spacing: 12) {
@@ -134,6 +137,14 @@ struct DialPadView: View {
         .padding(20)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onReceive(timer) { now = $0 }
+        .onChange(of: dialing) { _, v in
+            if v != nil {
+                timerToken = timer.connect()
+            } else {
+                timerToken?.cancel()
+                timerToken = nil
+            }
+        }
     }
 
     private var entryField: some View {

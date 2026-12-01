@@ -112,8 +112,7 @@ final class CallSection: SectionProvider, InspectorCapable {
                 return .enabled
             case CallCommands.showPeople, CallCommands.showChat:
                 let segment = c == CallCommands.showPeople ? "people" : "chat"
-                let shown = m.nav.section == .call && m.nav.isInspectorVisible(.call)
-                    && (m.inspectorSegment ?? "people") == segment
+                let shown = Self.isShowing(segment: segment, m)
                 let verb = shown ? "Hide" : "Show"
                 let what = segment == "people" ? "People" : "Chat"
                 return CommandValidation(enabled: true, title: "\(verb) \(what)")
@@ -147,13 +146,38 @@ final class CallSection: SectionProvider, InspectorCapable {
     /// segment hides the inspector.
     static func toggleInspector(segment: String, _ m: WindowModel) {
         guard let nav = m.navigator, let s = m.call, !s.ended else { return }
+        if s.presentation == .separateWindow, let w = s.window {
+            // The actual host is the call window: its inspector and its
+            // visible state (the shell .call section renders "No Call").
+            let showing = w.isInspectorVisible && (m.inspectorSegment ?? "people") == segment
+            m.setInspectorSegment(segment)
+            w.setInspectorVisible(!showing)
+            nav.setInspector(!showing, in: .call, explicit: true)
+            return
+        }
+        // Read the shown state BEFORE landing on the call section: a
+        // visible inspector on another section never reads as showing
+        // this one, so Show always shows from elsewhere.
+        let showing = isShowing(segment: segment, m)
         if m.nav.section != .call { nav.select(section: .call) }
-        if m.nav.isInspectorVisible(.call), (m.inspectorSegment ?? "people") == segment {
+        if showing {
             nav.setInspector(false, explicit: true)
         } else {
             m.setInspectorSegment(segment)
             nav.setInspector(true, explicit: true)
         }
+    }
+
+    /// Show/Hide predicate behind the menu titles and the toggle: the
+    /// segment counts as shown only while its host shows it (a visible
+    /// inspector on another section never reads as showing this one).
+    static func isShowing(segment: String, _ m: WindowModel) -> Bool {
+        guard let s = m.call, !s.ended else { return false }
+        if s.presentation == .separateWindow, let w = s.window {
+            return w.isInspectorVisible && (m.inspectorSegment ?? "people") == segment
+        }
+        return m.nav.section == .call && m.nav.isInspectorVisible(.call)
+            && (m.inspectorSegment ?? "people") == segment
     }
 }
 

@@ -8,9 +8,58 @@ import XCTest
 
 @MainActor
 final class LiveBreakoutRoomsTests: XCTestCase {
-    private func store(_ t: DemoLiveBreakoutTransport = DemoLiveBreakoutTransport.seeded())
+    private func store(_ t: any LiveBreakoutTransport = DemoLiveBreakoutTransport.seeded())
         -> LiveBreakoutRoomsStore {
         LiveBreakoutRoomsStore(coords: .demo, transport: t)
+    }
+
+    /// msg-s4d R16: captures the create preconfiguration (the demo
+    /// transport ignores it; this proves the one normalized update).
+    private final class CaptureTransport: LiveBreakoutTransport, @unchecked Sendable {
+        private let lock = NSLock()
+        private var preconfigurationJSON = ""
+        func capturedPreconfiguration() -> String {
+            lock.lock(); defer { lock.unlock() }; return preconfigurationJSON
+        }
+        func preconfigurationIDs() -> [String] {
+            guard let data = capturedPreconfiguration().data(using: .utf8),
+                  let rooms = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]]
+            else { return [] }
+            return rooms.flatMap { room in
+                ((room["participants"] as? [[String: String]]) ?? []).compactMap { $0["mri"] ?? $0["upn"] }
+            }
+        }
+        func list(coords: BreakoutCoords) throws -> [LiveBreakoutRoom] { [] }
+        func create(coords: BreakoutCoords, count: Int, preconfigurationJSON: String,
+                    settingsJSON: String?) throws -> [LiveBreakoutRoom] {
+            let body = preconfigurationJSON
+            lock.lock(); self.preconfigurationJSON = body; lock.unlock()
+            return []
+        }
+        func addRoom(coords: BreakoutCoords, name: String,
+                     participantsJSON: String) throws -> LiveBreakoutRoom {
+            throw CoreCallError.failed("unused")
+        }
+        func updateRoom(coords: BreakoutCoords, name: String, participantsJSON: String,
+                        restrictChat: Bool) throws -> LiveBreakoutRoom {
+            throw CoreCallError.failed("unused")
+        }
+        func deleteRoom(coords: BreakoutCoords) throws {}
+        func deleteAll(coords: BreakoutCoords) throws {}
+        func assign(coords: BreakoutCoords, roomsJSON: String, total: Int?) throws -> [LiveBreakoutRoom] { [] }
+        func openRooms(coords: BreakoutCoords, roomsJSON: String, newTimerFlow: Bool,
+                       total: Int?) throws {}
+        func closeRooms(coords: BreakoutCoords, roomsJSON: String, total: Int?) throws {}
+        func getSettings(coords: BreakoutCoords) throws -> LiveBreakoutSettings {
+            LiveBreakoutSettings(allowChoose: nil, roomDuration: nil, allowJoinBack: nil,
+                                 allowMoveAuto: nil, managersJSON: "[]")
+        }
+        func putSettings(coords: BreakoutCoords, settingsJSON: String) throws -> LiveBreakoutSettings {
+            LiveBreakoutSettings(allowChoose: nil, roomDuration: nil, allowJoinBack: nil,
+                                 allowMoveAuto: nil, managersJSON: "[]")
+        }
+        func assignees(coords: BreakoutCoords) throws -> [LiveBreakoutAssignee] { [] }
+        func announce(coords: BreakoutCoords, roomThreadIDs: [String], message: String) throws {}
     }
 
     /// Poll until the store settles (demo answers are instant; the hop
@@ -148,6 +197,77 @@ final class LiveBreakoutRoomsTests: XCTestCase {
         XCTAssertEqual(s.settings?.allowChoose, true)
         XCTAssertEqual(s.settings?.roomDuration, "PT15M")
         XCTAssertNil(s.error)
+    }
+
+    /// msg-s4d R16: rights are enforced in the mutation — without the
+    /// manager gate nothing sends, synchronously.
+    func testSaveSettingsRequiresManage() {
+        let s = store()
+        s.canManage = false
+        s.saveSettings(allowChoose: true, roomDuration: "PT15M")
+        XCTAssertFalse(s.working)
+        XCTAssertNotNil(s.error)
+        s.announce("hi", roomIDs: ["room-1"])
+        XCTAssertNotNil(s.error)
+    }
+
+    /// msg-s4d R16: the duration validates — a bad value fails without
+    /// sending and keeps the caller's draft.
+    func testSaveSettingsRejectsBadDuration() {
+        let s = store()
+        s.saveSettings(allowChoose: nil, roomDuration: "15 minutes")
+        XCTAssertFalse(s.working)
+        XCTAssertNotNil(s.error)
+        s.saveSettings(allowChoose: nil, roomDuration: "PT0S")
+        XCTAssertNotNil(s.error)
+    }
+
+    /// msg-s4d R16: duration validation is ISO8601 PT, 1m to 24h.
+    func testValidatedDurationBounds() {
+        XCTAssertEqual(LiveBreakoutRoomsStore.validatedDuration("PT15M"), "PT15M")
+        XCTAssertEqual(LiveBreakoutRoomsStore.validatedDuration("PT1H30M"), "PT1H30M")
+        XCTAssertNil(LiveBreakoutRoomsStore.validatedDuration(nil))
+        XCTAssertNil(LiveBreakoutRoomsStore.validatedDuration(""))
+        XCTAssertNil(LiveBreakoutRoomsStore.validatedDuration("15M"))
+        XCTAssertNil(LiveBreakoutRoomsStore.validatedDuration("PT"))
+        XCTAssertNil(LiveBreakoutRoomsStore.validatedDuration("PT0S"))
+        XCTAssertNil(LiveBreakoutRoomsStore.validatedDuration("PT25H"))
+        XCTAssertNil(LiveBreakoutRoomsStore.validatedDuration("PT1X"))
+    }
+
+    /// msg-s4d R16: the create plan normalizes roster ids (trimmed,
+    /// deduped, blanks dropped) into the one preconfiguration update.
+    func testCreateNormalizesRosterIntoOneUpdate() async throws {
+        let t = CaptureTransport()
+        let s = store(t)
+        s.create(count: 2, mode: .automatic, roster: [
+            MeetingParticipant(id: "  tom ", name: "Tom Becker"),
+            MeetingParticipant(id: "", name: "Blank"),
+            MeetingParticipant(id: "tom", name: "Tom Becker"),
+            MeetingParticipant(id: "ava", name: "Ava Lindqvist"),
+        ])
+        try await settle(s)
+        let ids = t.preconfigurationIDs()
+        XCTAssertEqual(ids.sorted(), ["ava", "tom"])
+    }
+
+    /// msg-s4d R16: the roster index computes unassigned ids and seat
+    /// names in one pass over the server plan.
+    func testPlanIndexCoversRosterOnce() async throws {
+        let s = store()
+        s.load()
+        try await settle(s)
+        let roster = [
+            MeetingParticipant(id: "8:orgid:tom", name: "Tom Becker"),
+            MeetingParticipant(id: "8:orgid:ava", name: "Ava Lindqvist"),
+        ]
+        let empty = s.planIndex(roster: roster)
+        XCTAssertEqual(Set(empty.unassigned), Set(["8:orgid:tom", "8:orgid:ava"]))
+        s.assign(roster[0], to: s.rooms[0].id)
+        try await settle(s)
+        let plan = s.planIndex(roster: roster)
+        XCTAssertEqual(plan.unassigned, ["8:orgid:ava"])
+        XCTAssertEqual(plan.names[s.rooms[0].participants[0].seatKey], "Tom Becker")
     }
 
     func testAnnounceReachesOpenRoomsOnly() async throws {

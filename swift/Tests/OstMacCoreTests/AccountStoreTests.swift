@@ -325,16 +325,19 @@ final class AccountStoreTests: XCTestCase {
         let keys = AccountCaches.keys(for: other)
         XCTAssertEqual(Set(keys).count, keys.count)
         // A7: derived per-account keys carry one extra suffix segment —
-        // plus the call-history `.hiddenFeed` companion, which hangs off
-        // its own record key (msg-b07 B13: it must be removed with it).
+        // plus the call-history `.hiddenFeed`/`.seenRow` companions, which
+        // hang off their own record key (msg-b07 B13 + msg-s4d R17: they
+        // must be removed with it).
         XCTAssertTrue(keys.allSatisfy {
             $0.hasSuffix(".\(other)") || $0.hasSuffix(".\(other).dismissed")
                 || $0.hasSuffix(".\(other).badgeSeen")
                 || $0 == CallHistoryStore.key(for: other) + ".hiddenFeed"
+                || $0 == CallHistoryStore.key(for: other) + ".seenRow"
         })
-        // The hidden-feed companion is actually in the manifest (it used
-        // to survive removal).
+        // The hidden-feed and seen companions are actually in the manifest
+        // (they used to survive removal).
         XCTAssertTrue(keys.contains(CallHistoryStore.hiddenKey(for: other)))
+        XCTAssertTrue(keys.contains(CallHistoryStore.seenKey(for: other)))
     }
 
     func testSanitizedIDsStayFlat() {

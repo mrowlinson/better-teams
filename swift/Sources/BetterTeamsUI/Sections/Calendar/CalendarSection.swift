@@ -170,9 +170,16 @@ final class CalendarSection: SectionProvider, InspectorCapable {
     }
 
     /// Join (§6.4, §8): opens the call pre-join in the chosen presentation.
+    /// The meeting's Teams coordinates ride the session when the join
+    /// link parses (live rooms enable); otherwise the sheet stays
+    /// disabled with the reason (nil coords, never fabricated).
     static func join(_ meeting: MeetingItem, _ m: WindowModel) {
         guard let app = m.app, meeting.joinURL?.isEmpty == false else { return }
-        guard m.beginCall(.meeting(id: meeting.id, subject: meeting.subject)) != nil else { return }
+        guard let s = m.beginCall(.meeting(id: meeting.id, subject: meeting.subject)) else { return }
+        if let url = meeting.joinURL, let c = MeetingCoordinates.fromJoinURL(url) {
+            s.breakoutCoords = BreakoutCoords(tenantID: c.tenantID, organizerID: c.organizerID,
+                                              threadID: c.threadID, messageID: c.messageID)
+        }
         app.meetings.joinMeeting(meeting)
     }
 

@@ -97,25 +97,49 @@ public final class BreakoutRoomsStore: ObservableObject {
         rooms = fresh
     }
 
+    /// One-pass roster index over the plan: unassigned ids plus display
+    /// names by id. Views compute it once per render; rows read the
+    /// index instead of scanning rooms and the roster per row.
+    public struct RosterPlanIndex {
+        public var unassigned: [String]
+        public var names: [String: String]
+    }
+
+    public func planIndex(roster: [MeetingParticipant]) -> RosterPlanIndex {
+        var names: [String: String] = [:]
+        for p in roster { names[p.id] = p.name }
+        let placed = Set(rooms.flatMap(\.assigneeIDs))
+        return RosterPlanIndex(unassigned: roster.map(\.id).filter { !placed.contains($0) },
+                               names: names)
+    }
+
     /// Assign (or move) a participant to a room. Unknown rooms and
-    /// blank ids are ignored. Needs the manager gate.
+    /// blank ids are ignored. One normalized update: the id trims, and
+    /// the plan publishes once. Needs the manager gate.
     public func assign(_ participantID: String, to roomID: String) {
         guard canManage else { return }
         let pid = participantID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !pid.isEmpty, rooms.contains(where: { $0.id == roomID }) else { return }
-        for i in rooms.indices {
-            rooms[i].assigneeIDs.removeAll { $0 == pid }
-            if rooms[i].id == roomID { rooms[i].assigneeIDs.append(pid) }
+        var next = rooms
+        for i in next.indices {
+            next[i].assigneeIDs.removeAll { $0 == pid }
+            if next[i].id == roomID { next[i].assigneeIDs.append(pid) }
         }
+        rooms = next
     }
 
-    /// Remove a participant from whatever room holds them. Needs the
+    /// Remove a participant from whatever room holds them. One
+    /// normalized update (id trims, plan publishes once). Needs the
     /// manager gate.
     public func unassign(_ participantID: String) {
         guard canManage else { return }
-        for i in rooms.indices {
-            rooms[i].assigneeIDs.removeAll { $0 == participantID }
+        let pid = participantID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !pid.isEmpty else { return }
+        var next = rooms
+        for i in next.indices {
+            next[i].assigneeIDs.removeAll { $0 == pid }
         }
+        rooms = next
     }
 
     /// Open/close one room. Unknown ids are ignored. Needs the manager
@@ -129,12 +153,16 @@ public final class BreakoutRoomsStore: ObservableObject {
 
     public func openAll() {
         guard canManage else { return }
-        for i in rooms.indices { rooms[i].isOpen = true }
+        var next = rooms
+        for i in next.indices { next[i].isOpen = true }
+        rooms = next
     }
 
     public func closeAll() {
         guard canManage else { return }
-        for i in rooms.indices { rooms[i].isOpen = false }
+        var next = rooms
+        for i in next.indices { next[i].isOpen = false }
+        rooms = next
     }
 
     /// End rooms: the plan is gone (call end uses the same path).

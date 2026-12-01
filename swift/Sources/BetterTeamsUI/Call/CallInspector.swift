@@ -47,8 +47,10 @@ private struct CallPeopleList: View {
     var body: some View {
         let own = model?.ownDisplayName ?? "You"
         let people = CallTiles.make(
-            roster: session.isMeeting ? roster.participants : [], peer: session.peerName, ownName: own,
-            isOwn: { p in model?.isOwnID(p.id) == true || p.name == own || p.name == "Me" },
+            roster: session.isMeeting ? roster.participants
+                : (session.meetingVideo.map(CallTiles.groupRoster) ?? []),
+            peer: session.peerName, ownName: own,
+            isOwn: { p in model?.isOwnID(p.id) == true },
             muted: session.controls.muted, cameraOn: session.controls.cameraOn, sharing: false)
         List {
             if let lobby = session.meetingVideo?.lobbyQueue {

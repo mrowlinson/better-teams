@@ -23,6 +23,7 @@ public enum AccountCaches {
             BlockedStore.key(for: accountID),
             CallHistoryStore.key(for: accountID),
             CallHistoryStore.hiddenKey(for: accountID),
+            CallHistoryStore.seenKey(for: accountID),
             FolderStore.foldersKey(for: accountID),
             FolderStore.rulesKey(for: accountID),
             FolderStore.assignmentsKey(for: accountID),

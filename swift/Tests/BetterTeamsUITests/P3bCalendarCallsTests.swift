@@ -71,8 +71,9 @@ final class P3bCalendarCallsTests: XCTestCase {
 
     /// §6.5 + core-a: a realtime missed call (Activity row with the
     /// caller id) that the history never saw is a Recent row keyed by
-    /// that caller id; the same caller in the history within the
-    /// missed-call window is one call, not two.
+    /// that caller id; dedupe is by call identity (the record-path twin
+    /// id embeds the record id), never by caller + window — an event
+    /// row no record finalizes is a second call, even seconds apart.
     func testMissedCallRowUsesCallerID() {
         let t: UInt64 = 1_790_000_000
         let feed = ActivityItem(kind: .missedCall, chatID: "19:ava", actor: "Ava Lindqvist", at: t,
@@ -88,8 +89,16 @@ final class P3bCalendarCallsTests: XCTestCase {
 
         let rec = CallRecord(id: "c1", direction: .missed, peer: "8:orgid:ava", peerName: "Ava Lindqvist",
                              startedAt: t + 60, endedAt: t + 90)
+        // msg-s4d R17: no identity link (an event id, not the record's
+        // twin) is a second call, even a minute after the record.
         let merged = CallsRowModel.rows(history: [rec], activity: [feed])
-        XCTAssertEqual(merged.map(\.id), [CallsRowModel.recordPrefix + "c1"])
+        XCTAssertEqual(merged.map(\.id), [CallsRowModel.recordPrefix + "c1",
+                                          CallsRowModel.activityPrefix + "missedCall:-:ev1"])
+        // The record path's own twin is the same call: one row.
+        let twin = ActivityItem(kind: .missedCall, chatID: "", actor: "Ava Lindqvist", at: t + 60,
+                                id: "missedCall::c1", callerID: "8:orgid:ava")
+        XCTAssertEqual(CallsRowModel.rows(history: [rec], activity: [twin]).map(\.id),
+                       [CallsRowModel.recordPrefix + "c1"])
         let later = CallsRowModel.rows(history: [rec], activity: [
             ActivityItem(kind: .missedCall, chatID: "19:ava", actor: "Ava Lindqvist",
                          at: t + 60 + ActivityStore.missedCallWindow + 1, id: "missedCall:-:ev2",

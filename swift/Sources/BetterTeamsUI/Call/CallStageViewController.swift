@@ -20,9 +20,16 @@ import SwiftUI
 public final class CallStageViewController: NSViewController {
     weak var session: CallSession?
 
+    /// Weak link the hosted root reads the stage through. The stage
+    /// owns its hosting child, the child owns the root: a strong link
+    /// back would close a stage → child → root → stage cycle, so the
+    /// root holds this box (strong) and the box holds the stage weakly.
+    private let stageRef = CallStageRef()
+
     override public func loadView() {
         view = NSView(frame: NSRect(x: 0, y: 0, width: 640, height: 480))
-        let body = Hosting.controller(CallStageRoot(stage: self), role: .pane, model: session?.model)
+        stageRef.stage = self
+        let body = Hosting.controller(CallStageRoot(ref: stageRef), role: .pane, model: session?.model)
         addChild(body)
         body.view.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(body.view)
@@ -94,11 +101,17 @@ struct CallStageSlot: NSViewControllerRepresentable {
 
 // MARK: stage body
 
+/// Weak stage link for the hosted root (see `stageRef`): never a
+/// strong stage reference, or the stage/child/root cycle returns.
+final class CallStageRef {
+    weak var stage: CallStageViewController?
+}
+
 private struct CallStageRoot: View {
-    let stage: CallStageViewController
+    let ref: CallStageRef
 
     var body: some View {
-        if let session = stage.session, let app = session.model?.app {
+        if let session = ref.stage?.session, let app = session.model?.app {
             CallStageView(session: session, call: app.call, meetings: app.meetings, roster: app.meeting)
         } else {
             EmptyPane("No Call", systemImage: "phone")
@@ -135,8 +148,10 @@ struct CallStageView: View {
     private var tiles: [CallTile] {
         let own = model?.ownDisplayName ?? "You"
         return CallTiles.make(
-            roster: session.isMeeting ? roster.participants : [], peer: session.peerName, ownName: own,
-            isOwn: { p in model?.isOwnID(p.id) == true || p.name == own || p.name == "Me" },
+            roster: session.isMeeting ? roster.participants
+                : (session.meetingVideo.map(CallTiles.groupRoster) ?? []),
+            peer: session.peerName, ownName: own,
+            isOwn: { p in model?.isOwnID(p.id) == true },
             muted: session.controls.muted, cameraOn: session.controls.cameraOn, sharing: session.sharing)
     }
 

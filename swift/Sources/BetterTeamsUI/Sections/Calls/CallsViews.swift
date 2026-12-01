@@ -38,6 +38,12 @@ struct CallsListPane: View {
                 CallsEmptyPane()
             } else {
                 list(rows, dial: dial, current: current, m)
+                    // Visiting the list marks its rows seen: the badge
+                    // counts missed calls since last visit only.
+                    .onAppear { history.markSeen(rowIDs: Set(rows.map(\.id))) }
+                    .onChange(of: rows.map(\.id)) { _, ids in
+                        history.markSeen(rowIDs: Set(ids))
+                    }
             }
         }
     }
@@ -424,7 +430,8 @@ struct NewCallSheet: View {
         let chosen = people
         Task { @MainActor in
             let target = await app.startCall(with: chosen) { t in
-                m.beginCall(.person(name: t.name, thread: t.threadID)) != nil
+                m.beginCall(.person(name: t.name, thread: t.threadID),
+                            group: ConversationToolbar.isGroupCall(t.threadID, m)) != nil
             }
             starting = false
             if target != nil || app.startCallError == nil {

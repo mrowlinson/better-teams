@@ -628,6 +628,61 @@ public final class LiveBreakoutRoomsStore: ObservableObject {
         rosterIDs.filter { room(for: $0) == nil }
     }
 
+    /// One-pass roster index over the server plan: unassigned roster
+    /// ids plus display names by seat key. Views compute it once per
+    /// render; rows read the index instead of scanning rooms and the
+    /// roster per row.
+    public struct LiveRosterPlanIndex {
+        public var unassigned: [String]
+        /// Display names by seat key (room rows).
+        public var names: [String: String]
+        /// Display names by roster id (assign menu).
+        public var rosterNames: [String: String]
+    }
+
+    public func planIndex(roster: [MeetingParticipant]) -> LiveRosterPlanIndex {
+        var byID: [String: String] = [:]
+        for p in roster { byID[p.id] = p.name }
+        var matched = Set<String>()
+        var names: [String: String] = [:]
+        for room in rooms {
+            for part in room.participants {
+                let rid = [part.mri, part.upn, part.objectID].compactMap { $0 }.first { byID[$0] != nil }
+                if let rid {
+                    matched.insert(rid)
+                    names[part.seatKey] = byID[rid]
+                } else {
+                    names[part.seatKey] = part.mri ?? part.upn ?? part.objectID ?? "?"
+                }
+            }
+        }
+        return LiveRosterPlanIndex(unassigned: roster.map(\.id).filter { !matched.contains($0) },
+                                   names: names, rosterNames: byID)
+    }
+
+    /// Validated room timer (ISO8601 `PT…`, 1 minute to 24 hours).
+    /// Nil/empty means unchanged (nil); anything else malformed is nil.
+    public static func validatedDuration(_ raw: String?) -> String? {
+        guard let s = raw, !s.isEmpty else { return nil }
+        guard s.hasPrefix("PT"), s.count > 2 else { return nil }
+        var total = 0
+        var num = ""
+        var seen = false
+        for ch in s.dropFirst(2) {
+            if ch.isNumber { num.append(ch); continue }
+            guard let v = Int(num), !num.isEmpty else { return nil }
+            num = ""
+            switch ch {
+            case "H": total += v * 3600; seen = true
+            case "M": total += v * 60; seen = true
+            case "S": total += v; seen = true
+            default: return nil
+            }
+        }
+        guard num.isEmpty, seen, total >= 60, total <= 24 * 3600 else { return nil }
+        return s
+    }
+
     /// First paint: rooms + settings + assignees.
     public func load() {
         guard !started else { return }
@@ -668,7 +723,13 @@ public final class LiveBreakoutRoomsStore: ObservableObject {
     }
 
     /// Run a write, then reload the list (the server is the truth).
+    /// Rights are enforced here, not just in the sheet: without the
+    /// manager gate no mutation sends.
     private func write(_ what: String, _ f: @escaping (any LiveBreakoutTransport, BreakoutCoords) throws -> Void) {
+        guard canManage else {
+            error = "Only the organizer or an appointed manager can manage rooms."
+            return
+        }
         working = true
         error = nil
         let c = coords
@@ -689,13 +750,20 @@ public final class LiveBreakoutRoomsStore: ObservableObject {
     }
 
     /// Create the plan (count clamps to 1...maxRooms). Automatic deals
-    /// roster seats round-robin into the preconfiguration; manual sends
-    /// empty rooms.
+    /// normalized roster seats (trimmed, deduped, blanks dropped)
+    /// round-robin into the preconfiguration; manual sends empty rooms.
     public func create(count: Int, mode: BreakoutAssignMode, roster: [MeetingParticipant]) {
         let n = min(max(1, count), Self.maxRooms)
         var pre: [[String: Any]] = (1...n).map { ["roomName": "Room \($0)", "participants": []] }
         if mode == .automatic, !roster.isEmpty {
-            for (i, p) in roster.enumerated() {
+            var seen = Set<String>()
+            let seats = roster.compactMap { p -> MeetingParticipant? in
+                let id = p.id.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !id.isEmpty, seen.insert(id).inserted else { return nil }
+                return MeetingParticipant(id: id, name: p.name, speaking: p.speaking,
+                                          muted: p.muted, present: p.present)
+            }
+            for (i, p) in seats.enumerated() {
                 var list = pre[i % n]["participants"] as? [[String: String]] ?? []
                 list.append(wireParticipant(for: p))
                 pre[i % n]["participants"] = list
@@ -711,24 +779,32 @@ public final class LiveBreakoutRoomsStore: ObservableObject {
     }
 
     /// Assign (or move) one roster seat to a room (full-roster PUT).
+    /// The seat id normalizes (trims); blank ids are ignored.
     public func assign(_ participant: MeetingParticipant, to roomID: String) {
+        let pid = participant.id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !pid.isEmpty else { return }
         guard let target = room(id: roomID), let targetCoords = target.coordinates else {
             error = "That room has no Teams coordinates yet — reload and try again."
             return
         }
         var parts = target.participants
-        if !parts.contains(where: { $0.matches(rosterID: participant.id) }) {
-            let wire = wireParticipant(for: participant)
+        if !parts.contains(where: { $0.matches(rosterID: pid) }) {
+            var wire = wireParticipant(for: participant)
+            // Normalize the raw-id fallback to the trimmed id; matched
+            // assignee records keep their server ids.
+            if wire["mri"] == participant.id { wire["mri"] = pid }
+            if wire["upn"] == participant.id { wire["upn"] = pid }
             parts.append(LiveBreakoutParticipant(mri: wire["mri"], upn: wire["upn"]))
         }
         let body = jsonString(parts.map { Self.wireDict($0) })
         let name = target.roomName
         // Seats are single-homed: pull the seat from every other room first.
-        let others = rooms.filter { $0.id != roomID && $0.room(for: participant.id) }
+        let others = rooms.filter { $0.id != roomID && $0.room(for: pid) }
+        let pidCopy = pid
         write("assign") { t, _ in
             for other in others {
                 guard let oc = other.coordinates else { continue }
-                let rest = other.participants.filter { !$0.matches(rosterID: participant.id) }
+                let rest = other.participants.filter { !$0.matches(rosterID: pidCopy) }
                 let restJSON = Self.jsonStringStatic(rest.map { Self.wireDict($0) })
                 _ = try t.updateRoom(coords: oc, name: other.roomName, participantsJSON: restJSON,
                                      restrictChat: other.restrictChatAccess)
@@ -739,9 +815,12 @@ public final class LiveBreakoutRoomsStore: ObservableObject {
     }
 
     /// Remove one seat from whatever room holds it (full-roster PUT).
+    /// The seat id normalizes (trims); blank ids are ignored.
     public func unassign(_ participantID: String) {
-        guard let holder = room(for: participantID), let hc = holder.coordinates else { return }
-        let rest = holder.participants.filter { !$0.matches(rosterID: participantID) }
+        let pid = participantID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !pid.isEmpty else { return }
+        guard let holder = room(for: pid), let hc = holder.coordinates else { return }
+        let rest = holder.participants.filter { !$0.matches(rosterID: pid) }
         let body = jsonString(rest.map { Self.wireDict($0) })
         let name = holder.roomName
         write("remove") { t, _ in
@@ -783,8 +862,19 @@ public final class LiveBreakoutRoomsStore: ObservableObject {
     }
 
     /// Save the two organizer-facing settings (choose-room + duration);
-    /// managers echo back untouched.
+    /// managers echo back untouched. Rights are enforced here, not just
+    /// in the sheet: without the manager gate nothing sends. The
+    /// duration validates (`PT…`, 1 minute to 24 hours); a bad value
+    /// fails without sending and without clearing the caller's draft.
     public func saveSettings(allowChoose: Bool?, roomDuration: String?) {
+        guard canManage else {
+            error = "Only the organizer or an appointed manager can change settings."
+            return
+        }
+        if let d = roomDuration, !d.isEmpty, Self.validatedDuration(d) == nil {
+            error = "Duration must look like PT15M (1 minute to 24 hours)."
+            return
+        }
         let managers = settings?.managersJSON ?? "[]"
         var o: [String: Any] = [:]
         if let v = allowChoose { o["allow_users_to_select_breakout_room"] = v }
@@ -808,8 +898,12 @@ public final class LiveBreakoutRoomsStore: ObservableObject {
     }
 
     /// Announce a message into rooms (thread ids; empty = all rooms is
-    /// NOT sent — the caller names rooms).
+    /// NOT sent — the caller names rooms). Needs the manager gate.
     public func announce(_ message: String, roomIDs: [String]) {
+        guard canManage else {
+            error = "Only the organizer or an appointed manager can announce."
+            return
+        }
         let threads = roomIDs.compactMap { room(id: $0)?.coordinates?.threadID }
         guard !threads.isEmpty, !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         working = true

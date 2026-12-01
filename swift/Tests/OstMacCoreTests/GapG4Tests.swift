@@ -91,6 +91,23 @@ final class GapG4Tests: XCTestCase {
         r.stop()
     }
 
+    /// msg-s4d R18: app quiet (Focus/DND, quiet hours) silences the
+    /// loop like output mute does; the probe runs on every start.
+    func testQuietNeverRings() {
+        let r = CallRinger()
+        var probes = 0
+        r.mutedCheck = { false }
+        r.quietCheck = { probes += 1; return true }
+        r.start()
+        r.start()
+        XCTAssertEqual(probes, 2)
+        XCTAssertFalse(r.isRinging)
+        r.quietCheck = { probes += 1; return false }
+        r.start()
+        XCTAssertEqual(probes, 3)
+        r.stop()
+    }
+
     /// The CoreAudio probe runs and returns a Bool (fails open —
     /// whatever this box reports, the call completes).
     func testSystemMuteProbeRuns() {

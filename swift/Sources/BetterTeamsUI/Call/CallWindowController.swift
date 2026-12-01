@@ -23,12 +23,22 @@ public final class CallWindowController: NSWindowController, NSWindowDelegate, N
     static let controlItems: [CommandID] = [CallCommands.mute, CallCommands.camera, CallCommands.share,
                                             CallCommands.record, CallCommands.transcribe, CallCommands.devices]
 
+    /// This window's own inspector item (visibility here is per-window;
+    /// the People|Chat segment state stays shared with the shell).
+    private let inspectorItem: NSSplitViewItem
+
+    /// This window's inspector visibility (the toggle's actual host when
+    /// the call presents separately).
+    var isInspectorVisible: Bool { !inspectorItem.isCollapsed }
+    func setInspectorVisible(_ visible: Bool) { inspectorItem.isCollapsed = !visible }
+
     init(session: CallSession) {
         self.session = session
         split.splitView.isVertical = true
         split.addSplitViewItem(NSSplitViewItem(viewController: slot))
         let inspector = NSSplitViewItem(inspectorWithViewController:
             Hosting.controller(CallInspector(session: session), role: .pane, model: session.model))
+        inspectorItem = inspector
         inspector.minimumThickness = 240
         inspector.canCollapse = true
         // Collapsed unless the person (or a route) opened the call's

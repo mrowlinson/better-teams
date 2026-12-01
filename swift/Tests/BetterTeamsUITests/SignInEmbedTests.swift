@@ -260,16 +260,24 @@ final class SignInEmbedTests: XCTestCase {
     }
 
     /// "Use a Code Instead" leaves the web view for the device-code flow.
+    /// The code screen polls on appear (no Open Browser needed), so the
+    /// flow rests at polling, not code.
     func testUseCodeSwitchesToDeviceCode() async throws {
         let log = FakeCoreLog()
         let vm = Self.fakeVM(authorize: "\(server.base)/authorize", redirect: "\(server.base)/nativeclient", log: log)
+        vm.pollIntervalOverride = 3600 // the code screen polls; freeze the cadence
         let (vc, _) = mainWindow(vm)
         try await until(10, "embedded web") { vc.webSignIn != nil }
         vc.webSignIn?.useCode()
         XCTAssertNil(vc.webSignIn)
-        try await until(5, "device code") { if case .code = vm.state { return true }; return false }
+        try await until(5, "device code") {
+            if case .code = vm.state { return true }
+            if case .polling = vm.state { return true }
+            return false
+        }
         XCTAssertEqual(log.deviceStarts, 1)
         XCTAssertTrue(log.opened.isEmpty)
+        vm.stopPolling()
     }
 
     /// A conditional-access error page (AADSTS53003) offers the code flow.

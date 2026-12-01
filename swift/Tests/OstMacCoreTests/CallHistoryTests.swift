@@ -233,6 +233,92 @@ final class CallHistoryTests: XCTestCase {
         XCTAssertTrue(store().isEmpty)
     }
 
+    /// msg-s4d R17: cleared ids stay known as tombstones, so a late
+    /// terminal snapshot can never recreate a cleared call.
+    func testClearKeepsTombstonesAgainstLateSnapshots() {
+        let s = store()
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        s.noteActiveCall(ringing(), at: t0)
+        s.noteActiveCall(nil, at: t0.addingTimeInterval(20))
+        XCTAssertEqual(s.records.count, 1)
+        s.clear()
+        XCTAssertTrue(s.isEmpty)
+        // A late end event for the cleared call recreates nothing.
+        s.noteActiveCall(
+            CallInfo(
+                id: "c1", dir: "in", peer: "8:orgid:aaa",
+                peerName: "Doe, Jane", state: "ended", startedAt: 1_700_000_000),
+            at: t0.addingTimeInterval(40))
+        XCTAssertTrue(s.isEmpty)
+    }
+
+    /// msg-s4d R17: removed ids stay known, so a late end event never
+    /// re-adds a removed record (and a late feed event is ignored).
+    func testRemoveKeepsTombstonesAgainstLateSnapshots() {
+        let s = store()
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        s.noteActiveCall(ringing(), at: t0)
+        s.noteActiveCall(nil, at: t0.addingTimeInterval(20))
+        XCTAssertEqual(s.records.count, 1)
+        s.remove(recordIDs: ["c1"])
+        XCTAssertTrue(s.records.isEmpty)
+        s.noteActiveCall(
+            CallInfo(
+                id: "c1", dir: "in", peer: "8:orgid:aaa",
+                peerName: "Doe, Jane", state: "ended", startedAt: 1_700_000_000),
+            at: t0.addingTimeInterval(40))
+        XCTAssertTrue(s.records.isEmpty)
+        s.noteEvent(CallEvent(kind: "end", callID: "c1", peer: "", peerName: ""),
+                    at: t0.addingTimeInterval(50))
+        XCTAssertTrue(s.records.isEmpty)
+    }
+
+    /// msg-s4d R17: the seen split persists — a visited row stays seen
+    /// on reopen, and unseen rows still badge.
+    func testSeenSplitMarksAndPersists() {
+        let s = store()
+        XCTAssertFalse(s.isSeen(rowID: "rec:c1"))
+        s.markSeen(rowIDs: ["rec:c1"])
+        XCTAssertTrue(s.isSeen(rowID: "rec:c1"))
+        XCTAssertFalse(s.isSeen(rowID: "rec:c2"))
+        // Re-marking a seen row is a no-op (no second write).
+        s.markSeen(rowIDs: ["rec:c1"])
+        XCTAssertTrue(store().isSeen(rowID: "rec:c1"))
+        XCTAssertFalse(store().isSeen(rowID: "rec:c2"))
+    }
+
+    /// msg-s4d R17: two genuinely distinct missed calls both list —
+    /// same caller, a minute apart, each with its own identity.
+    func testTwoDistinctMissedCallsBothList() {
+        let activity = ActivityStore(defaults: defaults)
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        activity.noteMissedCall(chatID: "19:t", eventID: "ev1", callerID: "8:orgid:aaa",
+                                actor: "Doe, Jane", chatName: "", at: t0)
+        activity.noteMissedCall(chatID: "19:t", eventID: "ev2", callerID: "8:orgid:aaa",
+                                actor: "Doe, Jane", chatName: "",
+                                at: t0.addingTimeInterval(60))
+        let missed = activity.items.filter { $0.kind == .missedCall }
+        XCTAssertEqual(missed.count, 2, "distinct event ids are two calls")
+    }
+
+    /// msg-s4d R17: the record path replaces the event sighting of the
+    /// same call (identity link), instead of dropping its own row.
+    func testRecordReplacesEventSighting() {
+        let activity = ActivityStore(defaults: defaults)
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        activity.noteMissedCall(chatID: "19:t", eventID: "ev1", callerID: "8:orgid:aaa",
+                                actor: "Doe, Jane", chatName: "", at: t0)
+        XCTAssertEqual(activity.items.filter { $0.kind == .missedCall }.count, 1)
+        let record = CallRecord(
+            id: "c9", direction: .missed, peer: "8:orgid:aaa", peerName: "Doe, Jane",
+            thread: "19:t", startedAt: 1_700_000_000, endedAt: 1_700_000_020)
+        activity.noteCallRecord(record, chatName: "")
+        let rows = activity.items.filter { $0.kind == .missedCall }
+        XCTAssertEqual(rows.count, 1, "same call: one row after replace")
+        XCTAssertEqual(rows[0].id, ActivityItem.makeID(
+            kind: .missedCall, chatID: "19:t", messageID: "c9"))
+    }
+
     func testRecordsPersistAcrossStores() {
         let s = store()
         let t0 = Date(timeIntervalSince1970: 1_700_000_000)

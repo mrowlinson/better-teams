@@ -144,6 +144,22 @@ public final class MeetingsViewModel: ObservableObject {
         Task { await load() }
     }
 
+    /// Drop this account's list on transition (switch, sign-out, add):
+    /// the emptied list withdraws the old owner's reminders through
+    /// the subscriber, and the next load repopulates for the new owner.
+    /// Never serves one account's meetings to another.
+    public func resetForAccount() {
+        meetings = []
+        state = .loading
+        target = nil
+        pendingJoin = nil
+        joinLinkError = nil
+        meetingIDError = nil
+        lastMeetingIDRoute = nil
+        lobby = .idle
+        lobbyDetail = nil
+    }
+
     /// Parse the join box (Join submit). Thread targets arm the pre-join
     /// sheet; link kinds open externally; unknown shows a hint.
     /// `viaMeetingID`: the paste came from join-by-ID, which never hands

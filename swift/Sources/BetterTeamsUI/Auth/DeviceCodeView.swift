@@ -12,8 +12,9 @@ struct DeviceCodeView: View {
 
     var body: some View {
         VStack(spacing: 16) {
-            // The address is a link (opens the default browser).
-            Text(Self.instruction(code.verificationURI))
+            // The address is a link (opens the default browser) — plain
+            // text in evidence, where no tap may reach the live web.
+            Text(Self.instruction(code.verificationURI, linked: !isEvidence))
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
             // Exactly as Microsoft issued it; Copy Code copies the same string.
@@ -28,6 +29,12 @@ struct DeviceCodeView: View {
             HStack(spacing: 8) {
                 ProgressView().controlSize(.small)
                 Text("Waiting for you to sign in…").foregroundStyle(.secondary)
+            }
+            // The opener refused (no browser): say so instead of
+            // waiting silently — the link above still works by hand.
+            if auth.browserOpenFailed {
+                Text("Couldn't open the browser. Use the link above, then wait here.")
+                    .foregroundStyle(.secondary)
             }
             // HIG button order: the auxiliary action (Copy Code) at the
             // leading edge, Cancel just left of the default button.
@@ -48,12 +55,20 @@ struct DeviceCodeView: View {
             }
             .padding(.top, 4)
         }
+        .onAppear {
+            // Poll when the code exists, not as a side effect of the
+            // Open Browser button: link and another-device users wait
+            // on this screen without ever pressing it. Evidence stays
+            // inert (its code screen is static).
+            if !isEvidence { auth.startChecking() }
+        }
     }
 
-    /// "Open ‹address› in your browser and enter:", the address linked.
-    static func instruction(_ uri: String) -> AttributedString {
+    /// "Open ‹address› in your browser and enter:", the address linked
+    /// (plain text when `linked` is false: evidence never taps out).
+    static func instruction(_ uri: String, linked: Bool = true) -> AttributedString {
         var link = AttributedString(uri.replacingOccurrences(of: "https://", with: ""))
-        link.link = URL(string: uri)
+        if linked { link.link = URL(string: uri) }
         return AttributedString("Open ") + link + AttributedString(" in your browser and enter:")
     }
 }

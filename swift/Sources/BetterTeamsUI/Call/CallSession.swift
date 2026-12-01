@@ -83,6 +83,11 @@ public final class CallSession {
     public private(set) var meetingVideo: MeetingVideoModel? = nil {
         didSet { wireLobbyBanner() }
     }
+    /// Lobby arrivals this session posted a banner for (withdrawn on
+    /// departure and teardown). Ignored by observation.
+    @ObservationIgnored private var postedLobbyParticipants = Set<String>()
+    /// Token of the wired lobby queue (one wiring per queue).
+    @ObservationIgnored private var lobbyBannerToken: String?
     /// Remote video decoders keyed by remote participant id (live 1:1
     /// video calls only; demo shows synthetic frames and never touches the
     /// core video queues): one entry, the peer's MRI, created when live
@@ -529,7 +534,10 @@ public final class CallSession {
         guard !ended else { return }
         customBackground = image
         if image != nil {
-            setBackgroundEffect(.custom)
+            // Push the new image even when already custom: the effect
+            // setter early-returns on equal effects and would drop it.
+            backgroundEffect = .custom
+            camera?.setPreviewEffect(.custom, custom: image)
         } else if backgroundEffect == .custom {
             setBackgroundEffect(.blur)
         } else {
@@ -743,6 +751,7 @@ public final class CallSession {
         }
         camera?.setLiveSend(false)
         camera?.stop()
+        withdrawAllLobbyBanners()
         stopCaptionsEngine()
         for v in remoteVideos.values { v.stop() }
         meetingVideo?.stop()
@@ -999,18 +1008,61 @@ public extension WindowModel {
 
 // MARK: - meeting lobby banner
 
+/// Session token for lobby banners: the exact queue that posted.
+func lobbySessionToken(_ lobby: MeetingLobbyModel) -> String {
+    String(describing: ObjectIdentifier(lobby))
+}
+
 extension CallSession {
     /// A new lobby arrival posts "<name> is waiting in the lobby" with
-    /// Admit (live runs only; demo and evidence never post).
+    /// Admit (live runs only; demo and evidence never post). Every
+    /// banner is bound to the exact account and lobby queue that
+    /// posted it; departures and teardown withdraw their banners so no
+    /// stale Admit can act on a later call.
     fileprivate func wireLobbyBanner() {
         guard let lobby = meetingVideo?.lobbyQueue else { return }
         let posts = live && model.map { NotificationRouter.postsSystemNotifications($0.options) } ?? false
+        let token = lobbySessionToken(lobby)
         lobby.onArrival = posts ? { [weak self] p in
+            self?.postedLobbyParticipants.insert(p.id)
             UNUserNotificationCenter.current().add(UNNotificationRequest(
                 identifier: MeetingLobbyInfo.requestID(participantID: p.id),
                 content: MeetingLobbyInfo.makeContent(
-                    p, accountID: self?.model?.graph.graphAccountID),
+                    p, accountID: self?.model?.graph.graphAccountID,
+                    sessionToken: token),
                 trigger: nil))
         } : nil
+        if posts, lobbyBannerToken != token {
+            lobbyBannerToken = token
+            lobby.$waiting.sink { [weak self] list in
+                self?.withdrawDepartedLobby(current: Set(list.map(\.id)))
+            }.store(in: &subs)
+        }
+    }
+
+    /// Withdraw banners for arrivals no longer waiting (admitted,
+    /// denied, or left): a finished wait never keeps an Admit.
+    fileprivate func withdrawDepartedLobby(current: Set<String>) {
+        let gone = postedLobbyParticipants.subtracting(current)
+        guard !gone.isEmpty else { return }
+        postedLobbyParticipants.subtract(gone)
+        Self.withdrawLobby(participantIDs: gone)
+    }
+
+    /// Withdraw every lobby banner this session posted (teardown: the
+    /// call is over, no Admit may survive it).
+    fileprivate func withdrawAllLobbyBanners() {
+        let gone = postedLobbyParticipants
+        postedLobbyParticipants.removeAll()
+        lobbyBannerToken = nil
+        Self.withdrawLobby(participantIDs: gone)
+    }
+
+    static func withdrawLobby(participantIDs: Set<String>) {
+        guard !participantIDs.isEmpty else { return }
+        let center = UNUserNotificationCenter.current()
+        let ids = participantIDs.map(MeetingLobbyInfo.requestID(participantID:))
+        center.removeDeliveredNotifications(withIdentifiers: ids)
+        center.removePendingNotificationRequests(withIdentifiers: ids)
     }
 }

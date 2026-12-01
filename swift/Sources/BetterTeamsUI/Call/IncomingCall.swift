@@ -59,7 +59,7 @@ final class IncomingCallHost {
         hostedCallID = c.id
         let video = store.videoAcceptedCallID == c.id
         guard let s = model.beginCall(.person(name: c.displayPeer, thread: c.thread), show: show, store: store,
-                                      video: video, group: video && CallGroup.isGroupThread(c.thread))
+                                      video: video, group: CallGroup.isGroupThread(c.thread))
         else { return }
         guard show, !model.options.evidence, s.presentation == .mainWindow else { return }
         // Accept is a foreground action: the main window comes forward

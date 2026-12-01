@@ -763,15 +763,19 @@ public final class ShellWindowController: NSWindowController, NSWindowDelegate, 
     }
 
     /// Add Account… (§9.4 Accounts): sign-in on a fresh profile in a
-    /// sheet; success records and activates the account.
+    /// sheet; success records and activates the account. A refused
+    /// presentation prunes the fresh VM — `beginAdd` never presents.
     private func presentAddAccount() {
         guard let app = model.app, !model.options.demo else { return }
         bringForward()
+        let vm = app.accounts.beginAdd()
         let vc = SignInViewController(model: model, evidence: nil, asSheet: true,
-                                      adding: app.accounts.beginAdd()) { [weak app] vm in
+                                      adding: vm) { [weak app] vm in
             app?.completePendingAdd(vm)
         }
-        sheets.present(vc, request: SheetRequest("addAccount", in: model.nav.section))
+        if !sheets.present(vc, request: SheetRequest("addAccount", in: model.nav.section)) {
+            app.accounts.pruneUnactivated(vm.profile)
+        }
     }
 
     /// Sign In to Web Apps… (§9.4 Accounts, §7.3 SSO): Microsoft sign-in

@@ -147,6 +147,13 @@ public final class CameraCapture: NSObject, ObservableObject {
     /// skips reconfiguring a session already running on the same device.
     public func start(width: Int = 320, height: Int = 240, fps: Int = 15) {
         guard !requested, !running else { return }
+        let spec: (AVCaptureSession.Preset, Int, Int, Int)
+        do {
+            spec = try CameraCaptureSpec.validate(width: width, height: height, fps: fps)
+        } catch {
+            status = "failed: \(error.localizedDescription)"
+            return
+        }
         requested = true
         generation &+= 1
         let gen = generation
@@ -166,7 +173,8 @@ public final class CameraCapture: NSObject, ObservableObject {
             }
             do {
                 box.output = try Self.configure(
-                    session, deviceID: deviceID, fps: fps, delegate: self, queue: box.queue)
+                    session, deviceID: deviceID, preset: spec.0, fps: spec.3,
+                    delegate: self, queue: box.queue)
             } catch {
                 Self.teardown(session, box)
                 let msg = error.localizedDescription
@@ -174,15 +182,27 @@ public final class CameraCapture: NSObject, ObservableObject {
                 return
             }
             session.startRunning()
+            guard session.isRunning else {
+                Self.teardown(session, box)
+                let msg = CameraError.sessionFailedToStart.localizedDescription
+                Task { @MainActor [weak self] in self?.finishStart(gen: gen, stats: nil, error: msg) }
+                return
+            }
+            var begun = false
             do {
+                // Report the configured preset's size (what the device
+                // actually captures, after fallback), never the request.
+                let actual = CameraCaptureSpec.dims(for: session.sessionPreset) ?? (spec.1, spec.2)
                 _ = try RustCore.cameraBegin(
-                    width: Int32(width), height: Int32(height), fps: Int32(fps))
+                    width: Int32(actual.0), height: Int32(actual.1), fps: Int32(spec.3))
+                begun = true
                 let stats = try RustCore.cameraStats()
                 box.active = true
                 box.deviceID = deviceID
                 Task { @MainActor [weak self] in self?.finishStart(gen: gen, stats: stats, error: nil) }
             } catch {
                 Self.teardown(session, box)
+                if begun { try? RustCore.cameraEnd() }
                 let msg = error.localizedDescription
                 Task { @MainActor [weak self] in self?.finishStart(gen: gen, stats: nil, error: msg) }
             }
@@ -263,14 +283,20 @@ public final class CameraCapture: NSObject, ObservableObject {
         }
     }
 
-    /// Session-queue only: builds input + BGRA output on `session`.
+    /// Session-queue only: builds input + BGRA output on `session`. The
+    /// preset is the validated request's fit (with a VGA fallback when
+    /// the device refuses it); the caller reports the preset's size.
     private nonisolated static func configure(
-        _ session: AVCaptureSession, deviceID: String?, fps: Int,
+        _ session: AVCaptureSession, deviceID: String?, preset: AVCaptureSession.Preset, fps: Int,
         delegate: AVCaptureVideoDataOutputSampleBufferDelegate, queue: DispatchQueue
     ) throws -> AVCaptureVideoDataOutput {
         session.beginConfiguration()
         defer { session.commitConfiguration() }
-        session.sessionPreset = .vga640x480
+        if session.canSetSessionPreset(preset) {
+            session.sessionPreset = preset
+        } else if session.canSetSessionPreset(.vga640x480) {
+            session.sessionPreset = .vga640x480
+        }
 
         let device: AVCaptureDevice? = if let want = deviceID {
             AVCaptureDevice.DiscoverySession(

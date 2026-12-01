@@ -134,6 +134,20 @@ public struct CallTile: Identifiable, Equatable, Sendable {
 }
 
 public enum CallTiles {
+    /// Group (non-meeting) roster from the call's own video model. The
+    /// meeting store only tracks meetings, and the inspector otherwise
+    /// passes `[]` for every non-meeting person call, so group video
+    /// calls read the call's roster poll here (stable ids, speaking
+    /// from the dominant speaker, self rows dropped).
+    @MainActor
+    public static func groupRoster(_ video: MeetingVideoModel) -> [MeetingParticipant] {
+        video.roster.filter { !$0.isSelf }.map {
+            MeetingParticipant(id: $0.id, name: $0.name,
+                               speaking: $0.id == video.dominantID,
+                               muted: $0.muted ?? false, present: true)
+        }
+    }
+
     /// Stage tiles: remote people (roster order, or the called person),
     /// then the self view, then the share tile while sharing. A roster
     /// row for the signed-in user becomes the self view, never a second

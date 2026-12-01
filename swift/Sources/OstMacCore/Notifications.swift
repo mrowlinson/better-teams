@@ -55,13 +55,16 @@ public enum PresenceUndoInfo {
     public static let undoActionID = "OM_PRESENCE_UNDO_ACTION"
     public static let undoTitle = "Undo"
     public static let requestID = "presence-undo"
+    /// The exact offer the banner was posted for (undo currency).
+    public static let offerIDKey = "OMPresenceOfferID"
 
     public static var category: UNNotificationCategory {
         let undo = UNNotificationAction(identifier: undoActionID, title: undoTitle, options: [])
         return UNNotificationCategory(identifier: categoryID, actions: [undo], intentIdentifiers: [], options: [])
     }
 
-    /// Passive (no sound, no break-through).
+    /// Passive (no sound, no break-through). Stamps the offer identity
+    /// so the Undo handler verifies currency before acting.
     public static func makeContent(_ offer: PresenceUndoOffer) -> UNMutableNotificationContent {
         let content = UNMutableNotificationContent()
         content.title = "Status changed"
@@ -69,6 +72,7 @@ public enum PresenceUndoInfo {
         content.categoryIdentifier = categoryID
         content.sound = nil
         content.interruptionLevel = .passive
+        content.userInfo = [offerIDKey: offer.id]
         return content
     }
 }
@@ -120,6 +124,13 @@ public enum MeetingNotifyInfo {
     public static let leadTime: TimeInterval = 5 * 60
 
     public static func requestID(meetingID: String) -> String { "meeting-\(meetingID)" }
+
+    /// Account-namespaced twin: two accounts never share or steal a
+    /// reminder request. Blank owner falls back to the legacy id.
+    public static func requestID(accountID: String?, meetingID: String) -> String {
+        guard let accountID, !accountID.isEmpty else { return requestID(meetingID: meetingID) }
+        return "meeting-\(accountID)-\(meetingID)"
+    }
 
     public static var category: UNNotificationCategory {
         let join = UNNotificationAction(identifier: joinActionID, title: joinTitle, options: [.foreground])
@@ -605,6 +616,9 @@ public final class MessageNotificationDelegate: NSObject, UNUserNotificationCent
                 if let acct = NcDelivery.accountID(from: content.userInfo) {
                     lobbyInfo["accountID"] = acct
                 }
+                if let token = content.userInfo[MeetingLobbyInfo.sessionTokenKey] as? String {
+                    lobbyInfo["sessionToken"] = token
+                }
                 NotificationCenter.default.post(
                     name: .omNotifLobby, object: nil,
                     userInfo: lobbyInfo)
@@ -614,7 +628,12 @@ public final class MessageNotificationDelegate: NSObject, UNUserNotificationCent
         }
         if content.categoryIdentifier == PresenceUndoInfo.categoryID {
             if response.actionIdentifier == PresenceUndoInfo.undoActionID {
-                NotificationCenter.default.post(name: .omNotifPresenceUndo, object: nil)
+                var undoInfo: [AnyHashable: Any] = [:]
+                if let offerID = content.userInfo[PresenceUndoInfo.offerIDKey] as? String {
+                    undoInfo["offerID"] = offerID
+                }
+                NotificationCenter.default.post(
+                    name: .omNotifPresenceUndo, object: nil, userInfo: undoInfo)
             }
             completionHandler()
             return

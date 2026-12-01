@@ -59,7 +59,8 @@ enum ContactActions {
                                       m, video: true)
                     return false
                 }
-                return m.beginCall(.person(name: t.name, thread: t.threadID)) != nil
+                return m.beginCall(.person(name: t.name, thread: t.threadID),
+                                       group: ConversationToolbar.isGroupCall(t.threadID, m)) != nil
             }
         }
     }

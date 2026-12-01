@@ -47,10 +47,11 @@ final class AppsFixTests: XCTestCase {
         XCTAssertNotNil(CommandCatalog.command(ChatCommands.videoCall)?.help)
     }
 
-    /// VIDEO1 + MEETVIDEO: Video Call starts a video session (camera on)
-    /// through the core's video place path; a group chat gets the tile
-    /// grid (demo roster, never the core's video queues), a 1:1 chat the
-    /// 1:1 stage.
+    /// VIDEO1: Video Call starts a 1:1 video session (camera on)
+    /// through the core's video place path with the 1:1 stage. Group and
+    /// channel threads resolve elsewhere (Meet now, the calendar join):
+    /// the ABI refuses live video on them, so the toolbar places no
+    /// doomed call there (msg-s4d R15).
     func testVideoCallStartsInOneOnOneAndGroupChats() {
         let model = makeModel()
         CallSettings.shared.useVolatileStorage(.separateWindow)
@@ -61,14 +62,8 @@ final class AppsFixTests: XCTestCase {
 
         model.navigator?.select(SectionSelection(id: "19:group"), in: .chat)
         let groupStore = CallStore(demo: true)
-        let g = ConversationToolbar.startVideoCall(model, show: false, store: groupStore)
-        XCTAssertEqual(g?.group, true)
-        XCTAssertEqual(groupStore.lastAction, "demo:place-video")
-        XCTAssertEqual(g?.meetingVideo?.tiles.count, MeetingVideoModel.demoRoster.count)
-        XCTAssertEqual(g?.meetingVideo?.tiles.filter(\.videoOn).count, 3, "a mix of cameras on and off")
-        XCTAssertTrue(g?.meetingVideo?.videos.isEmpty ?? false, "demo never decodes core video")
-        g?.leave()
-        XCTAssertFalse(groupStore.cameraOn)
+        XCTAssertFalse(ConversationToolbar.canStartVideoCall(model))
+        XCTAssertNil(ConversationToolbar.startVideoCall(model, show: false, store: groupStore))
 
         model.navigator?.select(SectionSelection(id: "19:peer"), in: .chat)
         let store = CallStore(demo: true)

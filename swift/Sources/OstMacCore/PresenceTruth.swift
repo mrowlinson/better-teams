@@ -239,14 +239,24 @@ public struct PresenceChangeEntry: Identifiable, Equatable, Sendable {
 
 /// Toast model: one reversible auto-change, tap Undo within the window.
 public struct PresenceUndoOffer: Equatable, Sendable {
+    /// Offer identity: the Undo banner stamps this into its userInfo so
+    /// the handler undoes exactly the offer the user tapped. A newer
+    /// auto-change supersedes an older tap; it never inherits it.
+    /// Excluded from equality: identity is currency, not content.
+    public var id: String
     public var status: PresenceStatus
     public var text: String
     public var expiresAt: Date
 
-    public init(status: PresenceStatus, text: String, expiresAt: Date) {
+    public init(id: String = UUID().uuidString, status: PresenceStatus, text: String, expiresAt: Date) {
+        self.id = id
         self.status = status
         self.text = text
         self.expiresAt = expiresAt
+    }
+
+    public static func == (lhs: PresenceUndoOffer, rhs: PresenceUndoOffer) -> Bool {
+        lhs.status == rhs.status && lhs.text == rhs.text && lhs.expiresAt == rhs.expiresAt
     }
 
     public func isExpired(now: Date = Date()) -> Bool { now >= expiresAt }
@@ -698,12 +708,15 @@ public final class PresenceTruthStore: ObservableObject {
 
     /// Undo the offered auto-change (toast action). Refused while locked
     /// (the lock is the user's will) and when ghost holds writes (the
-    /// offer stays — nothing happened, retry after lift).
-    public func undoLastAutoChange(now: Date = Date()) {
+    /// offer stays — nothing happened, retry after lift). `expectedID`
+    /// names the exact offer the user tapped: a tap for a superseded
+    /// offer never undoes its replacement.
+    public func undoLastAutoChange(now: Date = Date(), expectedID: String? = nil) {
         guard let offer = undoOffer, !offer.isExpired(now: now) else {
             undoOffer = nil
             return
         }
+        if let expectedID, offer.id != expectedID { return }
         guard !isLocked(now: now) else {
             undoOffer = nil
             return

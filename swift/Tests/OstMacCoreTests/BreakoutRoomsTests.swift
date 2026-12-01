@@ -166,4 +166,39 @@ final class BreakoutRoomsTests: XCTestCase {
         XCTAssertEqual(s.rooms[1].assigneeIDs, ["b"])
         XCTAssertTrue(s.unassigned(rosterIDs: ["a", "b"]).isEmpty)
     }
+
+    /// msg-s4d R16: one normalized update — padded ids trim, and the
+    /// plan publishes once per command.
+    func testAssignUnassignNormalizeOnce() {
+        let s = store()
+        s.create(count: 2, mode: .manual)
+        s.assign("  a\t", to: "room-1")
+        XCTAssertEqual(s.rooms[0].assigneeIDs, ["a"])
+        s.assign("a", to: "room-2")
+        XCTAssertTrue(s.rooms[0].assigneeIDs.isEmpty)
+        XCTAssertEqual(s.rooms[1].assigneeIDs, ["a"])
+        s.unassign(" a ")
+        XCTAssertTrue(s.rooms[1].assigneeIDs.isEmpty)
+        s.unassign("   ")
+        XCTAssertTrue(s.rooms.flatMap(\.assigneeIDs).isEmpty)
+    }
+
+    /// msg-s4d R16: the roster index computes unassigned ids and names
+    /// in one pass over the plan.
+    func testPlanIndexCoversRosterOnce() {
+        let s = store()
+        let roster = [
+            MeetingParticipant(id: "a", name: "Ann Ross"),
+            MeetingParticipant(id: "b", name: "Bob Hale"),
+            MeetingParticipant(id: "c", name: "Cara Webb"),
+        ]
+        s.create(count: 2, mode: .automatic, rosterIDs: ["a", "b", "c"])
+        let plan = s.planIndex(roster: roster)
+        XCTAssertEqual(plan.unassigned, [])
+        XCTAssertEqual(plan.names["a"], "Ann Ross")
+        XCTAssertEqual(plan.names["c"], "Cara Webb")
+        s.unassign("a")
+        let plan2 = s.planIndex(roster: roster)
+        XCTAssertEqual(plan2.unassigned, ["a"])
+    }
 }

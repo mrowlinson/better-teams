@@ -1,13 +1,14 @@
 // MeetingVideoStage.swift — group chat and meeting video (MEETVIDEO,
 // UI-SPEC §8): one tile per remote person (stable ids, roster order),
 // then the self view and the share tile, in `TileGridLayout`; a pinned
-// person takes the spotlight (`SpotlightLayout`, same tiles, same ids).
+// person takes the spotlight (focus tile large, the rest in a paging
+// horizontal strip, same tiles, same ids).
 // Camera-on tiles show the person's decoded video (the last frame stays
 // through stalls); camera-off tiles show the avatar; every change is a
 // crossfade. The active speaker gets the accent ring. Pin / Unpin from a
 // tile's context menu or its accessibility action. Someone else's screen
 // share (CALLFIX) takes the stage: the shared screen large and fitted, the
-// people in the strip (`SpotlightLayout`), back to the grid when it ends.
+// people in the strip (paging scroll), back to the grid when it ends.
 import OstMacCore
 import SwiftUI
 
@@ -39,54 +40,84 @@ struct MeetingVideoStage: View {
         }
     }
 
+    /// Spotlight mode (pinned person or remote share): the focus tile
+    /// large, the rest in the strip below.
+    private var spotlight: Bool {
+        session.layout.resolve(pinnedID: video.pinnedID, shareUp: video.shareVideo != nil,
+                               demoPresenting: video.demoPresenting)
+    }
+
     var body: some View {
-        VStack(spacing: 12) {
-            if !session.connected {
-                Text(status)
-                    .font(AppFont.body(scale))
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: 480)
-                    .accessibilityAddTraits(.updatesFrequently)
-            }
-            // Capture-leg failures from this stage's own toolbar/menu
-            // commands (Record/Transcribe) read back here, next to the
-            // connection state.
-            if let err = captureError {
-                Text(err)
-                    .font(AppFont.body(scale))
-                    .foregroundStyle(Palette.failed)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: 480)
-            }
-            meetLocalBar
-            layout {
-                ForEach(items) { item in
-                    switch item {
-                    case .remote(let t):
-                        MeetingTileView(tile: t, decoder: video.videos[t.id], demo: video.demo,
-                                        animated: !session.isEvidence, seed: Self.seed(t.id),
-                                        pinned: video.pinnedID == t.id,
-                                        onPin: { video.pin(video.pinnedID == t.id ? nil : t.id) })
-                    case .remoteShare(let m):
-                        RemoteShareView(model: m, presenter: video.presenter?.name)
-                    case .demoShare:
-                        DemoShareView(presenter: video.presenter?.name)
-                    case .local(let t):
-                        CallTileView(tile: t, camera: session.camera, blurred: session.selfBlur,
-                                     effect: session.backgroundEffect,
-                                     onToggleBlur: { session.toggleSelfBlur() },
-                                     onBackgroundEffect: { session.setBackgroundEffect($0) })
+        GeometryReader { geo in
+            VStack(spacing: 12) {
+                if !session.connected {
+                    Text(status)
+                        .font(AppFont.body(scale))
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 480)
+                        .accessibilityAddTraits(.updatesFrequently)
+                }
+                // Capture-leg failures from this stage's own toolbar/menu
+                // commands (Record/Transcribe) read back here, next to the
+                // connection state.
+                if let err = captureError {
+                    Text(err)
+                        .font(AppFont.body(scale))
+                        .foregroundStyle(Palette.failed)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 480)
+                }
+                meetLocalBar
+                if spotlight, let first = items.first {
+                    itemView(first)
+                        .aspectRatio(16.0 / 9.0, contentMode: .fit)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    let tile = SpotlightStrip.tile(height: geo.size.height)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(items.dropFirst()) { item in
+                                itemView(item)
+                                    .frame(width: tile.width, height: tile.height)
+                            }
+                        }
+                        .scrollTargetLayout()
                     }
+                    .scrollTargetBehavior(.paging)
+                    .frame(height: tile.height)
+                } else {
+                    TileGridLayout(spacing: 8) {
+                        ForEach(items) { item in itemView(item) }
+                    }
+                    .animation(VideoFade.animation, value: video.pinnedID)
+                    .animation(VideoFade.animation, value: video.shareVideo != nil)
+                }
+                if session.captionsEnabled {
+                    LiveCaptionsView(lines: session.captions.recent)
                 }
             }
-            .animation(VideoFade.animation, value: video.pinnedID)
-            .animation(VideoFade.animation, value: video.shareVideo != nil)
-            if session.captionsEnabled {
-                LiveCaptionsView(lines: session.captions.recent)
-            }
+            .padding(16)
         }
-        .padding(16)
+    }
+
+    @ViewBuilder
+    private func itemView(_ item: Item) -> some View {
+        switch item {
+        case .remote(let t):
+            MeetingTileView(tile: t, decoder: video.videos[t.id], demo: video.demo,
+                            animated: !session.isEvidence, seed: Self.seed(t.id),
+                            pinned: video.pinnedID == t.id,
+                            onPin: { video.pin(video.pinnedID == t.id ? nil : t.id) })
+        case .remoteShare(let m):
+            RemoteShareView(model: m, presenter: video.presenter?.name)
+        case .demoShare:
+            DemoShareView(presenter: video.presenter?.name)
+        case .local(let t):
+            CallTileView(tile: t, camera: session.camera, blurred: session.selfBlur,
+                         effect: session.backgroundEffect,
+                         onToggleBlur: { session.toggleSelfBlur() },
+                         onBackgroundEffect: { session.setBackgroundEffect($0) })
+        }
     }
 
     /// C2a local controls: the layout picker (native segmented control,
@@ -139,12 +170,6 @@ struct MeetingVideoStage: View {
                 }
             }
         }
-    }
-
-    private var layout: AnyLayout {
-        session.layout.resolve(pinnedID: video.pinnedID, shareUp: video.shareVideo != nil,
-                               demoPresenting: video.demoPresenting)
-            ? AnyLayout(SpotlightLayout(spacing: 8)) : AnyLayout(TileGridLayout(spacing: 8))
     }
 
     private var items: [Item] {
@@ -489,41 +514,12 @@ struct LiveCaptionsView: View {
     }
 }
 
-/// Spotlight: the first tile large, the rest in one row along the
-/// bottom. Pure function of the proposal (no geometry readers).
-struct SpotlightLayout: Layout {
-    var spacing: CGFloat = 8
-    var aspect: CGFloat = 16.0 / 9.0
-
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        proposal.replacingUnspecifiedDimensions(by: CGSize(width: 640, height: 360))
-    }
-
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        guard let first = subviews.first else { return }
-        let rest = subviews.count - 1
-        var stripH: CGFloat = 0
-        if rest > 0 {
-            let byWidth = (bounds.width - CGFloat(rest - 1) * spacing) / CGFloat(rest) / aspect
-            stripH = max(0, floor(min(bounds.height * 0.22, byWidth)))
-        }
-        let mainH = bounds.height - (stripH > 0 ? stripH + spacing : 0)
-        var w = bounds.width
-        var h = w / aspect
-        if h > mainH {
-            h = max(0, mainH)
-            w = h * aspect
-        }
-        first.place(at: CGPoint(x: bounds.midX - w / 2, y: bounds.minY + (mainH - h) / 2), anchor: .topLeading,
-                    proposal: ProposedViewSize(width: floor(w), height: floor(h)))
-        guard rest > 0 else { return }
-        let tw = floor(stripH * aspect)
-        let rowW = CGFloat(rest) * tw + CGFloat(rest - 1) * spacing
-        var x = bounds.midX - rowW / 2
-        for v in subviews.dropFirst() {
-            v.place(at: CGPoint(x: x, y: bounds.maxY - stripH), anchor: .topLeading,
-                    proposal: ProposedViewSize(width: tw, height: stripH))
-            x += tw + spacing
-        }
+/// Spotlight strip sizing (the strip itself is a paging horizontal
+/// scroll in the stage body, so a large roster pages at a usable tile
+/// size instead of shrinking to nothing or overflowing the stage).
+enum SpotlightStrip {
+    static func tile(height: CGFloat) -> CGSize {
+        let h = max(72, floor(height * 0.22))
+        return CGSize(width: floor(h * 16.0 / 9.0), height: h)
     }
 }

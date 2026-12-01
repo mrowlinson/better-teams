@@ -52,6 +52,20 @@ final class CallVideoPlanTests: XCTestCase {
         XCTAssertEqual(MeetingVideoPlan.assignSlots(previous: [5], wanted: [], lead: nil), [])
     }
 
+    /// msg-s4d R12: stale camera deliveries age out of the plan; the
+    /// retry backs off 1s/2s/4s/8s.
+    func testStaleSourcesAgeOutAndRetryBacksOff() {
+        let fresh = VideoSourcesPoll.Source(id: 7, frames: 3, ageMs: 10)
+        let stale = VideoSourcesPoll.Source(id: 9, frames: 3, ageMs: 60_000)
+        XCTAssertEqual(MeetingVideoPlan.freshSourceIDs([fresh, stale]), [7])
+        XCTAssertEqual(MeetingVideoPlan.freshSourceIDs([stale]), [])
+        XCTAssertEqual(MeetingVideoPlan.freshSourceIDs([]), [])
+        XCTAssertEqual(MeetingVideoPlan.retryDelay(attempt: 1), 1_000_000_000)
+        XCTAssertEqual(MeetingVideoPlan.retryDelay(attempt: 2), 2_000_000_000)
+        XCTAssertEqual(MeetingVideoPlan.retryDelay(attempt: 3), 4_000_000_000)
+        XCTAssertEqual(MeetingVideoPlan.retryDelay(attempt: 9), 8_000_000_000)
+    }
+
     /// CALLFIX: a remote screen share is up while the roster names a
     /// presenter (or, with no screen streams in the roster, while share
     /// frames are fresh); the share leg's queue is never a camera tile.
@@ -78,5 +92,68 @@ final class CallVideoPlanTests: XCTestCase {
         XCTAssertEqual(m.sources, [12], "the share queue is not a camera source")
         XCTAssertFalse(m.tiles.contains { $0.source == MeetingVideoPlan.shareSource })
         XCTAssertNil(m.shareVideo, "not started: no decoders")
+    }
+
+    /// msg-s4d R12: another call's poll resets the plan instead of
+    /// mixing it in; an empty call id (older core) applies without
+    /// adopting or verifying a call.
+    @MainActor
+    func testNewCallResetsAndEmptyIDAppliesUntracked() {
+        let m = MeetingVideoModel(demo: false)
+        let row = CallRosterParticipant(id: "8:orgid:ann", name: "Ann Ross",
+                                        audioMsi: 11, videoMsi: 12, videoOn: false)
+        let empty = CallRosterPoll(ok: true, callId: "", updates: 1, participants: [row],
+                                   dominantMsi: nil, dominantId: nil, log: [], lobby: nil)
+        m.apply(roster: empty, sources: nil, media: nil)
+        XCTAssertEqual(m.roster.map(\.id), ["8:orgid:ann"], "older cores still apply")
+        let c1 = CallRosterPoll(ok: true, callId: "c1", updates: 1, participants: [row],
+                                dominantMsi: nil, dominantId: "8:orgid:ann", log: [], lobby: nil)
+        m.apply(roster: c1, sources: nil, media: nil)
+        m.pin("8:orgid:ann")
+        XCTAssertEqual(m.pinnedID, "8:orgid:ann")
+        let c2 = CallRosterPoll(ok: true, callId: "c2", updates: 1, participants: [],
+                                dominantMsi: nil, dominantId: nil, log: [], lobby: nil)
+        m.apply(roster: c2, sources: nil, media: nil)
+        XCTAssertTrue(m.roster.isEmpty, "a new call resets the plan")
+        XCTAssertNil(m.pinnedID)
+    }
+
+    /// msg-s4d R12: stale deliveries never enter the source set, so no
+    /// decoder plan can bind them.
+    @MainActor
+    func testStaleDeliveryNeverEntersSources() {
+        let m = MeetingVideoModel(demo: false)
+        let row = CallRosterParticipant(id: "8:orgid:ann", name: "Ann Ross",
+                                        audioMsi: 11, videoMsi: 12, videoOn: false)
+        let r = CallRosterPoll(ok: true, callId: "c1", updates: 1, participants: [row],
+                               dominantMsi: nil, dominantId: nil, log: [], lobby: nil)
+        m.apply(roster: r, sources: VideoSourcesPoll(ok: true, sources: [
+            .init(id: 12, frames: 1, ageMs: 60_000)]), media: nil)
+        XCTAssertEqual(m.sources, [])
+        m.apply(roster: r, sources: VideoSourcesPoll(ok: true, sources: [
+            .init(id: 12, frames: 1, ageMs: 10)]), media: nil)
+        XCTAssertEqual(m.sources, [12])
+    }
+
+    /// msg-s4d R12: a tile whose source leaves the active plan loses
+    /// its decoder (superseded and stale decoders stop).
+    @MainActor
+    func testSupersededDecoderStops() {
+        let m = MeetingVideoModel(demo: false)
+        m.start()
+        defer { m.stop() }
+        let on = CallRosterParticipant(id: "8:orgid:ann", name: "Ann Ross",
+                                       audioMsi: 11, videoMsi: 12, videoOn: true)
+        let r = CallRosterPoll(ok: true, callId: "c1", updates: 1, participants: [on],
+                               dominantMsi: nil, dominantId: nil, log: [], lobby: nil)
+        m.apply(roster: r, sources: VideoSourcesPoll(ok: true, sources: [
+            .init(id: 12, frames: 1, ageMs: 10)]), media: nil)
+        XCTAssertNotNil(m.videos["8:orgid:ann"], "planned source decodes")
+        let off = CallRosterParticipant(id: "8:orgid:ann", name: "Ann Ross",
+                                        audioMsi: 11, videoMsi: 12, videoOn: false)
+        let r2 = CallRosterPoll(ok: true, callId: "c1", updates: 2, participants: [off],
+                                dominantMsi: nil, dominantId: nil, log: [], lobby: nil)
+        m.apply(roster: r2, sources: VideoSourcesPoll(ok: true, sources: []), media: nil)
+        XCTAssertNil(m.videos["8:orgid:ann"], "unplanned tile stops")
     }
 }

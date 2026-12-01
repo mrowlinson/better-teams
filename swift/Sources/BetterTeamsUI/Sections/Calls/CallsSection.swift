@@ -15,16 +15,23 @@ final class CallsSection: SectionProvider {
     let section: SectionID = .calls
     let title = "Calls"
 
+    /// Missed rows never visited (the badge/subtitle count): tombstones
+    /// (removed/cleared) never list, and a visit marks rows seen.
+    static func unseenMissed(_ m: WindowModel) -> [CallsRowModel] {
+        guard let app = m.app else { return [] }
+        return Self.rows(m).filter { $0.isMissed && !app.history.isSeen(rowID: $0.id) }
+    }
+
     func subtitle(_ m: WindowModel) -> String {
         guard m.forced(.calls) == nil else { return "" }
-        let n = Self.rows(m).filter(\.isMissed).count
+        let n = Self.unseenMissed(m).count
         return n == 0 ? "" : n == 1 ? "1 missed call" : "\(n) missed calls"
     }
 
     /// Rail badge: missed calls since last visit (same count as the
     /// subtitle; nil when none so the rail shows no badge).
     func badge(_ m: WindowModel) -> Int? {
-        let n = Self.rows(m).filter(\.isMissed).count
+        let n = Self.unseenMissed(m).count
         return n > 0 ? n : nil
     }
 
@@ -107,7 +114,8 @@ final class CallsSection: SectionProvider {
     static func call(_ p: Person, _ m: WindowModel, video: Bool = false) {
         guard let app = m.app, !p.thread.isEmpty else { return }
         if video, !canVideo(p, m) { return }
-        guard m.beginCall(.person(name: p.name, thread: p.thread), video: video) != nil else { return }
+        guard m.beginCall(.person(name: p.name, thread: p.thread), video: video,
+                           group: ConversationToolbar.isGroupCall(p.thread, m)) != nil else { return }
         if video { app.call.placeLiveVideo(threadID: p.thread) } else { app.call.placeLive(threadID: p.thread) }
     }
 
@@ -153,8 +161,10 @@ final class CallsSection: SectionProvider {
     }
 
     /// Remove from Recents: a history record, or a realtime missed-call
-    /// row (hidden from Calls; Activity keeps it). Clears the selection
-    /// when it pointed at the removed row.
+    /// row (hidden from Calls; Activity keeps it). Removing a record
+    /// also hides its record-path Activity twin, or the same missed
+    /// call reappears as an act: row once its record is gone. Clears
+    /// the selection when it pointed at the removed row.
     static func removeFromRecents(_ ids: [String], _ m: WindowModel) {
         guard let app = m.app else { return }
         var records = Set<String>()
@@ -165,6 +175,9 @@ final class CallsSection: SectionProvider {
             } else if id.hasPrefix(CallsRowModel.activityPrefix) {
                 feed.insert(String(id.dropFirst(CallsRowModel.activityPrefix.count)))
             }
+        }
+        for r in app.history.records where records.contains(r.id) {
+            feed.insert(ActivityItem.makeID(kind: .missedCall, chatID: r.thread, messageID: r.id))
         }
         guard !records.isEmpty || !feed.isEmpty else { return }
         app.history.remove(recordIDs: records, feedIDs: feed)

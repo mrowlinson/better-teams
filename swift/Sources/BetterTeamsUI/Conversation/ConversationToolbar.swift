@@ -8,6 +8,31 @@ import OstMacCore
 
 @MainActor
 enum ConversationToolbar {
+    /// One resolved call target: every call entry (toolbar audio/video,
+    /// directory, incoming) derives `group` and video capability from
+    /// this, so rooms gating and the ABI agree on every path.
+    enum CallTarget: Equatable {
+        case oneOnOne
+        case group
+        case meeting
+    }
+
+    /// The target a thread resolves to: known chats by their group
+    /// flag, meeting threads by prefix, unknown threads by the group
+    /// thread shape (the ABI's placement rule).
+    static func resolveTarget(_ id: String, _ m: WindowModel) -> CallTarget {
+        if id.hasPrefix("19:meeting_") { return .meeting }
+        if let chat = m.graph.chats.chats.first(where: { $0.id == id }) {
+            return chat.is_group ? .group : .oneOnOne
+        }
+        return CallGroup.isGroupThread(id) ? .group : .oneOnOne
+    }
+
+    /// Group flag for one resolved target (rooms gates on this).
+    static func isGroupCall(_ id: String, _ m: WindowModel) -> Bool {
+        resolveTarget(id, m) != .oneOnOne
+    }
+
     static let items: [CommandID] = [ChatCommands.audioCall, ChatCommands.videoCall, ChatCommands.meetNow,
                                      ChatCommands.catchUp]
 
@@ -25,7 +50,7 @@ enum ConversationToolbar {
         guard let id = chat ?? chatID(m), let slot = store ?? m.app?.call else { return nil }
         let name = m.graph.chats.chats.first { $0.id == id }?.name ?? ""
         guard let s = m.beginCall(.person(name: name.isEmpty ? "Call" : name, thread: id),
-                                  show: show, store: store) else { return nil }
+                                  show: show, store: store, group: isGroupCall(id, m)) else { return nil }
         slot.placeLive(threadID: id)
         return s
     }
@@ -35,25 +60,29 @@ enum ConversationToolbar {
         (chat ?? chatID(m)) != nil && m.app != nil && (m.call.map(\.ended) ?? true)
     }
 
-    /// Video Call: a video call on the conversation's thread
-    /// (`placeLiveVideo`), camera on, hosted like Audio Call. A 1:1 chat
-    /// gets the 1:1 stage (VIDEO1); a group or meeting chat joins the
-    /// thread's call with Audio + Video and gets the tile grid (MEETVIDEO).
+    /// Video Call: a 1:1 video call on the conversation's thread
+    /// (`placeLiveVideo`), camera on, hosted like Audio Call, with the
+    /// 1:1 stage (VIDEO1). Group and meeting threads resolve elsewhere
+    /// (Meet now, the calendar join): the ABI refuses live video on
+    /// them, so this returns nil there instead of placing a doomed call.
     @discardableResult
     static func startVideoCall(_ m: WindowModel, for chat: String? = nil, show: Bool = true,
                                store: CallStore? = nil) -> CallSession? {
         guard let id = chat ?? chatID(m), let slot = store ?? m.app?.call else { return nil }
+        guard resolveTarget(id, m) == .oneOnOne else { return nil }
         let name = m.graph.chats.chats.first { $0.id == id }?.name ?? ""
         guard let s = m.beginCall(.person(name: name.isEmpty ? "Call" : name, thread: id),
-                                  show: show, store: store, video: true, group: !isOneOnOne(id, m))
+                                  show: show, store: store, video: true, group: false)
         else { return nil }
         slot.placeLiveVideo(threadID: id)
         return s
     }
 
-    /// Video Call is available: a call could start (any conversation).
+    /// Video Call is available: a 1:1 conversation (the ABI refuses
+    /// live video on group/channel threads; those join via Meet now).
     static func canStartVideoCall(_ m: WindowModel, for chat: String? = nil) -> Bool {
-        canStartCall(m, for: chat)
+        guard canStartCall(m, for: chat), let id = chat ?? chatID(m) else { return false }
+        return resolveTarget(id, m) == .oneOnOne
     }
 
     /// Meet now (group chats, Teams parity, CAL2): starts a real Teams
@@ -123,11 +152,10 @@ enum ConversationToolbar {
         return chat.is_group
     }
 
-    /// A known 1:1 chat (not a group chat, not a meeting chat).
+    /// A 1:1 target (the resolved target, so unknown group-shaped
+    /// threads are not mistaken for 1:1).
     static func isOneOnOne(_ id: String, _ m: WindowModel) -> Bool {
-        guard !id.hasPrefix("19:meeting_"), let chat = m.graph.chats.chats.first(where: { $0.id == id })
-        else { return false }
-        return !chat.is_group
+        resolveTarget(id, m) == .oneOnOne
     }
 
     /// The conversation the detail pane shows, whatever the host: the
