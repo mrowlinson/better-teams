@@ -478,9 +478,10 @@ final class MCPTests: XCTestCase {
     }
 
     func testGetPresenceUser() {
+        // user_id is a user id (like live), never a chat id.
         let client = MockTeamsClient()
         let text = toolText(MCPServer.handle(
-            line: toolCall("get-presence", args: ["user_id": "demo-2"]),
+            line: toolCall("get-presence", args: ["user_id": "ava-demo"]),
             client: client)!)
         let payload = json(text)
         XCTAssertEqual(payload["availability"] as? String, "Busy")
@@ -573,8 +574,11 @@ final class MCPTests: XCTestCase {
     }
 
     func testBatchRejected() {
+        // Valid JSON of the wrong top-level type is an invalid request,
+        // not a parse error. The no-batch policy stays: arrays rejected.
         let resp = MCPServer.handle(line: "[]", client: MockTeamsClient())!
-        XCTAssertEqual((rpcError(resp)["code"] as? NSNumber)?.intValue, -32700)
+        XCTAssertEqual((rpcError(resp)["code"] as? NSNumber)?.intValue, -32600)
+        XCTAssertTrue(json(resp)["id"] is NSNull)
     }
 
     func testMissingMethod() {
@@ -622,13 +626,14 @@ final class MCPTests: XCTestCase {
     func testRunLoopReactMessageRoundTrip() {
         let client = MockTeamsClient()
         let t = MockTransport([
+            request(method: "initialize", id: 1),
             toolCall("react-message", args: [
                 "chat_id": "demo", "message_id": "m1", "emoji": "😂",
             ], id: 11),
         ])
         MCPServer().run(transport: t, client: client)
-        XCTAssertEqual(t.output.count, 1)
-        XCTAssertFalse(isError(t.output[0]))
+        XCTAssertEqual(t.output.count, 2)
+        XCTAssertFalse(isError(t.output[1]))
         XCTAssertEqual(client.reacted.count, 1)
         XCTAssertEqual(client.reacted[0].emoji, "😂")
     }

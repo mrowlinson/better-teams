@@ -279,9 +279,9 @@ public struct SpeakerResult: Decodable, Sendable {
 // MARK: - RustCore wrappers
 
 /// Optional C string arg: nil/empty Swift string passes NULL (= default device).
-func withOptCString<T>(_ s: String?, _ body: (UnsafePointer<CChar>?) throws -> T) rethrows -> T {
+func withOptCString<T>(_ s: String?, _ body: (UnsafePointer<CChar>?) throws -> T) throws -> T {
     guard let s, !s.isEmpty else { return try body(nil) }
-    return try s.withCString { try body($0) }
+    return try s.withCheckedCString { try body($0) }
 }
 
 public extension RustCore {
@@ -342,8 +342,19 @@ public extension RustCore {
     }
 
     /// Push one camera frame by pointer+len (no encode; core borrows).
+    /// Layout is tightly packed, no strides: I420 planar
+    /// (`width*height*3/2` bytes: Y then U then V); NV12 Y plus
+    /// interleaved UV (`width*height*3/2`); BGRA `width*height*4`.
+    /// `fmt` (case-insensitive): i420|yu12|yuv420|nv12|420v|bgra|32bgra —
+    /// anything else is a domain error. 420 formats need even nonzero
+    /// dims; frames over 16 MiB are rejected; convert failures count as
+    /// drops (`{ok:true}` + stats), never throws. A NULL pointer at zero
+    /// length borrows as empty (convert failure → counted drop with
+    /// `{ok:true}`, never a crash); NULL with nonzero length is an
+    /// error. `fmt` must be valid UTF-8 without embedded NUL (rejected
+    /// here before `withCString`).
     static func cameraPush(pixels: Data, width: Int, height: Int, fmt: String) throws -> CameraStats {
-        try fmt.withCString { fmtPtr in
+        try fmt.withCheckedCString { fmtPtr in
             try pixels.withUnsafeBytes { (buf: UnsafeRawBufferPointer) in
                 // Empty Data has no base address; core treats len 0 as empty.
                 let ptr = buf.baseAddress?.assumingMemoryBound(to: UInt8.self)
@@ -376,7 +387,11 @@ public extension RustCore {
     }
 
     /// Drain the latest remote frame. The payload is adopted without
-    /// copying (freed back to core when the Data dies).
+    /// copying (freed back to core when the Data dies). Exact outputs:
+    /// 1 = frame present (`out` adopted, freed with the reported length
+    /// exactly once); 0 = none (`out` NULL, width/height/length 0);
+    /// anything else throws. A pointer handed back on a non-adopted
+    /// branch is released, never leaked.
     static func videoPollRemote() throws -> RemotePoll {
         var w: Int32 = 0
         var h: Int32 = 0
@@ -385,11 +400,15 @@ public extension RustCore {
         let rc = ostmac_video_poll_remote_bytes(&w, &h, &out, &outLen)
         guard rc >= 0 else { throw CoreCallError.failed("remote poll failed") }
         guard rc == 1, let ptr = out, outLen > 0 else {
+            // Defensive: the contract promises NULL on absence, but never
+            // adopt-or-leak — release anything handed back, exactly once.
+            ostmac_bytes_free(out, outLen)
             return RemotePoll(ok: true, frame: nil)
         }
+        let count = outLen
         let data = Data(
-            bytesNoCopy: ptr, count: outLen,
-            deallocator: .custom({ _, _ in ostmac_bytes_free(ptr, outLen) }))
+            bytesNoCopy: ptr, count: count,
+            deallocator: .custom({ _, _ in ostmac_bytes_free(ptr, count) }))
         return RemotePoll(
             ok: true,
             frame: RemoteFrame(width: Int(w), height: Int(h), data: data))
@@ -441,7 +460,10 @@ public extension RustCore {
     }
 
     /// Drain the newest incoming access unit. NALs slice the adopted
-    /// core payload without copying.
+    /// core payload without copying. Exact outputs: 1 = AU present
+    /// (`out` adopted, freed with the reported length exactly once);
+    /// 0 = none (`out` NULL, length 0); anything else throws. A pointer
+    /// handed back on a non-adopted branch is released, never leaked.
     static func videoPollIncoming() throws -> IncomingPoll {
         var out: UnsafeMutablePointer<UInt8>?
         var outLen = 0
@@ -449,11 +471,15 @@ public extension RustCore {
         let rc = ostmac_video_poll_incoming_bytes(&out, &outLen, &dropped)
         guard rc >= 0 else { throw CoreCallError.failed("incoming poll failed") }
         guard rc == 1, let ptr = out, outLen > 0 else {
+            // Defensive: the contract promises NULL on absence, but never
+            // adopt-or-leak — release anything handed back, exactly once.
+            ostmac_bytes_free(out, outLen)
             return IncomingPoll(ok: true, au: nil, dropped: Int(dropped))
         }
+        let count = outLen
         let payload = Data(
-            bytesNoCopy: ptr, count: outLen,
-            deallocator: .custom({ _, _ in ostmac_bytes_free(ptr, outLen) }))
+            bytesNoCopy: ptr, count: count,
+            deallocator: .custom({ _, _ in ostmac_bytes_free(ptr, count) }))
         guard let nals = NalFraming.decode(payload) else {
             throw CoreCallError.failed("incoming framing corrupt")
         }

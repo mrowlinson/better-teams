@@ -11,8 +11,10 @@
 import Foundation
 
 /// In-memory `UserDefaults`: reads and writes a dictionary, never the
-/// preferences daemon. Thread-safe (stores read it from detached tasks).
-public final class MemoryDefaults: UserDefaults, @unchecked Sendable {
+/// preferences daemon. Thread-safe by lock (stores read it from detached
+/// tasks), but deliberately NOT `Sendable`: `UserDefaults` inheritance
+/// makes that conformance unavailable, and re-declaring it risks races.
+public final class MemoryDefaults: UserDefaults {
     private let lock = NSLock()
     private var values: [String: Any] = [:]
     private var registered: [String: Any] = [:]

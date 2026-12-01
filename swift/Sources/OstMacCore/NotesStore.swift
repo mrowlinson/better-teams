@@ -8,6 +8,7 @@
 //   store.selectPage(_:)      — load page HTML via core
 //   store.append(text:)        — append a paragraph, then reload the page
 // Shared models: NotebookItem/NoteSectionItem/NotePageItem (Models.swift).
+import AppKit
 import Foundation
 
 /// Notes content state (a failed load carries its message).

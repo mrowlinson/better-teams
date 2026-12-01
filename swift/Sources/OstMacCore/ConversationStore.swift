@@ -16,6 +16,7 @@
 //   store.ingestDeleted(id:)       — peer delete: tombstone (group) / drop (1:1)
 // Shared model: ChatMessage (Models.swift) — history, send-echo, and
 // realtime all use it; `id` is the match key for edits.
+import Combine
 import Foundation
 
 @MainActor

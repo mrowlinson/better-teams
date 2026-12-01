@@ -8,6 +8,7 @@
 // Index persistence rides ArchiveCodec (same codec as archives, no second
 // codec): magic "OMIX" | version UInt16 | codecID UInt32 | compLen UInt32 |
 // uncompLen UInt32 | compBytes. Payload is sorted-keys JSON of the snapshot.
+import Combine
 import Foundation
 
 /// One indexed document (archived or live — both index identically).
@@ -32,6 +33,25 @@ public enum LocalSearchError: Error, Equatable, Sendable {
     case badVersion(UInt16)
     case corrupt(String)
     case codec(ArchiveCodecError)
+}
+
+/// D11: index-load bounds, validated BEFORE the whole file is read and
+/// before the declared snapshot size reaches the allocator.
+public struct SearchIndexLimits: Sendable, Equatable {
+    public var maxFileBytes: Int
+    public var maxSnapshotBytes: Int
+
+    public static let `default` = SearchIndexLimits(
+        maxFileBytes: 256 * 1024 * 1024,
+        maxSnapshotBytes: 128 * 1024 * 1024)
+
+    public init(
+        maxFileBytes: Int = SearchIndexLimits.default.maxFileBytes,
+        maxSnapshotBytes: Int = SearchIndexLimits.default.maxSnapshotBytes
+    ) {
+        self.maxFileBytes = maxFileBytes
+        self.maxSnapshotBytes = maxSnapshotBytes
+    }
 }
 
 /// Offline message search over locally indexed threads.
@@ -477,6 +497,24 @@ public final class LocalSearchStore: ObservableObject {
 
     /// Replace the index with the snapshot at `url`.
     public func load(from url: URL) throws {
+        try load(from: url, limits: .default)
+    }
+
+    /// Replace the index with the snapshot at `url` under explicit bounds.
+    /// The file size is checked via attributes BEFORE the file is read, and
+    /// the declared snapshot size BEFORE it reaches the allocator.
+    public func load(from url: URL, limits: SearchIndexLimits) throws {
+        let fileSize = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int) ?? 0
+        guard fileSize >= 18 else {
+            // Too small to hold a header: surface the precise failure below.
+            if fileSize == 0, !FileManager.default.fileExists(atPath: url.path) {
+                throw LocalSearchError.io("read \(url.path): missing file")
+            }
+            throw LocalSearchError.badMagic
+        }
+        guard fileSize <= limits.maxFileBytes else {
+            throw LocalSearchError.corrupt("index size \(fileSize) exceeds limit \(limits.maxFileBytes)")
+        }
         let data: Data
         do {
             data = try Data(contentsOf: url)
@@ -493,6 +531,9 @@ public final class LocalSearchStore: ObservableObject {
         let uncompLen = Int(ArchiveIO.getU32(data, at: 14))
         guard let codec = ArchiveCodecID(rawValue: codecRaw) else {
             throw LocalSearchError.corrupt("unknown codec 0x\(String(codecRaw, radix: 16))")
+        }
+        guard uncompLen <= limits.maxSnapshotBytes else {
+            throw LocalSearchError.corrupt("snapshot size \(uncompLen) exceeds limit \(limits.maxSnapshotBytes)")
         }
         guard data.count == 18 + compLen else {
             throw LocalSearchError.corrupt("size \(data.count), expected \(18 + compLen)")

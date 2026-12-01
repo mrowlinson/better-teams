@@ -51,9 +51,30 @@ public final class MockTransport: MCPTransport {
 
 // MARK: - Server
 
+/// Per-connection server state, owned by `run` (one connection = one run).
+/// Tracks MCP initialization and caller-supplied send idempotency keys so
+/// retries on the same connection never post twice.
+public final class MCPConnection {
+    public init() {}
+
+    /// Negotiated protocol version once `initialize` succeeds; nil before.
+    var protocolVersion: String? = nil
+    /// send-message result texts by caller idempotency key (capped).
+    var sentByKey: [String: String] = [:]
+}
+
 public struct MCPServer {
     public static let serverName = "better-teams"
     public static let defaultProtocolVersion = "2025-06-18"
+    /// Protocol versions this server speaks, newest first. `initialize`
+    /// echoes the client's version when listed here, else the default.
+    public static let supportedProtocolVersions = [
+        "2025-06-18", "2025-03-26", "2024-11-05",
+    ]
+    /// Rejects input lines past this many UTF-8 bytes, before parsing.
+    public static let maxInputLineBytes = 262_144
+    /// Cap on cached idempotent send results per connection.
+    static let maxIdempotencyKeys = 128
     public static let toolNames = [
         "list-chats", "list-messages", "send-message", "react-message", "list-teams", "list-channels",
         "search-messages", "list-activity", "list-agenda", "list-files", "get-presence", "catch-up",
@@ -61,76 +82,164 @@ public struct MCPServer {
 
     public init() {}
 
-    /// Serve until EOF. Blank lines are skipped, never answered.
+    /// Serve until EOF. Blank lines are skipped, never answered. One
+    /// `MCPConnection` spans the whole run: tool calls before `initialize`
+    /// are refused, and send idempotency keys dedupe within it.
     public func run(transport: MCPTransport, client: TeamsClient) {
+        let connection = MCPConnection()
         while let line = transport.readLine() {
             let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { continue }
-            if let response = Self.handle(line: trimmed, client: client) {
+            guard trimmed.utf8.count <= Self.maxInputLineBytes else {
+                transport.write(Self.lineTooLongResponse())
+                continue
+            }
+            if let response = Self.handle(line: trimmed, client: client, connection: connection) {
                 transport.write(response)
             }
         }
     }
 
     /// Handle one raw line. Returns the response line, or nil for
-    /// notifications (which JSON-RPC forbids answering).
-    public static func handle(line: String, client: TeamsClient) -> String? {
+    /// notifications (which JSON-RPC forbids answering). `connection` carries
+    /// per-connection initialization/idempotency state; nil keeps the
+    /// stateless unit behavior (no init gating, no idempotency cache).
+    public static func handle(
+        line: String, client: TeamsClient, connection: MCPConnection? = nil
+    ) -> String? {
+        // allowFragments: a bare string/number is valid JSON of the wrong
+        // top-level type (invalid request), not a parse error.
         guard let data = line.data(using: .utf8),
-              let raw = try? JSONSerialization.jsonObject(with: data),
-              let req = raw as? [String: Any]
+              let raw = try? JSONSerialization.jsonObject(with: data, options: [.allowFragments])
         else {
-            return encode(error(code: -32700, message: "Parse error", id: nil))
+            return finish(error(code: -32700, message: "Parse error", id: nil))
         }
+        // Valid JSON of the wrong top-level type is an invalid request,
+        // not a parse error. Batch (array) requests stay rejected.
+        guard let req = raw as? [String: Any] else {
+            return finish(error(code: -32600, message: "Invalid Request", id: nil))
+        }
+        guard req["jsonrpc"] as? String == "2.0" else {
+            return finish(error(code: -32600, message: "Invalid Request", id: echoID(req)))
+        }
+        switch requestID(req) {
+        case .absent:
+            // Notification: never answered, even without a known method.
+            return nil
+        case .invalid:
+            return finish(error(code: -32600, message: "Invalid Request", id: nil))
+        case .valid(let id):
+            return dispatch(req: req, id: id, client: client, connection: connection)
+        }
+    }
+
+    /// Validated request id: MCP requires a string or integer, never null.
+    private enum RequestID {
+        case absent, invalid, valid(Any)
+    }
+
+    private static func requestID(_ req: [String: Any]) -> RequestID {
+        guard req.keys.contains("id") else { return .absent }
+        return isValidID(req["id"]) ? .valid(req["id"] as Any) : .invalid
+    }
+
+    /// Echoable id for error responses (nil when absent or invalid).
+    private static func echoID(_ req: [String: Any]) -> Any? {
+        guard req.keys.contains("id"), isValidID(req["id"]) else { return nil }
+        return req["id"]
+    }
+
+    private static func isValidID(_ v: Any?) -> Bool {
+        if v is String { return true }
+        guard let n = v as? NSNumber, !isJSONBool(n) else { return false }
+        let d = n.doubleValue
+        return d.isFinite && d.rounded() == d && Int64(exactly: d) != nil
+    }
+
+    private static func dispatch(
+        req: [String: Any], id: Any, client: TeamsClient, connection: MCPConnection?
+    ) -> String? {
         guard let method = req["method"] as? String else {
-            return encode(error(code: -32600, message: "Invalid Request", id: req["id"]))
+            return finish(error(code: -32600, message: "Invalid Request", id: id))
         }
-        // Notification: no id key at all (null id is still a request id).
-        let isNotification = req["id"] == nil
-        let id = req["id"]
-        let params = req["params"] as? [String: Any] ?? [:]
+        let params: [String: Any]
+        if let p = req["params"], !(p is NSNull) {
+            guard let o = p as? [String: Any] else {
+                return finish(error(code: -32602, message: "params must be an object", id: id))
+            }
+            params = o
+        } else {
+            params = [:]
+        }
 
         if method.hasPrefix("notifications/") {
-            // Only initialized/cancelled exist; both are fire-and-forget.
-            // A notification gets no answer even when we know the name.
-            guard !isNotification else { return nil }
-            return encode(["jsonrpc": "2.0", "id": id as Any, "result": [String: Any]()])
+            // Notifications carry no id by definition; a request to one is
+            // not an available method, never a success.
+            return finish(error(code: -32601, message: "Method not found: \(method)", id: id))
         }
-        guard !isNotification else { return nil }
 
         switch method {
         case "initialize":
-            return encode([
-                "jsonrpc": "2.0", "id": id as Any,
-                "result": [
-                    "protocolVersion": params["protocolVersion"] as? String
-                        ?? defaultProtocolVersion,
-                    "capabilities": ["tools": [String: Any]()],
-                    "serverInfo": ["name": serverName, "version": AppIdentity.version],
-                    "instructions": "Better Teams (Teams) chats over MCP. "
-                        + "Sign-in lives in the Better Teams app; when tools report "
-                        + "unsigned, tell the user to sign in there first.",
-                ],
-            ])
+            return finish(initialize(params: params, id: id, connection: connection))
         case "ping":
-            return encode(["jsonrpc": "2.0", "id": id as Any, "result": [String: Any]()])
+            return finish(["jsonrpc": "2.0", "id": id, "result": [String: Any]()])
         case "tools/list":
-            return encode([
-                "jsonrpc": "2.0", "id": id as Any, "result": ["tools": toolDescriptors],
+            return finish([
+                "jsonrpc": "2.0", "id": id, "result": ["tools": toolDescriptors],
             ])
         case "tools/call":
-            return encode(call(params: params, id: id, client: client))
+            if let c = connection, c.protocolVersion == nil {
+                return finish(error(
+                    code: -32002, message: "Server not initialized: send 'initialize' first", id: id))
+            }
+            return finish(call(params: params, id: id, client: client, connection: connection))
         default:
-            return encode(error(code: -32601, message: "Method not found: \(method)", id: id))
+            return finish(error(code: -32601, message: "Method not found: \(method)", id: id))
         }
+    }
+
+    private static func initialize(
+        params: [String: Any], id: Any, connection: MCPConnection?
+    ) -> [String: Any] {
+        if let v = params["protocolVersion"], !(v is String) {
+            return error(code: -32602, message: "protocolVersion must be a string", id: id)
+        }
+        let want = params["protocolVersion"] as? String
+        let chosen = want.flatMap { supportedProtocolVersions.contains($0) ? $0 : nil }
+            ?? defaultProtocolVersion
+        connection?.protocolVersion = chosen
+        var result: [String: Any] = [
+            "protocolVersion": chosen,
+            "capabilities": ["tools": [String: Any]()],
+            "serverInfo": ["name": serverName, "version": AppIdentity.version],
+            "instructions": "Better Teams (Teams) chats over MCP. "
+                + "Sign-in lives in the Better Teams app; when tools report "
+                + "unsigned, tell the user to sign in there first. "
+                + "Tools act as the signed-in account (see account_id); "
+                + "calling this local server grants access to that account.",
+        ]
+        let profile = CoreLocal.activeProfileID()
+        if !profile.isEmpty { result["account_id"] = profile }
+        return ["jsonrpc": "2.0", "id": id, "result": result]
     }
 
     // MARK: - tools/call
 
-    private static func call(params: [String: Any], id: Any?, client: TeamsClient) -> [String: Any] {
+    private static func call(
+        params: [String: Any], id: Any?, client: TeamsClient, connection: MCPConnection?
+    ) -> [String: Any] {
         guard let name = params["name"] as? String else {
             return error(code: -32602, message: "tools/call needs a tool name", id: id)
         }
-        let args = params["arguments"] as? [String: Any] ?? [:]
+        let args: [String: Any]
+        if let a = params["arguments"], !(a is NSNull) {
+            guard let o = a as? [String: Any] else {
+                return error(code: -32602, message: "arguments must be an object", id: id)
+            }
+            args = o
+        } else {
+            args = [:]
+        }
         do {
             let text: String
             switch name {
@@ -139,7 +248,7 @@ public struct MCPServer {
             case "list-messages":
                 text = try listMessages(args: args, client: client)
             case "send-message":
-                text = try sendMessage(args: args, client: client)
+                text = try sendMessage(args: args, client: client, connection: connection)
             case "react-message":
                 text = try reactMessage(args: args, client: client)
             case "list-teams":
@@ -169,6 +278,8 @@ public struct MCPServer {
             switch e {
             case let .invalidParams(message):
                 return error(code: -32602, message: message, id: id)
+            case let .internalError(message):
+                return error(code: -32603, message: message, id: id)
             case let .failed(message):
                 return [
                     "jsonrpc": "2.0", "id": id as Any,
@@ -179,10 +290,18 @@ public struct MCPServer {
                 ]
             }
         } catch {
+            // Curated core messages pass through; anything uncurated
+            // (stacks, paths, types) becomes a generic internal error.
+            let text: String
+            if case CoreCallError.failed(let m) = error {
+                text = m
+            } else {
+                text = "internal error"
+            }
             return [
                 "jsonrpc": "2.0", "id": id as Any,
                 "result": [
-                    "content": [["type": "text", "text": coreMessage(error)]],
+                    "content": [["type": "text", "text": text]],
                     "isError": true,
                 ],
             ]
@@ -191,20 +310,25 @@ public struct MCPServer {
 
     private static func listChats(args: [String: Any], client: TeamsClient) throws -> String {
         let limit = try intArg(args, "limit", default: 20)
-        let resp = try client.chats(limit: limit)
-        return encode(["chats": resp.chats.map { c -> [String: Any] in
+        let token = try optStringArg(args, "page_token")
+        let resp = try client.chats(limit: limit, pageToken: token)
+        var o: [String: Any] = ["chats": resp.chats.map { c -> [String: Any] in
             var o: [String: Any] = ["id": c.chatId, "name": c.name, "is_group": c.is_group]
             if let t = c.last_message_time { o["last_message_time"] = t }
             if let s = c.last_message_sender { o["last_message_sender"] = s }
             if let p = c.last_message_preview { o["last_message_preview"] = p }
             return o
-        }])
+        }]
+        // Stable cursor for the next (older) page when the core has more.
+        // Absent here means this single window is all we fetched.
+        if let n = resp.next_link { o["next_link"] = n }
+        return try encodeText(o)
     }
 
     private static func listMessages(args: [String: Any], client: TeamsClient) throws -> String {
         let chatID = try stringArg(args, "chat_id")
         let limit = try intArg(args, "limit", default: 50)
-        let token = args["page_token"] as? String
+        let token = try optStringArg(args, "page_token")
         let resp = try client.messages(chatID: chatID, limit: limit, pageToken: token)
         var o: [String: Any] = [
             "chat_id": resp.chat_id ?? chatID,
@@ -214,14 +338,36 @@ public struct MCPServer {
             },
         ]
         if let t = resp.page_token { o["page_token"] = t }
-        return encode(o)
+        return try encodeText(o)
     }
 
-    private static func sendMessage(args: [String: Any], client: TeamsClient) throws -> String {
+    /// Posts once per caller key: repeats on the same connection replay the
+    /// first answer instead of posting a copy.
+    private static func sendMessage(
+        args: [String: Any], client: TeamsClient, connection: MCPConnection?
+    ) throws -> String {
         let chatID = try stringArg(args, "chat_id")
         let text = try stringArg(args, "text")
+        let key = try idempotencyKeyArg(args)
+        if let k = key, let prev = connection?.sentByKey[k] { return prev }
         let resp = try client.send(chatID: chatID, text: text)
-        return encode(["ok": resp.ok, "chat_id": resp.chat_id ?? chatID] as [String: Any])
+        var o: [String: Any] = ["ok": resp.ok, "chat_id": resp.chat_id ?? chatID]
+        if let i = resp.id { o["id"] = i }
+        if let c = resp.client_message_id { o["client_message_id"] = c }
+        if let k = key { o["idempotency_key"] = k }
+        let out = try encodeText(o)
+        if let k = key, let c = connection, c.sentByKey.count < maxIdempotencyKeys {
+            c.sentByKey[k] = out
+        }
+        return out
+    }
+
+    private static func idempotencyKeyArg(_ args: [String: Any]) throws -> String? {
+        guard let key = try optStringArg(args, "idempotency_key") else { return nil }
+        guard key.utf8.count <= 256 else {
+            throw ToolError.invalidParams("idempotency_key must be at most 256 bytes")
+        }
+        return key
     }
 
     private static func reactMessage(args: [String: Any], client: TeamsClient) throws -> String {
@@ -231,9 +377,9 @@ public struct MCPServer {
         guard ConversationStore.reactionEmojis.contains(emoji) else {
             throw ToolError.invalidParams("emoji must be one of \(ConversationStore.reactionEmojis.joined())")
         }
-        let remove = (args["remove"] as? NSNumber)?.boolValue ?? false
+        let remove = try boolArg(args, "remove", default: false)
         let resp = try client.react(chatID: chatID, messageID: messageID, emoji: emoji, remove: remove)
-        return encode([
+        return try encodeText([
             "ok": resp.ok, "chat_id": resp.chat_id ?? chatID,
             "message_id": messageID, "emoji": emoji, "removed": remove,
         ] as [String: Any])
@@ -241,7 +387,7 @@ public struct MCPServer {
 
     private static func listTeams(client: TeamsClient) throws -> String {
         let resp = try client.teams()
-        return encode(["teams": resp.teams.map { t -> [String: Any] in
+        return try encodeText(["teams": resp.teams.map { t -> [String: Any] in
             ["id": t.teamId, "name": t.name,
              "channels": t.channels.map { ["id": $0.channelId, "name": $0.name] }]
         }])
@@ -249,7 +395,7 @@ public struct MCPServer {
 
     private static func listChannels(args: [String: Any], client: TeamsClient) throws -> String {
         let resp = try client.teams()
-        let wanted = args["team_id"] as? String
+        let wanted = try optStringArg(args, "team_id")
         if let w = wanted, !resp.teams.contains(where: { $0.teamId == w }) {
             throw ToolError.failed("unknown team_id: \(w)")
         }
@@ -262,13 +408,14 @@ public struct MCPServer {
                 ])
             }
         }
-        return encode(["channels": out])
+        return try encodeText(["channels": out])
     }
 
     private static func searchMessages(args: [String: Any], client: TeamsClient) throws -> String {
         let query = try stringArg(args, "query")
         let limit = try intArg(args, "limit", default: 25)
-        let resp = try client.searchMessages(query: query, limit: limit)
+        let from = try fromArg(args)
+        let resp = try client.searchMessages(query: query, limit: limit, from: from)
         var o: [String: Any] = [
             "query": resp.query ?? query,
             "hits": resp.hits.map { h -> [String: Any] in
@@ -285,14 +432,16 @@ public struct MCPServer {
         if let t = resp.total { o["total"] = t }
         o["more"] = resp.more
         if let n = resp.next_from { o["next_from"] = n }
-        return encode(o)
+        // Echo the window start so callers can chain from -> next_from.
+        o["from"] = resp.from ?? 0
+        return try encodeText(o)
     }
 
     private static func listActivity(args: [String: Any], client: TeamsClient) throws -> String {
         let limit = try intArg(args, "limit", default: 20)
-        let mentionsOnly = (args["mentions_only"] as? NSNumber)?.boolValue ?? false
+        let mentionsOnly = try boolArg(args, "mentions_only", default: false)
         let rows = try client.activity(limit: limit, mentionsOnly: mentionsOnly)
-        return encode(["activity": rows.map { a -> [String: Any] in
+        return try encodeText(["activity": rows.map { a -> [String: Any] in
             var o: [String: Any] = [
                 "id": a.id, "kind": a.kind.rawValue, "chat_id": a.chatID,
                 "actor": a.actor, "chat_name": a.chatName, "snippet": a.snippet,
@@ -306,7 +455,7 @@ public struct MCPServer {
     private static func listAgenda(args: [String: Any], client: TeamsClient) throws -> String {
         let limit = try intArg(args, "limit", default: 20)
         let resp = try client.agenda(limit: limit)
-        return encode(["meetings": resp.meetings.map { m -> [String: Any] in
+        return try encodeText(["meetings": resp.meetings.map { m -> [String: Any] in
             var o: [String: Any] = [
                 "id": m.meetingId, "subject": m.subject, "is_online": m.isOnline,
             ]
@@ -320,15 +469,19 @@ public struct MCPServer {
 
     private static func listFiles(args: [String: Any], client: TeamsClient) throws -> String {
         let limit = try intArg(args, "limit", default: 25)
-        let query = blankToNil(args["query"] as? String)
-        let chatID = blankToNil(args["chat_id"] as? String)
+        let query = try optStringArg(args, "query")
+        let chatID = try optStringArg(args, "chat_id")
+        // download_url is a preauthenticated secret: omitted unless the
+        // caller explicitly opts in with include_download_url.
+        let includeSecret = try boolArg(args, "include_download_url", default: false)
         let rows = try client.files(query: query, chatID: chatID, limit: limit)
-        return encode(["files": rows.map { f -> [String: Any] in
+        return try encodeText(["files": rows.map { f -> [String: Any] in
             var o: [String: Any] = ["id": f.id, "name": f.name, "size": f.size]
             if let m = f.mime { o["mime"] = m }
             if let w = f.web_url { o["web_url"] = w }
-            if let d = f.download_url { o["download_url"] = d }
+            if includeSecret, let d = f.download_url { o["download_url"] = d }
             if let v = f.drive_id { o["drive_id"] = v }
+            if let a = f.attachment_id { o["attachment_id"] = a }
             if let s = f.sender { o["sender"] = s }
             if let c = f.created { o["created"] = c }
             if let t = f.modified { o["modified"] = t }
@@ -341,7 +494,7 @@ public struct MCPServer {
     private static func getPresence(args: [String: Any], client: TeamsClient) throws -> String {
         guard let raw = args["user_id"] else {
             let p = try client.presence()
-            return encode(presenceDict(
+            return try encodeText(presenceDict(
                 availability: p.availability, activity: p.activity,
                 statusMessage: p.statusMessage, outOfOffice: p.outOfOffice))
         }
@@ -353,7 +506,7 @@ public struct MCPServer {
             availability: p.availability, activity: p.activity,
             statusMessage: p.statusMessage, outOfOffice: p.outOfOffice)
         o["id"] = p.id
-        return encode(o)
+        return try encodeText(o)
     }
 
     private static func presenceDict(
@@ -368,7 +521,7 @@ public struct MCPServer {
     private static func catchUp(args: [String: Any], client: TeamsClient) throws -> String {
         let limit = try intArg(args, "limit", default: 10)
         let summary = try client.catchUp(limit: limit)
-        return encode([
+        return try encodeText([
             "total_recent": summary.totalRecent,
             "chats": summary.chats.map { e -> [String: Any] in
                 var o: [String: Any] = [
@@ -382,16 +535,11 @@ public struct MCPServer {
         ])
     }
 
-    /// Blank or missing optional string filter: absent (recents/unfiltered).
-    private static func blankToNil(_ s: String?) -> String? {
-        guard let s, !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-        return s
-    }
-
     // MARK: - Args
 
     private enum ToolError: Error {
         case invalidParams(String)
+        case internalError(String)
         case failed(String)
     }
 
@@ -402,17 +550,58 @@ public struct MCPServer {
         return s
     }
 
-    private static func intArg(_ args: [String: Any], _ key: String, default def: Int32) throws -> Int32 {
-        guard let v = args[key] else { return def }
-        guard let n = v as? NSNumber else {
-            throw ToolError.invalidParams("\(key) must be a number")
+    /// Present-but-absent optional string: missing, null, or blank is nil.
+    /// Any other non-string type is rejected (never a silent filter widen).
+    private static func optStringArg(_ args: [String: Any], _ key: String) throws -> String? {
+        guard let v = args[key], !(v is NSNull) else { return nil }
+        guard let s = v as? String else {
+            throw ToolError.invalidParams("\(key) must be a string")
         }
-        return min(max(n.int32Value, 1), 100)
+        return s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : s
     }
 
-    private static func coreMessage(_ error: Error) -> String {
-        if case CoreCallError.failed(let m) = error { return m }
-        return String(describing: error)
+    /// JSON booleans only. Numbers and strings never coerce: `1`/`"yes"`
+    /// must not silently flip a write flag.
+    private static func isJSONBool(_ v: Any) -> Bool {
+        guard let n = v as? NSNumber else { return false }
+        return CFGetTypeID(n) == CFBooleanGetTypeID()
+    }
+
+    private static func boolArg(_ args: [String: Any], _ key: String, default def: Bool) throws -> Bool {
+        guard let v = args[key] else { return def }
+        guard isJSONBool(v) else {
+            throw ToolError.invalidParams("\(key) must be a boolean")
+        }
+        return (v as! NSNumber).boolValue
+    }
+
+    /// Integral, non-boolean numbers representable as Int32; in-range
+    /// values clamp to 1...100 as before. Rejects fractional numbers,
+    /// booleans, and magnitudes beyond Int32.
+    private static func intArg(_ args: [String: Any], _ key: String, default def: Int32) throws -> Int32 {
+        guard let v = args[key] else { return def }
+        guard let n = v as? NSNumber, !isJSONBool(n) else {
+            throw ToolError.invalidParams("\(key) must be a number")
+        }
+        let d = n.doubleValue
+        guard d.isFinite, d.rounded() == d, let exact = Int32(exactly: d) else {
+            throw ToolError.invalidParams("\(key) must be an integer in Int32 range")
+        }
+        return min(max(exact, 1), 100)
+    }
+
+    /// Zero-based search window start. No upper clamp: any representable
+    /// offset is a legitimate (possibly empty) page.
+    private static func fromArg(_ args: [String: Any]) throws -> Int32 {
+        guard let v = args["from"] else { return 0 }
+        guard let n = v as? NSNumber, !isJSONBool(n) else {
+            throw ToolError.invalidParams("from must be a number")
+        }
+        let d = n.doubleValue
+        guard d.isFinite, d.rounded() == d, let exact = Int32(exactly: d), exact >= 0 else {
+            throw ToolError.invalidParams("from must be a non-negative integer in Int32 range")
+        }
+        return exact
     }
 
     // MARK: - Tool descriptors
@@ -420,10 +609,13 @@ public struct MCPServer {
     private static let toolDescriptors: [[String: Any]] = [
         [
             "name": "list-chats",
-            "description": "List recent Teams chats (1:1 and group). Needs sign-in via the Better Teams app.",
+            "description": "List recent Teams chats (1:1 and group). One window per call; pass page_token from a previous reply for the next older window (next_link present when the core has more). Needs sign-in via the Better Teams app.",
             "inputSchema": [
                 "type": "object",
-                "properties": ["limit": ["type": "integer", "minimum": 1, "maximum": 100, "default": 20]],
+                "properties": [
+                    "limit": ["type": "integer", "minimum": 1, "maximum": 100, "default": 20],
+                    "page_token": ["type": "string", "description": "Older-page cursor from a previous reply's next_link"],
+                ],
             ],
         ],
         [
@@ -441,12 +633,13 @@ public struct MCPServer {
         ],
         [
             "name": "send-message",
-            "description": "Post one text message to a chat or channel.",
+            "description": "Post one text message to a chat or channel. The reply carries the server message id. Pass idempotency_key to make retries safe: repeats with the same key on this connection replay the first answer instead of posting a copy.",
             "inputSchema": [
                 "type": "object",
                 "properties": [
                     "chat_id": ["type": "string"],
                     "text": ["type": "string"],
+                    "idempotency_key": ["type": "string", "description": "Caller key deduping retries on this connection, max 256 bytes"],
                 ],
                 "required": ["chat_id", "text"],
             ],
@@ -480,12 +673,13 @@ public struct MCPServer {
         ],
         [
             "name": "search-messages",
-            "description": "Search message text across chats and channels. Returns sender, timestamp, and preview per hit.",
+            "description": "Search message text across chats and channels. One window per call: pass from (echoed back, chain with next_from) to page; more tells whether another window exists. Returns sender, timestamp, and preview per hit.",
             "inputSchema": [
                 "type": "object",
                 "properties": [
                     "query": ["type": "string", "description": "Substring over sender and preview"],
                     "limit": ["type": "integer", "minimum": 1, "maximum": 100, "default": 25],
+                    "from": ["type": "integer", "minimum": 0, "description": "Zero-based window start for paging", "default": 0],
                 ],
                 "required": ["query"],
             ],
@@ -511,13 +705,14 @@ public struct MCPServer {
         ],
         [
             "name": "list-files",
-            "description": "Files: pass query to search OneDrive, chat_id for one conversation's shared files, neither for recent files.",
+            "description": "Files: pass query to search OneDrive, chat_id for one conversation's shared files, neither for recent files. Returns stable drive/item references and nonsecret metadata; the preauthenticated download_url is omitted unless include_download_url is true.",
             "inputSchema": [
                 "type": "object",
                 "properties": [
                     "query": ["type": "string", "description": "Substring over file names"],
                     "chat_id": ["type": "string", "description": "Chat or channel id"],
                     "limit": ["type": "integer", "minimum": 1, "maximum": 100, "default": 25],
+                    "include_download_url": ["type": "boolean", "description": "Opt in to the secret preauthenticated download_url", "default": false],
                 ],
             ],
         ],
@@ -531,7 +726,7 @@ public struct MCPServer {
         ],
         [
             "name": "catch-up",
-            "description": "Catch Up summary: per-chat recent-message counts with the newest sender, preview, and time.",
+            "description": "Catch Up sketch: per-chat sampled counts from a small window of recent messages (up to 5 per chat across up to 10 recent chats) with the newest sender, preview, and time. Counts are sampled recents, not unread and not time-filtered.",
             "inputSchema": [
                 "type": "object",
                 "properties": ["limit": ["type": "integer", "minimum": 1, "maximum": 100, "default": 10]],
@@ -546,10 +741,33 @@ public struct MCPServer {
          "error": ["code": code, "message": message] as [String: Any]]
     }
 
-    private static func encode(_ obj: Any) -> String {
-        // All inputs are JSON-built dicts; force-try keeps call sites clean.
-        // swiftlint:disable:next force_try
-        let data = try! JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys])
-        return String(data: data, encoding: .utf8) ?? "{\"jsonrpc\":\"2.0\",\"id\":null}"
+    /// Serialize one response envelope. A serialization failure here can
+    /// only mean a programmer error in a response builder; answer with a
+    /// valid internal-error envelope rather than crashing (no try!).
+    private static func finish(_ obj: [String: Any]) -> String {
+        if let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]),
+           let s = String(data: data, encoding: .utf8)
+        {
+            return s
+        }
+        return #"{"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"Internal error"}}"#
+    }
+
+    /// Response when an input line exceeds maxInputLineBytes. The line is
+    /// never parsed, so the id is null.
+    private static func lineTooLongResponse() -> String {
+        finish(error(code: -32600, message: "Invalid Request: input line too long", id: nil))
+    }
+
+    /// Serialize one tool-result text payload. Throws internalError (mapped
+    /// to -32603) instead of crashing when a payload is not JSON-clean.
+    private static func encodeText(_ obj: Any) throws -> String {
+        guard JSONSerialization.isValidJSONObject(obj),
+              let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]),
+              let s = String(data: data, encoding: .utf8)
+        else {
+            throw ToolError.internalError("Internal error")
+        }
+        return s
     }
 }

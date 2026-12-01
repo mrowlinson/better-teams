@@ -27,6 +27,7 @@
 //   try await sync.markUnread(chatID: id, lastMessageMs: ms)
 //
 // Threading: @MainActor; writes run on BlockingExecutor (blocking transport).
+import Combine
 import Foundation
 
 /// Where the timeline stands when it reports the newest message.

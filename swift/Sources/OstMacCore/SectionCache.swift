@@ -15,15 +15,66 @@
 // (model change) is ignored; the section just loads from the network.
 import Foundation
 
+/// D10: one serial owner per on-disk namespace. Every cache instance for the
+/// same directory shares one queue, so file operations cannot interleave
+/// across instances. Memory-only caches keep a private queue.
+final class CacheQueueOwners: @unchecked Sendable {
+    static let shared = CacheQueueOwners()
+    private let lock = NSLock()
+    private var queues: [String: DispatchQueue] = [:]
+    private var generations: [String: UInt64] = [:]
+
+    func queue(key: String, label: String) -> DispatchQueue {
+        lock.lock()
+        defer { lock.unlock() }
+        if let q = queues[key] { return q }
+        let q = DispatchQueue(label: label, qos: .utility)
+        queues[key] = q
+        return q
+    }
+
+    /// Generation captured by a queued write; compared at execution time.
+    func currentGeneration(key: String) -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return generations[key, default: 0]
+    }
+
+    /// Bump the namespace generation (removeAll); queued writes from the
+    /// previous generation drop when they execute.
+    @discardableResult
+    func invalidate(key: String) -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        let n = generations[key, default: 0] + 1
+        generations[key] = n
+        return n
+    }
+}
+
 public final class SectionCache: @unchecked Sendable {
     private let lock = NSLock()
     private var memory: [String: Data] = [:]
+    /// Last bytes actually persisted to disk per key. Memory equality alone
+    /// cannot gate a retry: a failed write must not suppress the next save.
+    private var diskSaved: [String: Data] = [:]
+    /// Shared-namespace generation key (path-based for disk caches, unique
+    /// per memory-only instance). Bumped by removeAll; queued saves from an
+    /// older generation are dropped.
+    private let namespaceKey: String
     private let directory: URL?
-    private let queue = DispatchQueue(label: "bt.section-cache", qos: .utility)
+    private let queue: DispatchQueue
 
     /// `directory` nil = memory only (tests, demo).
     public init(directory: URL?) {
         self.directory = directory
+        if let dir = directory {
+            self.namespaceKey = "section:" + dir.path
+        } else {
+            self.namespaceKey = "section-memory:" + UUID().uuidString
+        }
+        self.queue = CacheQueueOwners.shared.queue(
+            key: namespaceKey, label: "bt.section-cache")
     }
 
     public static func memoryOnly() -> SectionCache {
@@ -76,15 +127,26 @@ public final class SectionCache: @unchecked Sendable {
 
     /// Remember `value` as the last good snapshot for `key`. Encoding
     /// and the disk write run behind on a utility queue (never on the
-    /// main thread); an unchanged snapshot is not rewritten.
+    /// main thread); bytes already persisted are not rewritten. A queued
+    /// save invalidated by a later removeAll is dropped, never refilled.
     public func save<T: Encodable & Sendable>(_ value: T, key: String) {
         let dir = directory
         let kind = Self.kind(key)
+        let gen = CacheQueueOwners.shared.currentGeneration(key: namespaceKey)
         queue.async { [self] in
+            guard CacheQueueOwners.shared.currentGeneration(key: namespaceKey) == gen
+            else { return } // superseded by removeAll
             let start = DispatchTime.now().uptimeNanoseconds
             guard let data = try? JSONEncoder().encode(value) else { return }
             lock.lock()
-            let unchanged = memory[key] == data
+            // Memory serves reads immediately; the disk gate below is the
+            // honest record — a failed write must not suppress a retry.
+            let unchanged: Bool
+            if dir == nil {
+                unchanged = memory[key] == data
+            } else {
+                unchanged = diskSaved[key] == data
+            }
             memory[key] = data
             lock.unlock()
             guard !unchanged, let dir else { return }
@@ -94,24 +156,47 @@ public final class SectionCache: @unchecked Sendable {
                 try? fm.createDirectory(at: dir, withIntermediateDirectories: true,
                                         attributes: [.posixPermissions: 0o700])
             }
+            let wrote: Bool
             do {
                 try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+                wrote = true
             } catch {
                 // Volumes without data protection reject the class.
-                try? data.write(to: url, options: .atomic)
+                do {
+                    try data.write(to: url, options: .atomic)
+                    wrote = true
+                } catch {
+                    wrote = false
+                }
             }
+            guard wrote else {
+                Log.store.error("snapshot save failed \(kind, privacy: .public) \(data.count, privacy: .public)B")
+                return
+            }
+            lock.lock()
+            // Only the still-current generation records success: a
+            // removeAll that landed mid-write owns the namespace now.
+            if CacheQueueOwners.shared.currentGeneration(key: namespaceKey) == gen {
+                diskSaved[key] = data
+            }
+            lock.unlock()
             try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
             Log.store.info("snapshot save \(kind, privacy: .public) \(data.count, privacy: .public)B \(Log.ms(since: start), privacy: .public)ms")
         }
     }
 
-    /// Drop every snapshot (memory + this cache's top-level files).
+    /// Drop every snapshot (memory + this cache's top-level files). Drains
+    /// queued saves first and invalidates them, so completion is awaitable:
+    /// when removeAll returns, nothing pending can refill the cache.
+    /// Must not be called from within the cache's own queue.
     public func removeAll() {
+        CacheQueueOwners.shared.invalidate(key: namespaceKey)
         lock.lock()
         memory.removeAll()
+        diskSaved.removeAll()
         lock.unlock()
         guard let dir = directory else { return }
-        queue.async { Self.removeFiles(in: dir) }
+        queue.sync { Self.removeFiles(in: dir) }
     }
 
     /// Wait for queued disk writes (tests).

@@ -32,12 +32,23 @@ public final class MessageHistoryCache: @unchecked Sendable {
 
     private let lock = NSLock()
     private var memory: [String: Entry] = [:]
+    /// Shared-namespace generation key (path-based for disk caches, unique
+    /// per memory-only instance). Bumped by removeAll; queued disk writes
+    /// from an older generation drop.
+    private let namespaceKey: String
     private let directory: URL?
-    private let queue = DispatchQueue(label: "bt.history-cache", qos: .utility)
+    private let queue: DispatchQueue
 
     /// `directory` nil = memory only (tests, pop-outs).
     public init(directory: URL?) {
         self.directory = directory
+        if let dir = directory {
+            self.namespaceKey = "history:" + dir.path
+        } else {
+            self.namespaceKey = "history-memory:" + UUID().uuidString
+        }
+        self.queue = CacheQueueOwners.shared.queue(
+            key: namespaceKey, label: "bt.history-cache")
     }
 
     public static func memoryOnly() -> MessageHistoryCache {
@@ -71,8 +82,11 @@ public final class MessageHistoryCache: @unchecked Sendable {
         return String(safe.prefix(80)) + "-" + String(h, radix: 16) + ".json"
     }
 
-    /// Cached entry for a chat: memory, else disk (synchronous).
+    /// Cached entry for a chat: memory, else disk (synchronous). Drains
+    /// queued writes/removals first, and prefers a newer memory entry over
+    /// the disk bytes when one landed mid-read — never stale disk.
     public func load(chatID: String) -> Entry? {
+        queue.sync {} // queued stores/removals land before the disk read
         lock.lock()
         if let e = memory[chatID] {
             lock.unlock()
@@ -85,26 +99,55 @@ public final class MessageHistoryCache: @unchecked Sendable {
               !e.messages.isEmpty
         else { return nil }
         lock.lock()
-        if memory[chatID] == nil { memory[chatID] = e }
+        // A newer entry may have been installed while disk was read:
+        // memory always wins; disk only fills an empty slot.
+        if let current = memory[chatID] {
+            lock.unlock()
+            return current
+        }
+        memory[chatID] = e
         lock.unlock()
         return e
     }
 
     /// Remember a chat's loaded list + older-page cursor. Memory updates
     /// now; the disk copy (trimmed to `maxDiskMessages`) writes behind.
+    /// An empty snapshot clears the chat instead of leaving the old
+    /// snapshot recoverable.
     public func store(chatID: String, messages: [ChatMessage], pageToken: String?) {
-        guard !messages.isEmpty else { return }
+        if messages.isEmpty {
+            clear(chatID: chatID)
+            return
+        }
         let entry = Entry(messages: messages, pageToken: pageToken, endOfHistory: pageToken == nil)
         lock.lock()
         memory[chatID] = entry
         lock.unlock()
+        let gen = CacheQueueOwners.shared.currentGeneration(key: namespaceKey)
         guard let dir = directory else { return }
         let disk = Self.diskEntry(entry)
         let url = dir.appendingPathComponent(Self.fileName(for: chatID))
-        queue.async {
+        queue.async { [self] in
+            guard CacheQueueOwners.shared.currentGeneration(key: namespaceKey) == gen
+            else { return } // superseded by removeAll
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             guard let data = try? JSONEncoder().encode(disk) else { return }
             try? data.write(to: url, options: .atomic)
+        }
+    }
+
+    /// Forget one chat now (memory) and delete its file behind (disk).
+    private func clear(chatID: String) {
+        lock.lock()
+        memory[chatID] = nil
+        lock.unlock()
+        let gen = CacheQueueOwners.shared.currentGeneration(key: namespaceKey)
+        guard let dir = directory else { return }
+        let url = dir.appendingPathComponent(Self.fileName(for: chatID))
+        queue.async { [self] in
+            guard CacheQueueOwners.shared.currentGeneration(key: namespaceKey) == gen
+            else { return } // removeAll already owns this
+            try? FileManager.default.removeItem(at: url)
         }
     }
 
@@ -116,13 +159,17 @@ public final class MessageHistoryCache: @unchecked Sendable {
     }
 
     /// Drop every entry (memory + this cache's top-level files; sibling
-    /// account subdirs nested under the default dir survive).
+    /// account subdirs nested under the default dir survive). Drains queued
+    /// writes first and invalidates them, so completion is awaitable: when
+    /// removeAll returns, nothing pending can refill the cache.
+    /// Must not be called from within the cache's own queue.
     public func removeAll() {
+        CacheQueueOwners.shared.invalidate(key: namespaceKey)
         lock.lock()
         memory.removeAll()
         lock.unlock()
         guard let dir = directory else { return }
-        queue.async {
+        queue.sync {
             Self.removeFiles(in: dir)
         }
     }

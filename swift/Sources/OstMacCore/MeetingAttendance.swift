@@ -130,7 +130,8 @@ public final class MeetingAttendanceStore: ObservableObject {
     @Published public private(set) var state: MeetingAttendanceState = .loading
 
     /// Why the live path is disabled (missing `OnlineMeetings.Read`).
-    public static let liveDisabledReason =
+    /// `nonisolated`: immutable constant, safe from any context.
+    public nonisolated static let liveDisabledReason =
         "Teams didn’t allow Better Teams to read attendance (access denied). " +
         "The meeting organizer can see the report in Teams."
 

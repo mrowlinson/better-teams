@@ -1436,9 +1436,9 @@ public enum RustCore {
     /// Run `body` with a nullable C string (nil stays NULL for core).
     private static func withOptionalCString<T>(
         _ value: String?, _ body: (UnsafePointer<CChar>?) throws -> T
-    ) rethrows -> T {
+    ) throws -> T {
         guard let value else { return try body(nil) }
-        return try value.withCString { try body($0) }
+        return try value.withCheckedCString { try body($0) }
     }
 
     public static func trouterStart() -> Int32 { ostmac_trouter_start() }
@@ -1558,5 +1558,21 @@ public enum RustCore {
     static func callVoid(_ raw: UnsafeMutablePointer<CChar>?) throws {
         struct Ok: Decodable { let ok: Bool }
         let _: Ok = try call(raw, as: Ok.self)
+    }
+}
+
+extension String {
+    /// `withCString` that refuses embedded NUL first. A NUL inside the
+    /// Swift string would silently truncate at the FFI boundary (C reads
+    /// to the first NUL), corrupting user content with no error — so
+    /// reject it here. `withOptionalCString`/`withOptCString` route
+    /// through this; media-surface sites call it directly.
+    func withCheckedCString<T>(
+        _ body: (UnsafePointer<CChar>) throws -> T
+    ) throws -> T {
+        if utf8.contains(0) {
+            throw CoreCallError.failed("refusing string with embedded NUL")
+        }
+        return try withCString(body)
     }
 }

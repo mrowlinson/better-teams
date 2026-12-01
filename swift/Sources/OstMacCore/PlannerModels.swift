@@ -2,6 +2,7 @@
 //
 // Wire shapes from core `ostmac_planner_*` (snake_case over FFI,
 // camelCase in Swift). Mirrors the om-remind To Do models.
+import Foundation
 
 /// One Planner board from core `ostmac_planner_plans`:
 /// `{"id","title","categories"?,"etag"?}` (`categories` maps

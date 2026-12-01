@@ -15,6 +15,7 @@
 // failure path fails OPEN (unreadable ⇒ not quiet, never stuck silent)
 // and records `error` for Diagnostics. The `FocusReader` seam keeps
 // tests hermetic (mock reader, never the live system in tests).
+import Combine
 import Foundation
 
 /// Focus-state probe: true when a system Focus mode is active.

@@ -73,7 +73,8 @@ public final class CameraCapture: NSObject, ObservableObject {
     private nonisolated let effectQueue = DispatchQueue(label: "dev.ostmac.camera-effect")
     private nonisolated let effectInFlight = LockedFlag()
     private nonisolated let effectGate = IntervalGate()
-    static let effectMinIntervalMs: UInt64 = 150
+    /// `nonisolated`: immutable constant, safe from any context.
+    nonisolated static let effectMinIntervalMs: UInt64 = 150
 
     /// Sets the live-preview background effect (main; takes effect on
     /// the next processed frame). Clearing to `.off` drops the last

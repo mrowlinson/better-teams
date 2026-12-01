@@ -440,7 +440,8 @@ public struct PhoneGraph: Sendable {
 @MainActor
 public final class PhoneStore: ObservableObject {
     /// Shown on every live control that cannot work without a licence.
-    public static let liveReason = "Calling needs a Teams Phone licence — ask your admin."
+    /// `nonisolated`: immutable constant, safe from any context.
+    public nonisolated static let liveReason = "Calling needs a Teams Phone licence — ask your admin."
 
     @Published public private(set) var forwarding = CallForwardingSettings.off
     @Published public private(set) var voicemail = VoicemailSettings()
@@ -845,10 +846,12 @@ public final class DemoParkQueueAPI: ParkQueueAPI, @unchecked Sendable {
 extension PhoneStore {
     /// Shown on the live Park tab (no Graph endpoint; needs Enterprise
     /// Voice + a call-park policy as well as the licence).
-    public static let parkReason =
+    /// `nonisolated`: immutable constant, safe from any context.
+    public nonisolated static let parkReason =
         "Call park needs a Teams Phone licence and a call park policy — ask your admin."
     /// Shown on the live Queues tab (no Graph endpoint; admin-provisioned
     /// queues/attendants).
-    public static let queuesReason =
+    /// `nonisolated`: immutable constant, safe from any context.
+    public nonisolated static let queuesReason =
         "Call queues and auto attendants need a Teams Phone licence — ask your admin."
 }

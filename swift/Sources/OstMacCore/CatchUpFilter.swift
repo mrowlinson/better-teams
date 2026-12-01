@@ -16,6 +16,7 @@
 //    bullets like a dismissed one drop. (A second model call rating
 //    each bullet 0–3 was measured on a held-out set and removed: it
 //    lowered F1 in every run and cost ~30% more CPU per summary.)
+import Combine
 import Foundation
 
 // MARK: - Periods

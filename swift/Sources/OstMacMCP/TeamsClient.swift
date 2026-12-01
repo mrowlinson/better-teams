@@ -6,15 +6,16 @@ import Foundation
 import OstMacCore
 
 public protocol TeamsClient: Sendable {
-    func chats(limit: Int32) throws -> ChatsResponse
+    /// One chat window; `pageToken` continues from a previous `next_link`.
+    func chats(limit: Int32, pageToken: String?) throws -> ChatsResponse
     func messages(chatID: String, limit: Int32, pageToken: String?) throws -> MessagesResponse
     func send(chatID: String, text: String) throws -> SendResponse
     func teams() throws -> TeamsResponse
     /// Add (`remove: false`) or remove one emoji reaction on a message.
     func react(chatID: String, messageID: String, emoji: String, remove: Bool) throws -> SendResponse
     // MARK: - Read-only extras (mcp-tools lane: 6 new READ tools)
-    /// Message search, one window (Graph /search/query).
-    func searchMessages(query: String, limit: Int32) throws -> SearchResponse
+    /// Message search window starting at `from` (Graph /search/query).
+    func searchMessages(query: String, limit: Int32, from: Int32) throws -> SearchResponse
     /// Activity feed rows, newest first; mentions-only keeps `.mention` rows.
     func activity(limit: Int32, mentionsOnly: Bool) throws -> [ActivityItem]
     /// Upcoming meetings (calendar agenda).
@@ -68,8 +69,11 @@ public struct CatchUpSummary: Sendable, Equatable {
 public struct LiveTeamsClient: TeamsClient {
     public init() {}
 
-    public func chats(limit: Int32) throws -> ChatsResponse {
-        try RustCore.chats(limit: limit)
+    public func chats(limit: Int32, pageToken: String?) throws -> ChatsResponse {
+        if let tok = pageToken {
+            return try RustCore.chats(limit: limit, pageLink: tok)
+        }
+        return try RustCore.chats(limit: limit)
     }
 
     public func messages(chatID: String, limit: Int32, pageToken: String?) throws -> MessagesResponse {
@@ -96,8 +100,8 @@ public struct LiveTeamsClient: TeamsClient {
         try RustCore.teams()
     }
 
-    public func searchMessages(query: String, limit: Int32) throws -> SearchResponse {
-        try RustCore.search(query: query, size: limit)
+    public func searchMessages(query: String, limit: Int32, from: Int32) throws -> SearchResponse {
+        try RustCore.search(query: query, from: from, size: limit)
     }
 
     public func activity(limit: Int32, mentionsOnly: Bool) throws -> [ActivityItem] {
@@ -159,6 +163,8 @@ public final class MockTeamsClient: TeamsClient, @unchecked Sendable {
     public private(set) var seenMentionsOnly: [Bool] = []
     public private(set) var seenFileQueries: [(query: String?, chatID: String?)] = []
     public private(set) var seenPresenceIDs: [String?] = []
+    public private(set) var seenChatPageTokens: [String?] = []
+    public private(set) var seenSearchFrom: [Int32] = []
 
     public init(
         chats: ChatsResponse = DemoData.chatsResponse(),
@@ -182,10 +188,15 @@ public final class MockTeamsClient: TeamsClient, @unchecked Sendable {
         self.teamsResponse = teams
     }
 
-    public func chats(limit: Int32) throws -> ChatsResponse {
+    public func chats(limit: Int32, pageToken: String?) throws -> ChatsResponse {
         if let f = failure { throw f }
         seenLimits.append(limit)
-        return ChatsResponse(ok: true, chats: Array(chatsResponse.chats.prefix(Int(limit))))
+        seenChatPageTokens.append(pageToken)
+        // Single canned window (mirrors the fixture): request tokens are
+        // recorded, the fixture's own next_link passes through like live.
+        return ChatsResponse(
+            ok: true, chats: Array(chatsResponse.chats.prefix(Int(limit))),
+            next_link: chatsResponse.next_link)
     }
 
     public func messages(chatID: String, limit: Int32, pageToken: String?) throws -> MessagesResponse {
@@ -203,7 +214,7 @@ public final class MockTeamsClient: TeamsClient, @unchecked Sendable {
     public func send(chatID: String, text: String) throws -> SendResponse {
         if let f = failure { throw f }
         sent.append((chatID: chatID, text: text))
-        return SendResponse(ok: true, chat_id: chatID)
+        return SendResponse(ok: true, chat_id: chatID, id: "srv-\(chatID)-\(sent.count)")
     }
 
     public private(set) var reacted: [(chatID: String, messageID: String, emoji: String, remove: Bool)] = []
@@ -241,15 +252,20 @@ public final class MockTeamsClient: TeamsClient, @unchecked Sendable {
         ]
     }
 
-    public func searchMessages(query: String, limit: Int32) throws -> SearchResponse {
+    public func searchMessages(query: String, limit: Int32, from: Int32) throws -> SearchResponse {
         if let f = failure { throw f }
         seenSearchQueries.append(query)
         seenLimits.append(limit)
+        seenSearchFrom.append(from)
         let full = DemoData.messageSearchResponse(for: query)
+        let start = min(Int(from), full.hits.count)
+        let page = Array(full.hits.dropFirst(start).prefix(Int(limit)))
+        let end = start + page.count
+        let more = end < full.hits.count
         return SearchResponse(
-            ok: true, query: query, from: 0, size: full.hits.count,
-            total: full.hits.count, more: false, next_from: nil,
-            hits: Array(full.hits.prefix(Int(limit))))
+            ok: true, query: query, from: Int(from), size: full.hits.count,
+            total: full.hits.count, more: more, next_from: more ? end : nil,
+            hits: page)
     }
 
     public func activity(limit: Int32, mentionsOnly: Bool) throws -> [ActivityItem] {
@@ -291,7 +307,12 @@ public final class MockTeamsClient: TeamsClient, @unchecked Sendable {
     public func userPresence(id: String) throws -> UserPresenceResponse {
         if let f = failure { throw f }
         seenPresenceIDs.append(id)
-        if let p = DemoData.peerPresence()[id] { return p }
+        // Live takes user ids, so the mock looks up by user id too — never
+        // by the chat-keyed fixture map.
+        let byUserID = Dictionary(
+            DemoData.peerPresence().values.map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first })
+        if let p = byUserID[id] { return p }
         throw CoreCallError.failed("unknown user_id: \(id)")
     }
 

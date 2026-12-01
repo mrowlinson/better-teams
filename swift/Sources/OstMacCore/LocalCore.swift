@@ -45,7 +45,9 @@ public enum CoreLocal {
         return try decodeOrThrow(ProfileResponse.self, from: json)
     }
 
-    static func activeProfileID(defaults: UserDefaults = .standard) -> String {
+    /// Active account profile id for tool binding (MCP `initialize` reports
+    /// it as `account_id` so callers know whose account tools act as).
+    public static func activeProfileID(defaults: UserDefaults = .standard) -> String {
         TomlConfig.normalize(defaults.string(forKey: AccountStore.activeKey) ?? "")
     }
 

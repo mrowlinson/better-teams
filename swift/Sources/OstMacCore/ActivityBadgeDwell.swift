@@ -37,6 +37,12 @@ public final class ActivityBadgeDwell {
     }
 
     /// Real timer: a main-actor Task sleeping the delay.
+    /// NOTE (review-abi2): `Scheduler` itself is non-`Sendable` (it
+    /// carries a `@MainActor` fire closure), so this stays main-actor
+    /// isolated: `nonisolated` is rejected and the reference from the
+    /// `init` default arg warns (Swift 6 only). Safe at runtime — it is
+    /// an immutable `let`. Making `Scheduler` fully `Sendable` is a
+    /// feature-lane redesign, not this lane.
     public static let taskScheduler: Scheduler = { delay, fire in
         let task = Task { @MainActor in
             try? await Task.sleep(for: .seconds(delay))

@@ -19,7 +19,9 @@ public final class AvPanelModel: ObservableObject {
     public var scanTimeout: TimeInterval = 10
     /// Device enumeration entry point (default: cpal via FFI).
     /// Injected by tests (`--av-scan-stuck` forces a hang for shots).
-    public var deviceRunner: () throws -> AudioDevices = {
+    /// `@Sendable`: `refreshDevices` transfers it into `@Sendable`
+    /// detached work, so anything it captures must be Sendable too.
+    public var deviceRunner: @Sendable () throws -> AudioDevices = {
         try RustCore.audioDevices()
     }
     /// Monotonic scan id: late completions from a superseded scan drop.
@@ -96,8 +98,10 @@ public final class AvPanelModel: ObservableObject {
     }
 
     /// Off-main runner: `work` runs detached, `apply` publishes on-main.
+    /// `apply` is `@Sendable @MainActor` so hopping it into the
+    /// detached `@Sendable` closure is race-free.
     private func run<T: Sendable>(
-        _ apply: @escaping @MainActor (Result<T, Error>) -> Void,
+        _ apply: @escaping @Sendable @MainActor (Result<T, Error>) -> Void,
         work: @escaping @Sendable () throws -> T
     ) {
         Task.blocking(priority: .userInitiated) {

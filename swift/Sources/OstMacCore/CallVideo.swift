@@ -105,11 +105,14 @@ public extension RustCore {
     @discardableResult
     static func videoSubscribe(_ msis: [UInt32]) throws -> VideoSubscribeResult {
         let json = "[" + msis.map(String.init).joined(separator: ",") + "]"
-        return try json.withCString { try call(ostmac_video_subscribe($0), as: VideoSubscribeResult.self) }
+        return try json.withCheckedCString { try call(ostmac_video_subscribe($0), as: VideoSubscribeResult.self) }
     }
 
     /// Drain the newest access unit of one source (same contract as
-    /// `videoPollIncoming`).
+    /// `videoPollIncoming`). Exact outputs: 1 = AU present (`out` adopted,
+    /// freed with the reported length exactly once); 0 = none (`out` NULL,
+    /// length 0); anything else throws. An allocated pointer on a
+    /// non-adopted branch is released, never leaked or adopted.
     internal static func videoPollSource(_ source: UInt32) throws -> IncomingPoll {
         var out: UnsafeMutablePointer<UInt8>?
         var outLen = 0
@@ -117,11 +120,15 @@ public extension RustCore {
         let rc = ostmac_video_poll_source_bytes(source, &out, &outLen, &dropped)
         guard rc >= 0 else { throw CoreCallError.failed("source poll failed") }
         guard rc == 1, let ptr = out, outLen > 0 else {
+            // Defensive: the contract promises NULL on absence, but never
+            // adopt-or-leak — release anything handed back, exactly once.
+            ostmac_bytes_free(out, outLen)
             return IncomingPoll(ok: true, au: nil, dropped: Int(dropped))
         }
+        let count = outLen
         let payload = Data(
-            bytesNoCopy: ptr, count: outLen,
-            deallocator: .custom({ _, _ in ostmac_bytes_free(ptr, outLen) }))
+            bytesNoCopy: ptr, count: count,
+            deallocator: .custom({ _, _ in ostmac_bytes_free(ptr, count) }))
         guard let nals = NalFraming.decode(payload) else {
             throw CoreCallError.failed("source framing corrupt")
         }

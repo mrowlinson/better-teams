@@ -40,18 +40,18 @@ environment are needed.
 
 | Tool | Args | Effect |
 |---|---|---|
-| `list-chats` | `limit?` (1–100, default 20) | Recent chats (1:1 + group) |
+| `list-chats` | `limit?` (1–100, default 20), `page_token?` | Recent chats (1:1 + group); `next_link` present when the core has more |
 | `list-messages` | `chat_id`, `limit?` (default 50), `page_token?` | History for a chat or channel; `page_token` pages back |
-| `send-message` | `chat_id`, `text` | Post one text message |
+| `send-message` | `chat_id`, `text`, `idempotency_key?` | Post one text message; reply carries the server message id; repeats with the same key replay the first answer |
 | `react-message` | `chat_id`, `message_id`, `emoji` (👍❤️😂😮😢😠), `remove?` | Add/remove one emoji reaction |
 | `list-teams` | — | Joined teams with channels |
 | `list-channels` | `team_id?` | Channels (all, or one team); ids work in `list-messages` / `send-message` |
-| `search-messages` | `query`, `limit?` (default 25) | Search message text; sender, timestamp, preview per hit |
+| `search-messages` | `query`, `limit?` (default 25), `from?` (default 0) | Search message text; sender, timestamp, preview per hit; `from`/`next_from` page windows |
 | `list-activity` | `limit?` (default 20), `mentions_only?` | Activity feed; `mentions_only:true` keeps @-mentions |
 | `list-agenda` | `limit?` (default 20) | Upcoming meetings with start, organizer, join link |
-| `list-files` | `query?`, `chat_id?`, `limit?` (default 25) | `query` searches OneDrive, `chat_id` lists shared files, neither = recents |
-| `get-presence` | `user_id?` | Own presence by default, or one other user's |
-| `catch-up` | `limit?` (default 10) | Per-chat recent counts with newest sender/preview/time |
+| `list-files` | `query?`, `chat_id?`, `limit?` (default 25), `include_download_url?` | `query` searches OneDrive, `chat_id` lists shared files, neither = recents; the preauthenticated `download_url` is omitted unless opted in |
+| `get-presence` | `user_id?` | Own presence by default, or one other user's (a user id, not a chat id) |
+| `catch-up` | `limit?` (default 10) | Sampled recent counts (not unread, not time-filtered) with newest sender/preview/time |
 
 Tool results carry the payload as a JSON text block. Core failures
 (unsigned, network) return `isError: true` with the message; malformed
@@ -67,9 +67,11 @@ unsigned and the assistant should say so instead of retrying.
 ## Protocol notes
 
 - One JSON-RPC 2.0 message per line; responses on stdout, logs on stderr.
-- Methods: `initialize` (echoes the client's `protocolVersion`),
-  `tools/list`, `tools/call`, `ping`. `notifications/*` are accepted and
-  never answered. Batch (array) requests are rejected.
+- Methods: `initialize` (negotiates `protocolVersion`: echoes yours
+  when supported, else the server default; required before `tools/call`),
+  `tools/list`, `tools/call`, `ping`. `notifications/*` without an id are
+  never answered; with an id they are rejected. Batch (array) requests are
+  rejected. Request ids must be strings or integers, never null.
 - Manual probe:
 
 ```sh

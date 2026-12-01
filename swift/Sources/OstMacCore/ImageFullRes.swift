@@ -6,6 +6,7 @@
 // cache independently). While loading, the thumbnail stays on screen
 // behind a progress pill; on failure the thumbnail stays up with an
 // error row + Retry (the viewer is still useful offline).
+import Foundation
 
 /// Pure full-res URL derivation (testable without actors or views).
 public enum ImageFullRes {

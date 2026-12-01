@@ -111,7 +111,8 @@ public final class MeetingCaptureStore: ObservableObject {
     @Published public private(set) var saving = false
 
     /// Why the live path is disabled (missing `OnlineMeetings.ReadWrite`).
-    public static let liveDisabledReason =
+    /// `nonisolated`: immutable constant, safe from any context.
+    public nonisolated static let liveDisabledReason =
         "Teams didn’t allow Better Teams to change recording options (access denied). " +
         "The meeting organizer can change them in Teams."
 

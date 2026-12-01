@@ -29,6 +29,7 @@
 //                   ownerMRI: mri, openChatID: openChatID, chatName: name)
 //
 // Threading: @MainActor (ObservableObject for the feed + center).
+import Combine
 import Foundation
 
 /// Feed item kind. Raw values persist in UserDefaults JSON.

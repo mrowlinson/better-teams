@@ -34,18 +34,33 @@ public enum FileDrop {
         providers: [NSItemProvider],
         deliver: @escaping ([String]) -> Void
     ) {
-        var paths: [String?] = Array(repeating: nil, count: providers.count)
+        // Provider callbacks run concurrently: slot writes go through
+        // one locked box (concurrent `Array` subscript stores race, and
+        // capturing a mutated `var` in the notify closure is a Swift 6
+        // error). `notify` runs after all `leave()`s, so the final read
+        // sees every write.
+        final class SlotBox: @unchecked Sendable {
+            let lock = NSLock()
+            var paths: [String?]
+            init(count: Int) { paths = Array(repeating: nil, count: count) }
+        }
+        let box = SlotBox(count: providers.count)
         let group = DispatchGroup()
         for (index, provider) in providers.enumerated() {
             group.enter()
             provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) {
                 item, _ in
                 defer { group.leave() }
-                paths[index] = Self.path(from: item)
+                let path = Self.path(from: item)
+                box.lock.lock()
+                box.paths[index] = path
+                box.lock.unlock()
             }
         }
         group.notify(queue: .main) {
-            deliver(paths.compactMap { $0 })
+            box.lock.lock()
+            defer { box.lock.unlock() }
+            deliver(box.paths.compactMap { $0 })
         }
     }
 

@@ -11,6 +11,7 @@
 //
 // Counters live in Diagnostics only (DiagnosticsFormat.preloadLine);
 // chats never show counts, and the chat list is untouched.
+import Combine
 import Foundation
 
 /// Pure prefetch-window decisions (testable without actors or views).
