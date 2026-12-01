@@ -428,24 +428,22 @@ public final class MeetingChatStore: ObservableObject {
 
     /// Digest-verify + legacy-migration read from an explicit dir
     /// (test seam: production passes the account namespace). The digest
-    /// file's in-payload id must match the requested thread, and rows
-    /// come back in the D9 stored form. Behind it: the D9 envelope
-    /// without an id (transitional), then legacy strip-named wire
-    /// arrays, which upgrade to the digest form on the next persist.
+    /// file must decode as the id-verified D9 snapshot and its in-payload
+    /// id must match the requested thread — anything else at the digest
+    /// name (foreign ids, bare wire arrays) reads as empty. Behind it:
+    /// legacy strip-named files (del3 wrote D9 envelopes, older builds
+    /// bare wire arrays) — both load via ChatSnapshot and upgrade to the
+    /// digest form on the next persist.
     nonisolated static func loadFromDirectory(_ dir: URL, threadID: String) -> [ChatMessage] {
         let digestURL = dir.appendingPathComponent(fileName(for: threadID))
-        if let data = try? Data(contentsOf: digestURL) {
-            if let snap = try? JSONDecoder().decode(MeetingThreadSnapshot.self, from: data),
-               snap.threadID == threadID {
-                return snap.messages.map(\.message)
-            }
-            if let messages = try? ChatSnapshot.decode(data) {
-                return messages
-            }
+        if let data = try? Data(contentsOf: digestURL),
+           let snap = try? JSONDecoder().decode(MeetingThreadSnapshot.self, from: data),
+           snap.threadID == threadID {
+            return snap.messages.map(\.message)
         }
         let legacyURL = dir.appendingPathComponent(legacyFileName(for: threadID))
         guard let data = try? Data(contentsOf: legacyURL),
-              let messages = try? JSONDecoder().decode([ChatMessage].self, from: data)
+              let messages = try? ChatSnapshot.decode(data)
         else { return [] }
         return messages
     }

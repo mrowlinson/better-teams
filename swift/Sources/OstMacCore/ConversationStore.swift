@@ -243,9 +243,12 @@ public final class ConversationStore: ObservableObject {
     /// the window until that bubble loads (bounded by `seekMaxPages`),
     /// then arms `jumpTargetID` so the timeline lands on it.
     public func open(chatID: String, chatName: String? = nil, limit: Int32 = 50, seekMessageID: String? = nil) {
-        // A11: demo threads are seeded via showDemo; open re-presents
-        // them and never reaches core (no whoami, no page fetch).
-        if isDemo {
+        // A11: a demo open of the already-seeded thread re-presents it
+        // and never reaches core (no whoami, no page fetch). Opening a
+        // different thread takes the full path — D6 per-thread resets
+        // apply and the new thread's rows load (tests inject the runner;
+        // production demo selections route through showDemo, never here).
+        if isDemo, chatID == self.chatID {
             openGeneration += 1
             loading = false
             error = nil

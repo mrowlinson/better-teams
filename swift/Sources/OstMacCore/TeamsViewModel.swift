@@ -324,15 +324,20 @@ public final class TeamsViewModel: ObservableObject {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         createError = nil
+        // P2-B12: a stale create must not file A's channel into B's tree.
+        let gen = accountGeneration
+        let account = owningAccountID
         let creator = creator
         do {
             let created = try await Task.blocking {
                 try creator(teamID, trimmed, description)
             }.value
+            guard gen == accountGeneration, account == owningAccountID else { return }
             guard let idx = teams.firstIndex(where: { $0.teamId == teamID }) else { return }
             let row = teams[idx]
             teams[idx] = row.withChannels(row.channels + [created.channel])
         } catch {
+            guard gen == accountGeneration, account == owningAccountID else { return }
             createError = Self.message(for: error)
         }
     }
@@ -346,16 +351,21 @@ public final class TeamsViewModel: ObservableObject {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         createError = nil
+        // P2-B12: a stale create must not file A's channel into B's tree.
+        let gen = accountGeneration
+        let account = owningAccountID
         let creator = typedCreator
         let membershipType = membershipType
         do {
             let created = try await Task.blocking {
                 try creator(teamID, trimmed, description, membershipType)
             }.value
+            guard gen == accountGeneration, account == owningAccountID else { return }
             guard let idx = teams.firstIndex(where: { $0.teamId == teamID }) else { return }
             let row = teams[idx]
             teams[idx] = row.withChannels(row.channels + [created.channel])
         } catch {
+            guard gen == accountGeneration, account == owningAccountID else { return }
             createError = Self.message(for: error)
         }
     }
@@ -446,17 +456,22 @@ public final class TeamsViewModel: ObservableObject {
         guard !teamCreating else { return }
         teamCreateError = nil
         teamCreating = true
+        // P2-B12: a stale create must not append A's team to B's list.
+        let gen = accountGeneration
+        let account = owningAccountID
         let teamCreator = teamCreator
         do {
             let created = try await Task.blocking {
                 try teamCreator(trimmed, description)
             }.value
             teamCreating = false
+            guard gen == accountGeneration, account == owningAccountID else { return }
             teamsCreated += 1
             teams.append(created.team)
             if state == .empty { state = .loaded }
         } catch {
             teamCreating = false
+            guard gen == accountGeneration, account == owningAccountID else { return }
             teamCreateError = Self.message(for: error)
         }
     }
@@ -572,6 +587,9 @@ public final class TeamsViewModel: ObservableObject {
         for id in ask {
             guard gen == accountGeneration, account == owningAccountID else { return }
             let owns = try? await Task.blocking(priority: .utility) { try check(id) }.value
+            // P2-B12: re-verify after the await — a pre-switch owner
+            // answer must never mark the new account's teams.
+            guard gen == accountGeneration, account == owningAccountID else { return }
             if owns == true {
                 ownedTeamIDs.insert(id); notOwnedTeamIDs.remove(id)
             } else if owns == false {
@@ -579,11 +597,15 @@ public final class TeamsViewModel: ObservableObject {
             } else {
                 ownedTeamIDs.remove(id); notOwnedTeamIDs.remove(id)
             }
-            if let settings = try? await Task.blocking(priority: .utility, operation: { try fetch(id) }).value,
-               memberSettings[id] != settings {
-                memberSettings[id] = settings
+            if let settings = try? await Task.blocking(priority: .utility, operation: { try fetch(id) }).value {
+                guard gen == accountGeneration, account == owningAccountID else { return }
+                if memberSettings[id] != settings {
+                    memberSettings[id] = settings
+                }
             }
         }
+        // P2-B12: a stale pass must not reorder the new account's rows.
+        guard gen == accountGeneration, account == owningAccountID else { return }
         let rows = arranged(teams)
         if rows != teams {
             teams = rows
@@ -675,6 +697,9 @@ public final class TeamsViewModel: ObservableObject {
         guard posts != nil || replies != nil else { return false }
         moderation[key] = next
         actionError = nil
+        // P2-B12: stale completions touch nothing.
+        let gen = accountGeneration
+        let account = owningAccountID
         pendingWrites += 1
         teamsMutationEpoch &+= 1
         defer { pendingWrites -= 1 }
@@ -683,8 +708,10 @@ public final class TeamsViewModel: ObservableObject {
             try await Task.blocking {
                 try updater(teamID, channelID, posts?.rawValue, replies?.rawValue)
             }.value
+            guard gen == accountGeneration, account == owningAccountID else { return false }
             return true
         } catch {
+            guard gen == accountGeneration, account == owningAccountID else { return false }
             if let before { moderation[key] = before } else { moderation.removeValue(forKey: key) }
             actionError = Self.message(for: error)
             return false
@@ -718,15 +745,20 @@ public final class TeamsViewModel: ObservableObject {
         let before = visibility[teamID]
         visibility[teamID] = makePrivate ? .private : .public
         actionError = nil
+        // P2-B12: stale completions touch nothing.
+        let gen = accountGeneration
+        let account = owningAccountID
         pendingWrites += 1
         teamsMutationEpoch &+= 1
         defer { pendingWrites -= 1 }
         let updater = visibilityUpdater
         do {
             let got = try await Task.blocking { try updater(teamID, makePrivate) }.value
+            guard gen == accountGeneration, account == owningAccountID else { return false }
             visibility[teamID] = got.privacy
             return true
         } catch {
+            guard gen == accountGeneration, account == owningAccountID else { return false }
             if let before { visibility[teamID] = before } else { visibility.removeValue(forKey: teamID) }
             actionError = Self.message(for: error)
             return false
@@ -765,15 +797,21 @@ public final class TeamsViewModel: ObservableObject {
             isArchived: row.isArchived)
         teams[ti] = optimistic
         actionError = nil
+        // P2-B12: post-suspension work applies only while this account
+        // still owns the tree; a stale completion touches nothing.
+        let gen = accountGeneration
+        let account = owningAccountID
         pendingWrites += 1
         teamsMutationEpoch &+= 1
         defer { pendingWrites -= 1 }
         let updater = teamUpdater
         do {
             try await Task.blocking { try updater(teamID, wantName, wantDesc) }.value
+            guard gen == accountGeneration, account == owningAccountID else { return false }
             snapshots?.save(teams, key: Self.snapshotKey)
             return true
         } catch {
+            guard gen == accountGeneration, account == owningAccountID else { return false }
             // Per-entity restore: only this team rolls back, and only
             // when no concurrent edit has since touched it (a newer
             // optimistic value wins over the failed one).
@@ -799,14 +837,19 @@ public final class TeamsViewModel: ObservableObject {
               teams.contains(where: { $0.teamId == teamID })
         else { return false }
         actionError = nil
+        // P2-B12: a stale photo result must not set B's error state.
+        let gen = accountGeneration
+        let account = owningAccountID
         pendingWrites += 1
         teamsMutationEpoch &+= 1
         defer { pendingWrites -= 1 }
         let setter = teamPhotoSetter
         do {
             try await Task.blocking { try setter(teamID, base64) }.value
+            guard gen == accountGeneration, account == owningAccountID else { return false }
             return true
         } catch {
+            guard gen == accountGeneration, account == owningAccountID else { return false }
             actionError = Self.message(for: error)
             return false
         }
@@ -833,21 +876,30 @@ public final class TeamsViewModel: ObservableObject {
             return false
         }
         guard let ti = teams.firstIndex(where: { $0.teamId == teamID }) else { return false }
-        let before = teams
         let row = teams[ti]
-        teams[ti] = TeamItem(teamId: row.teamId, name: row.name, channels: row.channels,
-                             description: row.description, isArchived: archived)
+        let optimistic = TeamItem(teamId: row.teamId, name: row.name, channels: row.channels,
+                                 description: row.description, isArchived: archived)
+        teams[ti] = optimistic
         actionError = nil
+        // P2-B12: stale completions touch nothing; failures restore
+        // only this team, and only while it still holds our value.
+        let gen = accountGeneration
+        let account = owningAccountID
         pendingWrites += 1
         teamsMutationEpoch &+= 1
         defer { pendingWrites -= 1 }
         let runner = archived ? teamArchiver : teamUnarchiver
         do {
             try await Task.blocking { try runner(teamID) }.value
+            guard gen == accountGeneration, account == owningAccountID else { return false }
             snapshots?.save(teams, key: Self.snapshotKey)
             return true
         } catch {
-            teams = before
+            guard gen == accountGeneration, account == owningAccountID else { return false }
+            if let i = teams.firstIndex(where: { $0.teamId == teamID }),
+               teams[i] == optimistic {
+                teams[i] = row
+            }
             actionError = Self.message(for: error)
             return false
         }
@@ -863,17 +915,24 @@ public final class TeamsViewModel: ObservableObject {
             return false
         }
         guard let ti = teams.firstIndex(where: { $0.teamId == teamID }) else { return false }
-        let before = teams
-        let gone = Set(teams[ti].channels.map(\.channelId))
+        let row = teams[ti]
+        let at = ti
+        let gone = Set(row.channels.map(\.channelId))
         teams.remove(at: ti)
         if teams.isEmpty { state = .empty }
         actionError = nil
+        // P2-B12: stale completions touch nothing; a failure reinserts
+        // only the removed team (never a whole-tree snapshot that could
+        // resurrect A's rows on B's screen).
+        let gen = accountGeneration
+        let account = owningAccountID
         pendingWrites += 1
         teamsMutationEpoch &+= 1
         defer { pendingWrites -= 1 }
         let deleter = teamDeleter
         do {
             try await Task.blocking { try deleter(teamID) }.value
+            guard gen == accountGeneration, account == owningAccountID else { return false }
             deletedChannelIDs.formUnion(gone)
             ownedTeamIDs.remove(teamID)
             notOwnedTeamIDs.remove(teamID)
@@ -882,7 +941,10 @@ public final class TeamsViewModel: ObservableObject {
             snapshots?.save(teams, key: Self.snapshotKey)
             return true
         } catch {
-            teams = before
+            guard gen == accountGeneration, account == owningAccountID else { return false }
+            if !teams.contains(where: { $0.teamId == teamID }) {
+                teams.insert(row, at: min(at, teams.count))
+            }
             state = .loaded
             actionError = Self.message(for: error)
             return false
@@ -932,15 +994,20 @@ public final class TeamsViewModel: ObservableObject {
         teams[ti] = optimistic
         deletedChannelIDs.insert(channelID)
         actionError = nil
+        // P2-B12: stale completions touch nothing.
+        let gen = accountGeneration
+        let account = owningAccountID
         pendingWrites += 1
         teamsMutationEpoch &+= 1
         defer { pendingWrites -= 1 }
         let deleter = channelDeleter
         do {
             try await Task.blocking { try deleter(teamID, channelID) }.value
+            guard gen == accountGeneration, account == owningAccountID else { return false }
             snapshots?.save(teams, key: Self.snapshotKey)
             return true
         } catch {
+            guard gen == accountGeneration, account == owningAccountID else { return false }
             // Per-entity restore: only this team rolls back, and only
             // when it still holds our optimistic value. The deleted
             // marker is lifted only while the channel is actually back
@@ -974,26 +1041,38 @@ public final class TeamsViewModel: ObservableObject {
               let ti = teams.firstIndex(where: { $0.teamId == teamID }),
               let ci = teams[ti].channels.firstIndex(where: { $0.channelId == channelID })
         else { return false }
-        let before = teams
         let old = teams[ti].channels[ci]
         var channels = teams[ti].channels
-        channels[ci] = TeamChannel(
+        let optimisticChannel = TeamChannel(
             channelId: old.channelId, name: wantName ?? old.name,
             description: wantDesc.map { $0.isEmpty ? nil : $0 } ?? old.description,
             membershipType: old.membershipType, webUrl: old.webUrl, email: old.email,
             isArchived: old.isArchived)
+        channels[ci] = optimisticChannel
         teams[ti] = teams[ti].withChannels(channels)
         actionError = nil
+        // P2-B12: stale completions touch nothing; failures restore
+        // only this channel, and only while it still holds our value.
+        let gen = accountGeneration
+        let account = owningAccountID
         pendingWrites += 1
         teamsMutationEpoch &+= 1
         defer { pendingWrites -= 1 }
         let updater = channelUpdater
         do {
             try await Task.blocking { try updater(teamID, channelID, wantName, wantDesc) }.value
+            guard gen == accountGeneration, account == owningAccountID else { return false }
             snapshots?.save(teams, key: Self.snapshotKey)
             return true
         } catch {
-            teams = before
+            guard gen == accountGeneration, account == owningAccountID else { return false }
+            if let nti = teams.firstIndex(where: { $0.teamId == teamID }),
+               let nci = teams[nti].channels.firstIndex(where: { $0.channelId == channelID }),
+               teams[nti].channels[nci] == optimisticChannel {
+                var restored = teams[nti].channels
+                restored[nci] = old
+                teams[nti] = teams[nti].withChannels(restored)
+            }
             actionError = Self.message(for: error)
             return false
         }
@@ -1022,26 +1101,38 @@ public final class TeamsViewModel: ObservableObject {
         guard let ti = teams.firstIndex(where: { $0.teamId == teamID }),
               let ci = teams[ti].channels.firstIndex(where: { $0.channelId == channelID })
         else { return false }
-        let before = teams
         let old = teams[ti].channels[ci]
         var channels = teams[ti].channels
-        channels[ci] = TeamChannel(
+        let optimisticChannel = TeamChannel(
             channelId: old.channelId, name: old.name,
             description: old.description,
             membershipType: old.membershipType, webUrl: old.webUrl, email: old.email,
             isArchived: archived)
+        channels[ci] = optimisticChannel
         teams[ti] = teams[ti].withChannels(channels)
         actionError = nil
+        // P2-B12: stale completions touch nothing; failures restore
+        // only this channel, and only while it still holds our value.
+        let gen = accountGeneration
+        let account = owningAccountID
         pendingWrites += 1
         teamsMutationEpoch &+= 1
         defer { pendingWrites -= 1 }
         let runner = archived ? channelArchiver : channelUnarchiver
         do {
             try await Task.blocking { try runner(teamID, channelID) }.value
+            guard gen == accountGeneration, account == owningAccountID else { return false }
             snapshots?.save(teams, key: Self.snapshotKey)
             return true
         } catch {
-            teams = before
+            guard gen == accountGeneration, account == owningAccountID else { return false }
+            if let nti = teams.firstIndex(where: { $0.teamId == teamID }),
+               let nci = teams[nti].channels.firstIndex(where: { $0.channelId == channelID }),
+               teams[nti].channels[nci] == optimisticChannel {
+                var restored = teams[nti].channels
+                restored[nci] = old
+                teams[nti] = teams[nti].withChannels(restored)
+            }
             actionError = Self.message(for: error)
             return false
         }
@@ -1052,23 +1143,33 @@ public final class TeamsViewModel: ObservableObject {
     @discardableResult
     public func leaveTeam(teamID: String) async -> Bool {
         guard let ti = teams.firstIndex(where: { $0.teamId == teamID }) else { return false }
-        let before = teams
-        let gone = Set(teams[ti].channels.map(\.channelId))
+        let row = teams[ti]
+        let at = ti
+        let gone = Set(row.channels.map(\.channelId))
         teams.remove(at: ti)
         if teams.isEmpty { state = .empty }
         actionError = nil
+        // P2-B12: stale completions touch nothing; a failure reinserts
+        // only the left team (never a whole-tree snapshot that could
+        // resurrect A's rows on B's screen).
+        let gen = accountGeneration
+        let account = owningAccountID
         pendingWrites += 1
         teamsMutationEpoch &+= 1
         defer { pendingWrites -= 1 }
         let leaver = teamLeaver
         do {
             try await Task.blocking { try leaver(teamID) }.value
+            guard gen == accountGeneration, account == owningAccountID else { return false }
             deletedChannelIDs.formUnion(gone)
             ownedTeamIDs.remove(teamID)
             snapshots?.save(teams, key: Self.snapshotKey)
             return true
         } catch {
-            teams = before
+            guard gen == accountGeneration, account == owningAccountID else { return false }
+            if !teams.contains(where: { $0.teamId == teamID }) {
+                teams.insert(row, at: min(at, teams.count))
+            }
             state = .loaded
             actionError = Self.message(for: error)
             return false

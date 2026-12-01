@@ -118,31 +118,11 @@ public enum H264Encode {
         let sps = Data(bytes: spsPtr, count: spsSize)
         let pps = Data(bytes: ppsPtr, count: ppsSize)
 
-        // Slice NALs: AVCC block is [u32be len + NAL]*.
-        guard let block = CMSampleBufferGetDataBuffer(sample) else {
-            throw H264EncodeError.noOutput
-        }
-        var total = 0
-        var dataPtr: UnsafeMutablePointer<Int8>?
-        status = CMBlockBufferGetDataPointer(
-            block, atOffset: 0, lengthAtOffsetOut: nil,
-            totalLengthOut: &total, dataPointerOut: &dataPtr)
-        guard status == noErr, let dataPtr, total > 4 else {
-            throw H264EncodeError.noOutput
-        }
-        var slices: [Data] = []
-        var off = 0
-        let raw = UnsafeRawPointer(dataPtr)
-        while off + 4 <= total {
-            var be: UInt32 = 0 // memcpy: off is not 4-aligned after NALs
-            memcpy(&be, raw + off, 4)
-            let len = Int(UInt32(bigEndian: be))
-            off += 4
-            guard len > 0, off + len <= total else { break }
-            slices.append(Data(bytes: raw + off, count: len))
-            off += len
-        }
-        guard !slices.isEmpty else { throw H264EncodeError.noOutput }
+        // Slice NALs: one shared AVCC parser (H264AVCC) — copies the
+        // block (segmented buffers are not contiguous), reads the NAL
+        // header length from the format description, and rejects
+        // partial units instead of returning them as success.
+        let slices = try H264AVCC.sliceNALs(from: sample)
         return (sps, pps, slices)
     }
 }

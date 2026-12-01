@@ -209,4 +209,51 @@ final class AvTests: XCTestCase {
         XCTAssertThrowsError(try H264Decode.decode(nals: [Data([0x67]), Data([0x68])]))
         XCTAssertThrowsError(try H264Decode.decode(nals: []))
     }
+
+    // MARK: - AVCC slice parser (P2-B11: shared, strict)
+
+    private func avcc(_ parts: [UInt8]) -> Data { Data(parts) }
+
+    func testAVCCParsesValidUnits() throws {
+        // [len=2 "AB"][len=3 "CDE"] with a 4-byte header.
+        let bytes = avcc([0, 0, 0, 2, 0x41, 0x42, 0, 0, 0, 3, 0x43, 0x44, 0x45])
+        let slices = try H264AVCC.sliceNALs(fromAVCC: bytes, nalHeaderLength: 4)
+        XCTAssertEqual(slices, [Data([0x41, 0x42]), Data([0x43, 0x44, 0x45])])
+    }
+
+    func testAVCCSupportsShortHeaders() throws {
+        // 2-byte header: [len=2 "AB"]; 1-byte header: [len=1 "Z"].
+        XCTAssertEqual(
+            try H264AVCC.sliceNALs(fromAVCC: avcc([0, 2, 0x41, 0x42]), nalHeaderLength: 2),
+            [Data([0x41, 0x42])])
+        XCTAssertEqual(
+            try H264AVCC.sliceNALs(fromAVCC: avcc([1, 0x5A]), nalHeaderLength: 1),
+            [Data([0x5A])])
+    }
+
+    func testAVCCRejectsOverlongLength() {
+        // First NAL valid, second header claims 9 bytes with 2 present:
+        // the old parser broke out and returned the first slice as success.
+        let bytes = avcc([0, 0, 0, 2, 0x41, 0x42, 0, 0, 0, 9, 0x43, 0x44])
+        XCTAssertThrowsError(try H264AVCC.sliceNALs(fromAVCC: bytes, nalHeaderLength: 4))
+    }
+
+    func testAVCCRejectsTrailingBytes() {
+        // One valid NAL plus a dangling byte: not a whole access unit.
+        let bytes = avcc([0, 0, 0, 2, 0x41, 0x42, 0xFF])
+        XCTAssertThrowsError(try H264AVCC.sliceNALs(fromAVCC: bytes, nalHeaderLength: 4))
+    }
+
+    func testAVCCRejectsZeroLengthAndEmpty() {
+        XCTAssertThrowsError(
+            try H264AVCC.sliceNALs(fromAVCC: avcc([0, 0, 0, 0]), nalHeaderLength: 4))
+        XCTAssertThrowsError(
+            try H264AVCC.sliceNALs(fromAVCC: Data(), nalHeaderLength: 4))
+    }
+
+    func testAVCCRejectsBadHeaderLength() {
+        let bytes = avcc([0, 0, 0, 2, 0x41, 0x42])
+        XCTAssertThrowsError(try H264AVCC.sliceNALs(fromAVCC: bytes, nalHeaderLength: 3))
+        XCTAssertThrowsError(try H264AVCC.sliceNALs(fromAVCC: bytes, nalHeaderLength: 0))
+    }
 }

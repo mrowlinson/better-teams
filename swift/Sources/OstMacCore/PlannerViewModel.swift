@@ -766,15 +766,23 @@ extension PlannerViewModel {
             return
         }
         guard let fetcher = depthDetailsFetcher else { return }
+        // P2-B12: a pre-switch details read must not publish into the
+        // new account's dictionaries (or its error state).
+        let gen = accountGeneration
+        let account = owningAccountID
         Task.blocking { [weak self] in
             do {
                 let response = try fetcher(taskID)
                 await MainActor.run { [weak self] in
-                    self?.detailsByTask[taskID] = response.details
+                    guard let self, gen == self.accountGeneration,
+                          account == self.owningAccountID else { return }
+                    self.detailsByTask[taskID] = response.details
                 }
             } catch {
                 await MainActor.run { [weak self] in
-                    self?.boardError = Self.message(for: error)
+                    guard let self, gen == self.accountGeneration,
+                          account == self.owningAccountID else { return }
+                    self.boardError = Self.message(for: error)
                 }
             }
         }
@@ -792,10 +800,15 @@ extension PlannerViewModel {
     /// the stale rows, never an error state).
     private func refreshDetails(taskID: String) {
         guard let fetcher = depthDetailsFetcher else { return }
+        // P2-B12: see loadDetails — stale refreshes publish nothing.
+        let gen = accountGeneration
+        let account = owningAccountID
         Task.blocking { [weak self] in
             guard let response = try? fetcher(taskID) else { return }
             await MainActor.run { [weak self] in
-                self?.detailsByTask[taskID] = response.details
+                guard let self, gen == self.accountGeneration,
+                      account == self.owningAccountID else { return }
+                self.detailsByTask[taskID] = response.details
             }
         }
     }
@@ -938,15 +951,23 @@ extension PlannerViewModel {
             return
         }
         let thread = task.threadID
+        // P2-B12: a pre-switch comment read must not publish into the
+        // new account's threads (or its error state).
+        let gen = accountGeneration
+        let account = owningAccountID
         Task.blocking { [weak self] in
             do {
                 let response = try fetcher(team, thread)
                 await MainActor.run { [weak self] in
-                    self?.commentsByThread[thread] = response.posts
+                    guard let self, gen == self.accountGeneration,
+                          account == self.owningAccountID else { return }
+                    self.commentsByThread[thread] = response.posts
                 }
             } catch {
                 await MainActor.run { [weak self] in
-                    self?.boardError = Self.message(for: error)
+                    guard let self, gen == self.accountGeneration,
+                          account == self.owningAccountID else { return }
+                    self.boardError = Self.message(for: error)
                 }
             }
         }
@@ -970,16 +991,24 @@ extension PlannerViewModel {
         guard let poster = depthCommentFetcher,
               let reader = depthCommentsFetcher else { return }
         boardError = nil
+        // P2-B12: the post and its follow-up re-read both land only
+        // while this account still owns the board.
+        let gen = accountGeneration
+        let account = owningAccountID
         Task.blocking { [weak self] in
             do {
                 try poster(team, task.threadID, trimmed)
                 let response = try reader(team, task.threadID)
                 await MainActor.run { [weak self] in
-                    self?.commentsByThread[task.threadID] = response.posts
+                    guard let self, gen == self.accountGeneration,
+                          account == self.owningAccountID else { return }
+                    self.commentsByThread[task.threadID] = response.posts
                 }
             } catch {
                 await MainActor.run { [weak self] in
-                    self?.boardError = Self.message(for: error)
+                    guard let self, gen == self.accountGeneration,
+                          account == self.owningAccountID else { return }
+                    self.boardError = Self.message(for: error)
                 }
             }
         }

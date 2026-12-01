@@ -155,6 +155,15 @@ public final class TranscriptsViewModel: ObservableObject {
         searchError = nil
         lastQuery = ""
         selectedID = nil
+        // P2-B12: the account change ends the selection's lifecycle —
+        // drop its turns, title, content state and extraction (close
+        // parity). A prior transcript must never stay visible on B.
+        content = .idle
+        cues = []
+        contentTitle = nil
+        actionItems.reset()
+        actionError = nil
+        savedPath = nil
         state = .loading
     }
 
