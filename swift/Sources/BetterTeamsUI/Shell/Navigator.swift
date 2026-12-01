@@ -330,6 +330,18 @@ public final class Navigator {
         applyAll()
     }
 
+    /// B01 verified account transition: load the new account's persisted
+    /// navigation (or a fresh default), clear transient search state, and
+    /// re-drive panes/toolbar/title. Called after `model.switchToAccount`,
+    /// so providers resolve fresh under the new account.
+    func switchToAccount(_ id: String) {
+        if let saved = Self.loadPersisted(id) {
+            restore(saved)
+        } else {
+            restore(NavigationState())
+        }
+    }
+
     /// Re-drives the current selection's loads (after startup).
     func resyncSelection() {
         model.provider(nav.section).selectionDidChange(nav.selection(in: nav.section), model)

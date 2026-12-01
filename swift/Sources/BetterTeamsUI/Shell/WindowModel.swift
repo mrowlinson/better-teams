@@ -16,8 +16,9 @@ public enum ConnectionState: Sendable, Equatable {
 public final class WindowModel {
     @ObservationIgnored public let graph: any AccountGraph
     /// Persistence namespace ("demo" in demo mode, so demo state never
-    /// reaches a live account's keys).
-    @ObservationIgnored public let accountKey: String
+    /// reaches a live account's keys). Rebound on verified account
+    /// transition (B01); never edited directly.
+    @ObservationIgnored public private(set) var accountKey: String
     @ObservationIgnored public let options: LaunchOptions
     @ObservationIgnored public let frameHost: FrameHost
     public let nav = NavigationModel()
@@ -58,6 +59,22 @@ public final class WindowModel {
         if !options.evidence {
             frameHost.library.onCatalogPinned = { [weak self] ids in self?.seedCatalogPins(ids) }
         }
+    }
+
+    /// B01 verified account transition: rebind the window's account-bound
+    /// composition to `id` — persistence namespace, rail, web host
+    /// (cookies/broker/hosted identity evicted), cached pane providers,
+    /// and search. The shell re-drives navigation (`Navigator`) and
+    /// re-subscribes to the rebuilt stores after this returns.
+    public func switchToAccount(_ id: String) {
+        accountKey = id
+        providers = [:]
+        rail.resetForAccount(id)
+        frameHost.resetForAccount(id)
+        if !options.evidence {
+            frameHost.library.onCatalogPinned = { [weak self] ids in self?.seedCatalogPins(ids) }
+        }
+        search.setQuery("", scope: .all)
     }
 
     /// First catalog for this account: pin the apps Teams has on its app

@@ -7,6 +7,16 @@ import Combine
 import Foundation
 import UserNotifications
 
+public extension Notification.Name {
+    /// Posted by `AppState.resetStoresForAccount` after the per-account
+    /// stores are rebuilt at a verified transition (switch, add, removal
+    /// fallthrough, cold-launch restore). The shell rebinds its
+    /// account-bound window composition (accountKey, rail, FrameHost,
+    /// nav, subscriptions) on receipt. `userInfo["accountID"]` names the
+    /// rebuilt account.
+    static let accountStoresDidReset = Notification.Name("OstMac.accountStoresDidReset")
+}
+
 /// f1-composer: one off-screen quick send (the open-target path goes
 /// through ConversationStore instead, so its bubble/errors surface
 /// there). Demo records locally; live failures land here (no toast —
@@ -1802,6 +1812,13 @@ public final class AppState: ObservableObject {
         GraphPhotoFetcher.invalidateAll()
         photos.resetForAccount(profile: id)
         teamsFrame.resetForAccount(id)
+        // B01: verified transition — the window composition (accountKey,
+        // rail, FrameHost, nav, subscriptions) rebinds on receipt, after
+        // the domain stores above are rebuilt. Covers switch, add,
+        // removal fallthrough, and the cold-launch restore path.
+        NotificationCenter.default.post(
+            name: .accountStoresDidReset, object: self,
+            userInfo: ["accountID": id])
         Task {
             await RichMediaCache.shared.resetForAccount(id)
             await LinkPreviewCache.shared.resetForAccount()
@@ -2727,6 +2744,8 @@ public final class AppState: ObservableObject {
         let blocked = isDemo
             ? BlockedStore(defaults: nil)
             : BlockedStore(key: BlockedStore.key(for: record.id))
+        let userPins = UserPinStore(
+            defaults: storageDefaults, key: UserPinStore.key(for: record.id))
         let chats = ChatListViewModel(
             fetcher: { [id = record.id] in
                 try RustCore.chats(limit: $0, profile: id)
@@ -2734,6 +2753,7 @@ public final class AppState: ObservableObject {
             pageFetcher: { [id = record.id] in
                 try RustCore.chats(limit: 50, profile: id, pageLink: $0)
             },
+            pins: userPins,
             blocked: blocked,
             folders: FolderStore(accountID: record.id))
         let graph = AccountWindowGraph(

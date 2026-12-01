@@ -322,6 +322,43 @@ public final class ShellWindowController: NSWindowController, NSWindowDelegate, 
         NotificationCenter.default.publisher(for: .showSignIn)
             .sink { [weak self] _ in self?.presentSignInSheet() }
             .store(in: &cancellables)
+        // B01 verified account transition (switch, add, removal
+        // fallthrough, cold-launch rebuild): the domain stores were just
+        // replaced, so rebind the window composition and re-subscribe.
+        // Posted synchronously from `resetStoresForAccount`; the payload
+        // names the rebuilt account. Re-registered on every rebind
+        // (cancellables are replaced below).
+        NotificationCenter.default.publisher(for: .accountStoresDidReset)
+            .compactMap { $0.userInfo?["accountID"] as? String }
+            .sink { [weak self] id in self?.rebindAccount(id) }
+            .store(in: &cancellables)
+    }
+
+    /// B01 verified account transition: rebind the window's account-bound
+    /// composition (namespace, rail, web host, nav, providers) and
+    /// re-subscribe to the rebuilt stores. Runs for every verified
+    /// reset, including the cold-launch same-account rebuild (store
+    /// instances are replaced even when the key is unchanged).
+    private func rebindAccount(_ id: String) {
+        guard !model.options.demo else { return }
+        guard id == model.app?.accounts.activeID || id == model.accountKey else {
+            // Stale or foreign reset (a side window's flip-flop never
+            // posts this; guard anyway) — never rebind to it.
+            return
+        }
+        model.switchToAccount(id)
+        navigator.switchToAccount(id)
+        if let window {
+            window.setFrameAutosaveName("main.\(id)")
+            split.setAutosaveName("main.\(id)")
+        }
+        // The chats/unread instances observed above were replaced by the
+        // reset: drop every subscription and re-observe the new ones
+        // (this also re-registers the reset observer itself).
+        cancellables = Set<AnyCancellable>()
+        observeStores()
+        navigator.resyncSelection()
+        navigator.refreshToolbar()
     }
 
     /// Activity badge dwell (owner 09-30): viewing Activity (selected,

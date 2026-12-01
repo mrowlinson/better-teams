@@ -34,11 +34,33 @@ final class DockBadge {
     init(model: WindowModel, tile: NSDockTile?) {
         self.model = model
         self.tile = tile
+        subscribe()
+        // B01 verified account transition: providers are rebuilt.
+        NotificationCenter.default.publisher(for: .accountStoresDidReset)
+            .sink { [weak self] _ in self?.rebind() }
+            .store(in: &subs)
+        refresh()
+    }
+
+    private func subscribe() {
+        guard let model else { return }
         let sources = Self.sections.flatMap { model.provider($0).badgeChanges(model) }
             + [AppSettings.shared.changes]
         for s in sources {
             s.sink { [weak self] in self?.queueRefresh() }.store(in: &subs)
         }
+    }
+
+    /// B01: the pane providers were rebuilt by the reset — re-subscribe
+    /// to the new account's badge publishers (and keep the reset
+    /// observer itself).
+    private func rebind() {
+        guard model != nil else { return }
+        subs = Set<AnyCancellable>()
+        subscribe()
+        NotificationCenter.default.publisher(for: .accountStoresDidReset)
+            .sink { [weak self] _ in self?.rebind() }
+            .store(in: &subs)
         refresh()
     }
 

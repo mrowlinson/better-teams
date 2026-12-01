@@ -19,8 +19,29 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         self.shell = shell
         super.init()
         guard !shell.model.options.evidence else { return }
+        subscribe()
+        // B01 verified account transition: the unread store is replaced.
+        NotificationCenter.default.publisher(for: .accountStoresDidReset)
+            .sink { [weak self] _ in self?.rebind() }
+            .store(in: &subs)
+        sync()
+    }
+
+    private func subscribe() {
+        guard let shell else { return }
         AppSettings.shared.changes.sink { [weak self] in self?.queueSync() }.store(in: &subs)
         shell.model.graph.unread.objectWillChange.sink { [weak self] _ in self?.queueSync() }.store(in: &subs)
+    }
+
+    /// B01: the unread store was replaced by the reset — re-subscribe to
+    /// the new account's store (and keep the reset observer itself).
+    private func rebind() {
+        guard let shell, !shell.model.options.evidence else { return }
+        subs = Set<AnyCancellable>()
+        subscribe()
+        NotificationCenter.default.publisher(for: .accountStoresDidReset)
+            .sink { [weak self] _ in self?.rebind() }
+            .store(in: &subs)
         sync()
     }
 

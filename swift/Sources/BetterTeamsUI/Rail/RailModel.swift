@@ -55,20 +55,34 @@ public final class RailModel {
     /// At most one transient (unpinned, opened from the Library) app.
     public private(set) var transient: RailEntry?
 
-    @ObservationIgnored private let accountKey: String
+    @ObservationIgnored private var accountKey: String
     @ObservationIgnored private let persist: Bool
 
     public init(accountKey: String, persist: Bool) {
         self.accountKey = accountKey
         self.persist = persist
-        if persist, let data = UserDefaults.standard.data(forKey: Self.key(accountKey)),
-           let list = try? JSONDecoder().decode([RailEntry].self, from: data)
-        {
-            // Pins saved from the retired Apps-list channel tabs: kept
-            // when they open natively, else dropped (ChannelTabPins).
-            pinned = ChannelTabPins.apply(list, account: accountKey, defaults: .standard)
-            if pinned != list { save() }
-        }
+        loadPersisted()
+    }
+
+    /// B01 account switch (verified transition): drop the old account's
+    /// pins/transient and load the new account's persisted rail in place
+    /// (object identity preserved, so views keep observing).
+    public func resetForAccount(_ id: String) {
+        accountKey = id
+        pinned = []
+        transient = nil
+        loadPersisted()
+    }
+
+    private func loadPersisted() {
+        guard persist,
+              let data = UserDefaults.standard.data(forKey: Self.key(accountKey)),
+              let list = try? JSONDecoder().decode([RailEntry].self, from: data)
+        else { return }
+        // Pins saved from the retired Apps-list channel tabs: kept
+        // when they open natively, else dropped (ChannelTabPins).
+        pinned = ChannelTabPins.apply(list, account: accountKey, defaults: .standard)
+        if pinned != list { save() }
     }
 
     private static func key(_ account: String) -> String { "bt.rail.\(account)" }

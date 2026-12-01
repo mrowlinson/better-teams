@@ -40,9 +40,17 @@ final class AccountWindowController: NSWindowController, NSWindowDelegate {
     /// The open window for an account, if any (tests, evidence).
     static func window(for accountID: String) -> NSWindow? { open[accountID]?.window }
 
+    /// The window's own model, bound to its AccountWindowGraph (never the
+    /// launching window's model): conversation services, save/pin targets,
+    /// composer, and identity all resolve to this window's account.
+    private let sideModel: WindowModel
+    private var sheets: SheetPresenter?
+
     private init(model m: WindowModel, app: AppState, graph: AccountWindowGraph) {
         self.app = app
         accountID = graph.account.id
+        let side = WindowModel(graph: graph, accountKey: graph.account.id, options: m.options)
+        sideModel = side
         let size = NSSize(width: 900, height: 640)
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable],
@@ -53,13 +61,16 @@ final class AccountWindowController: NSWindowController, NSWindowDelegate {
         window.contentMinSize = NSSize(width: 640, height: 360)
         window.isRestorable = false
         window.tabbingMode = .disallowed
-        let host = Hosting.controller(AccountWindowView(graph: graph), role: .pane, model: m)
+        let host = Hosting.controller(AccountWindowView(graph: graph), role: .pane, model: side)
         host.view.frame = NSRect(origin: .zero, size: size)
         window.contentViewController = host
         window.setContentSize(size)
         window.setFrameAutosaveName(Self.autosaveName)
         super.init(window: window)
         window.delegate = self
+        let presenter = SheetPresenter(model: side) { [weak window] in window?.contentViewController }
+        sheets = presenter
+        side.presenter = presenter
     }
 
     @available(*, unavailable)

@@ -85,6 +85,16 @@ final class SharePointSessions {
         session = URLSession(configuration: config)
     }
 
+    /// B01 account switch: drop the old account's per-host sign-in state
+    /// and cancel in-flight sign-ins (they target the old account's
+    /// broker/store, passed per call).
+    func reset() {
+        for t in inFlight.values { t.cancel() }
+        inFlight = [:]
+        tried = [:]
+        outcomes = [:]
+    }
+
     /// Hosts not tried within `lifetime`.
     func stale(_ hosts: [String], now: Date = Date()) -> [String] {
         hosts.filter { h in tried[h].map { now.timeIntervalSince($0) >= Self.lifetime } ?? true }

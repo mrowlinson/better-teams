@@ -52,22 +52,31 @@ public final class AccountWindowGraph: ObservableObject {
 
     private var cancellables = Set<AnyCancellable>()
 
-    /// `chats`/`pins`/`saved` default to live per-account instances;
-    /// tests inject stubs. `runner` defaults direct (active-profile
-    /// graphs); the App injects its flip-flop for every window graph.
+    /// `chats`/`pins`/`saved` default to live per-account instances
+    /// (the default list carries an account-specific `UserPinStore`;
+    /// pass `userPins` to inject one); tests inject stubs. `runner`
+    /// defaults direct (active-profile graphs); the App injects its
+    /// flip-flop for every window graph.
     public init(
         account: AccountRecord,
         chats: ChatListViewModel? = nil,
         runner: (any AccountCoreRunner)? = nil,
         pins: PinnedMessageStore? = nil,
-        saved: SavedMessageStore? = nil
+        saved: SavedMessageStore? = nil,
+        userPins: UserPinStore? = nil
     ) {
         self.account = account
-        self.chats = chats ?? ChatListViewModel(
-            fetcher: { try RustCore.chats(limit: $0, profile: account.id) },
-            pageFetcher: { try RustCore.chats(limit: 50, profile: account.id, pageLink: $0) },
-            blocked: BlockedStore(key: BlockedStore.key(for: account.id)),
-            folders: FolderStore(accountID: account.id))
+        if let chats {
+            self.chats = chats
+        } else {
+            let pinStore = userPins ?? UserPinStore(key: UserPinStore.key(for: account.id))
+            self.chats = ChatListViewModel(
+                fetcher: { try RustCore.chats(limit: $0, profile: account.id) },
+                pageFetcher: { try RustCore.chats(limit: 50, profile: account.id, pageLink: $0) },
+                pins: pinStore,
+                blocked: BlockedStore(key: BlockedStore.key(for: account.id)),
+                folders: FolderStore(accountID: account.id))
+        }
         self.unread = UnreadStore(dock: NullDockBadge())
         self.pins = pins ?? PinnedMessageStore(
             key: PinnedMessages.key(for: account.id))

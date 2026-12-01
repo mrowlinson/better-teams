@@ -358,10 +358,11 @@ extension FramePage: WKDownloadDelegate {
 
 @MainActor
 public final class FrameHost {
-    public let accountKey: String
+    public private(set) var accountKey: String
     /// The Apps library (§7.2); loaded at window creation so pinned web
-    /// apps have their names before the rail first draws.
-    let library: AppsLibrary
+    /// apps have their names before the rail first draws. Rebuilt on
+    /// account switch (B01), bound to the new account.
+    var library: AppsLibrary
     /// The window this host serves (title refresh, popups, connection).
     weak var window: WindowModel?
     private var pages: [String: FramePage] = [:]
@@ -441,6 +442,57 @@ public final class FrameHost {
         // Ready before the first pane opens (APPEFF R5).
         if !demo { PaneContentRules.prepare() }
         Self.liveHosts.add(self)
+    }
+
+    /// B01 account switch (verified transition): evict every hosted page,
+    /// drop the old account's token broker, website data store, library,
+    /// hosted-app identity, site/realm caches, and SharePoint sign-ins,
+    /// then bind the new account. Object identity is preserved (views
+    /// hold `model.frameHost`); the shell re-drives panes after this.
+    public func resetForAccount(_ id: String) {
+        for p in pages.values { evict(p, keepState: false) }
+        pages = [:]
+        if let popup {
+            popup.stopLoading()
+            popup.removeFromSuperview()
+            self.popup = nil
+        }
+        ssoWaiting = nil
+        for c in hostChecks.values { c.cancel() }
+        hostChecks = [:]
+        for c in blankChecks.values { c.cancel() }
+        blankChecks = [:]
+        for t in siteTasks.values { t.cancel() }
+        siteTasks = [:]
+        sites = TeamsAppSites()
+        sitesDone = []
+        realmAsked = false
+        signInHosts = []
+        spSessions.reset()
+        hosted = [:]
+        launches = [:]
+        jsHosts = [:]
+        failures = [:]
+        identityCache = nil
+        if findKey != nil { endFind() }
+        idleTimer?.invalidate()
+        idleTimer = nil
+        pauseTimer?.invalidate()
+        pauseTimer = nil
+        backgroundPaused = false
+        accountKey = id
+        library = AppsLibrary(accountKey: id)
+        broker = isDemo ? DemoTokenBroker() : CoreTokenBroker(profile: id)
+        if let storeOverride {
+            dataStore = storeOverride
+        } else if isDemo {
+            dataStore = .nonPersistent()
+        } else {
+            let store = WKWebsiteDataStore(forIdentifier: Self.storeUUID(id))
+            WebSessionKeeper.watch(store)
+            dataStore = store
+        }
+        if !isDemo { PaneContentRules.prepare() }
     }
 
     /// Every window's host, weakly held: a Settings ▸ Apps change applies
