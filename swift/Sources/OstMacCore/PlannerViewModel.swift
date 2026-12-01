@@ -434,7 +434,9 @@ public final class PlannerViewModel: ObservableObject {
     }
 
     /// Add a task to one bucket of the selected plan. Empty titles and
-    /// unknown buckets are ignored.
+    /// unknown buckets are ignored. The plan is captured at the call
+    /// (C12): a board switch mid-write must not append the created task
+    /// to whichever board is now visible.
     public func add(bucketID: String, title: String) {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
@@ -456,7 +458,8 @@ public final class PlannerViewModel: ObservableObject {
             do {
                 let created = try fetcher(planID, bucketID, trimmed)
                 await MainActor.run { [weak self] in
-                    self?.tasks.append(created.task)
+                    guard let self, self.selectedPlanID == planID else { return }
+                    self.tasks.append(created.task)
                 }
             } catch {
                 await MainActor.run { [weak self] in
@@ -548,7 +551,9 @@ public final class PlannerViewModel: ObservableObject {
     }
 
     /// Roster of the shown plan's team (best effort: a failure keeps
-    /// the fallback names, never an error state). Once per team.
+    /// the fallback names, never an error state). Once per team. User
+    /// ids only (C12): a roster row without one is dropped, never given
+    /// its membership row id — that id must not name an assignee.
     private func loadMembers(planID: String) {
         guard let fetcher = membersFetcher,
               let teamID = teamID(containing: planID) ?? selectedTeamID,
@@ -564,8 +569,9 @@ public final class PlannerViewModel: ObservableObject {
                   teamID == membersTeamID,
                   gen == accountGeneration, account == owningAccountID
             else { return }
-            members = resp.members.map {
-                PlannerMember(id: $0.userId.flatMap { $0.isEmpty ? nil : $0 } ?? $0.id, name: $0.displayName)
+            members = resp.members.compactMap { row in
+                guard let id = row.userId, !id.isEmpty else { return nil }
+                return PlannerMember(id: id, name: row.displayName)
             }
         }
     }
@@ -704,11 +710,14 @@ extension PlannerViewModel {
         if localEdits { return } // demo names come from fixtures
         guard let fetcher = depthRenameFetcher else { return }
         boardError = nil
+        // Captured at the call (C12): the result files under this team
+        // even if the selection moved while the rename ran.
+        let owningTeam = teamID(containing: planID) ?? selectedTeamID
         Task.blocking { [weak self] in
             do {
                 let result = try fetcher(planID, clean)
                 await MainActor.run { [weak self] in
-                    self?.adoptPlanResult(result.plan)
+                    self?.adoptPlanResult(result.plan, teamID: owningTeam)
                 }
             } catch {
                 await MainActor.run { [weak self] in
@@ -719,8 +728,11 @@ extension PlannerViewModel {
     }
 
     /// Adopt a created/renamed plan into the plans-by-team list.
-    func adoptPlanResult(_ plan: PlannerPlan) {
-        guard let team = teamID(containing: plan.planId) ?? selectedTeamID else { return }
+    /// `teamID` is the captured owner (C12): a newly created plan is not
+    /// in any list yet, so falling back to the *current* selection would
+    /// file it under whichever team the user has since selected.
+    func adoptPlanResult(_ plan: PlannerPlan, teamID capturedTeam: String? = nil) {
+        guard let team = capturedTeam ?? teamID(containing: plan.planId) ?? selectedTeamID else { return }
         var list = plansByTeam[team] ?? []
         if let i = list.firstIndex(where: { $0.planId == plan.planId }) {
             list[i] = plan
@@ -1005,16 +1017,21 @@ extension PlannerViewModel {
     }
 
     /// Create one plan under a team, with a first bucket, then show it.
+    /// Team/plan identity is captured at the call (C12): the result is
+    /// filed under the captured team and the bucket lands only on the
+    /// created plan's own board, never whichever board is now visible.
     public func createPlan(teamID: String, title: String) {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         if localEdits {
             let plan = PlannerPlan(planId: "demo-plan-local-\(UUID().uuidString)", title: trimmed)
             demoLedger?.recordPlan(plan, teamID: teamID)
-            adoptPlanResult(plan)
+            adoptPlanResult(plan, teamID: teamID)
             selectedTeamID = teamID
             plans = plansByTeam[teamID] ?? []
+            let alreadyShowing = selectedPlanID == plan.planId
             selectPlan(planID: plan.planId)
+            if alreadyShowing { refreshBoard() }
             return
         }
         guard let planFetcher = depthCreatePlanFetcher else { return }
@@ -1023,14 +1040,19 @@ extension PlannerViewModel {
         Task.blocking { [weak self] in
             do {
                 let result = try planFetcher(teamID, trimmed)
-                if let bucket = try? bucketFetcher?(result.plan.planId, "To do") {
-                    await MainActor.run { [weak self] in
-                        self?.buckets.append(bucket.bucket)
-                    }
-                }
+                let bucket = try? bucketFetcher?(result.plan.planId, "To do")
                 await MainActor.run { [weak self] in
-                    self?.adoptPlanResult(result.plan)
-                    self?.show(planID: result.plan.planId)
+                    guard let self else { return }
+                    self.adoptPlanResult(result.plan, teamID: teamID)
+                    if let bucket, self.selectedPlanID == result.plan.planId {
+                        self.buckets.append(bucket.bucket)
+                    }
+                    // Adopt may have already selected the plan, in which
+                    // case `show` returns early: load its board explicitly
+                    // so the created plan never strands an empty board.
+                    let alreadyShowing = self.selectedPlanID == result.plan.planId
+                    self.show(planID: result.plan.planId)
+                    if alreadyShowing { self.refreshBoard() }
                 }
             } catch {
                 await MainActor.run { [weak self] in
@@ -1041,17 +1063,25 @@ extension PlannerViewModel {
     }
 
     /// Delete one plan (confirmation lives in the UI). Falls back to
-    /// the team's first remaining plan.
+    /// the owning team's first remaining plan. Clears the stale board
+    /// and loads the next one exactly once (C12): pre-setting
+    /// `selectedPlanID` first makes `show` return early and strands the
+    /// old tasks/buckets on screen.
     public func deletePlan(planID: String) {
         guard plansByTeam.values.contains(where: { $0.contains(where: { $0.planId == planID }) }) else { return }
+        // Captured before removal: the lookup below needs the plan still
+        // listed (C12: fall back to the OWNING team's first plan).
+        let owningTeam = teamID(containing: planID)
         if localEdits {
             for team in plansByTeam.keys {
                 plansByTeam[team]?.removeAll { $0.planId == planID }
             }
             plans.removeAll { $0.planId == planID }
+            boardCache.removeValue(forKey: planID)
+            boardOrder.removeAll { $0 == planID }
             demoLedger?.recordPlanDeleted(planID)
             if selectedPlanID == planID {
-                selectedPlanID = plans.first?.planId
+                adoptNextPlan(owningTeam: owningTeam)
             }
             return
         }
@@ -1066,10 +1096,10 @@ extension PlannerViewModel {
                         self.plansByTeam[team]?.removeAll { $0.planId == planID }
                     }
                     self.plans.removeAll { $0.planId == planID }
+                    self.boardCache.removeValue(forKey: planID)
+                    self.boardOrder.removeAll { $0 == planID }
                     if self.selectedPlanID == planID {
-                        let next = self.plans.first?.planId
-                        self.selectedPlanID = next
-                        if let next { self.show(planID: next) }
+                        self.adoptNextPlan(owningTeam: owningTeam)
                     }
                 }
             } catch {
@@ -1078,5 +1108,19 @@ extension PlannerViewModel {
                 }
             }
         }
+    }
+
+    /// After deleting the shown plan: clear its board, then show the
+    /// owning team's first remaining plan (nil clears the selection).
+    /// `selectedPlanID` is cleared — never pre-set — so `show` loads the
+    /// next board exactly once instead of returning early (C12).
+    private func adoptNextPlan(owningTeam: String?) {
+        let team = owningTeam ?? selectedTeamID
+        let next = team.flatMap { plansByTeam[$0]?.first?.planId }
+        buckets = []
+        tasks = []
+        requestedPlanID = nil
+        selectedPlanID = nil
+        if let next { show(planID: next) }
     }
 }

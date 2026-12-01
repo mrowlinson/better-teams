@@ -369,10 +369,11 @@ public enum TeamsAppService {
         }.value
     }
 
-    /// The signed-in account's joined teams, for hosted apps asking
-    /// TeamsJS getUserJoinedTeams (read-only; empty on failure).
-    public static func joinedTeams() async -> [TeamItem] {
-        await Task.blocking(priority: .utility) { (try? RustCore.teams().teams) ?? [] }.value
+    /// One account's joined teams, for hosted apps asking TeamsJS
+    /// getUserJoinedTeams (read-only). Throws on a failed read: callers
+    /// report that separately from a successful empty list.
+    public static func joinedTeams(profile: String?) async throws -> [TeamItem] {
+        try await Task.blocking(priority: .utility) { try RustCore.teams(profile: profile).teams }.value
     }
 
     /// REMOTE WRITE (tenant sees a new personal install). Confirm first.

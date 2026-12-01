@@ -111,13 +111,30 @@ public final class MentionStore: ObservableObject {
 
     /// Explicit history seam: flag `chatID` when any loaded message
     /// mines an owner mention. Blank ids and blank owners are no-ops
-    /// (no dock write).
+    /// (no dock write). Own messages never accrue (review-misc6: the
+    /// live path excluded them, the history path did not — self-mentions
+    /// notify nobody), matching the live parity rule below.
     public func noteThread(chatID: String, messages: [ChatMessage], ownName: String?) {
         guard !chatID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        guard messages.contains(where: { $0.mentionsOwner(ownName: ownName) }) else { return }
+        guard messages.contains(where: {
+            !Self.isOwnHistoryMessage($0, ownName: ownName)
+                && $0.mentionsOwner(ownName: ownName)
+        }) else { return }
         if mentionedIDs.insert(chatID).inserted {
             syncDock()
         }
+    }
+
+    /// History own-message check: the stamped `isOwn` flag, or a sender
+    /// matching the owner name (trimmed, case-insensitive, blank never
+    /// matches — the live name-backup parity).
+    nonisolated static func isOwnHistoryMessage(_ message: ChatMessage, ownName: String?) -> Bool {
+        if message.isOwn { return true }
+        guard let own = ownName?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !own.isEmpty
+        else { return false }
+        let sender = message.sender.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !sender.isEmpty && sender.caseInsensitiveCompare(own) == .orderedSame
     }
 
     /// Opening a chat clears its flag (mentions now visible).

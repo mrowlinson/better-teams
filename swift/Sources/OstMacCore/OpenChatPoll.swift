@@ -60,4 +60,38 @@ public final class OpenChatPoller {
         lastPoll = t
         return true
     }
+
+    /// Per-conversation poll slot: a loading main timeline must not
+    /// starve popped windows' polls, so each visible conversation
+    /// tracks its own last-poll/last-activity under its chat id.
+    private struct ChatSlot {
+        var lastPoll: Date?
+        var lastActivity: Date
+    }
+
+    private var slots: [String: ChatSlot] = [:]
+
+    /// Per-conversation activity (a popped window's arrival keeps its
+    /// own chat hot without heating the main window's cadence).
+    public func noteActivity(chatID: String, pollNow: Bool = false) {
+        let t = now()
+        var s = slots[chatID] ?? ChatSlot(lastPoll: nil, lastActivity: t)
+        s.lastActivity = t
+        if pollNow { s.lastPoll = nil }
+        slots[chatID] = s
+    }
+
+    /// Whether this conversation's poll is due now: its own cadence and
+    /// its own busy gate; marks fired when true. Never while its window
+    /// is hidden or its own load/poll is running.
+    public func shouldPoll(chatID: String, visible: Bool, busy: Bool) -> Bool {
+        guard visible, !busy else { return false }
+        let t = now()
+        var s = slots[chatID] ?? ChatSlot(lastPoll: nil, lastActivity: t)
+        let interval = policy.interval(sinceActivity: t.timeIntervalSince(s.lastActivity))
+        if let last = s.lastPoll, t.timeIntervalSince(last) < interval { return false }
+        s.lastPoll = t
+        slots[chatID] = s
+        return true
+    }
 }

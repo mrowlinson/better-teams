@@ -152,6 +152,17 @@ final class LeanStartupTests: XCTestCase {
         ])
     }
 
+    func testMenuBarUnreadRowsTolerateDuplicateChats() {
+        let chats = [
+            ChatItem(chatId: "a", name: "Ava"),
+            ChatItem(chatId: "a", name: "Stale"),
+        ]
+        // No trap; the repeat keeps the first name (deterministic).
+        let rows = MenuBarFormat.unreadRows(
+            chats: chats, counts: ["a": 2], overrides: [])
+        XCTAssertEqual(rows, [MenuBarUnreadRow(chatID: "a", name: "Ava", count: 2)])
+    }
+
     func testMenuBarUnreadRowsObeyLimit() {
         let chats = (0..<10).map { ChatItem(chatId: "c\($0)", name: "C\($0)") }
         let counts = Dictionary(

@@ -3,9 +3,11 @@
 // Teams lets owners always, and members only while the team's
 // memberSettings allow it (allowCreateUpdateChannels for edit,
 // allowDeleteChannels for delete). The General channel can never be
-// deleted. Anything unknown (a failed read) is allowed: Teams itself
-// decides and a refusal comes back as a plain message, so a failed read
-// never hides an action the user really has.
+// deleted or archived. Anything unknown (a failed read) is denied:
+// a refusal is safer than an action the user may not really have,
+// and Teams itself re-decides server-side anyway. Private/shared
+// channels are owner-only regardless of the team settings (team
+// member settings do not apply inside them).
 import Foundation
 
 /// One team's member permissions and General channel id. `nil` fields
@@ -52,9 +54,12 @@ public enum ChannelRights {
     public static let generalName = "General"
 
     /// Pure gate. `isOwner` nil = ownership unknown; `settings` nil =
-    /// member settings unknown.
+    /// member settings unknown. Unknown owner or unknown settings
+    /// deny (fail closed). `isPrivateOrShared` marks private/shared
+    /// channels, where only owners may act regardless of settings.
     public static func evaluate(
-        _ action: ChannelAction, isGeneral: Bool, isOwner: Bool?, settings: TeamMemberSettings?
+        _ action: ChannelAction, isGeneral: Bool, isOwner: Bool?, settings: TeamMemberSettings?,
+        isPrivateOrShared: Bool = false
     ) -> ChannelPermission {
         if action == .delete, isGeneral {
             return .denied("The General channel can't be deleted.")
@@ -62,21 +67,45 @@ public enum ChannelRights {
         if action == .archive, isGeneral {
             return .denied("The General channel can't be archived.")
         }
-        if isOwner == true { return .allowed }
-        guard isOwner == false else { return .allowed }
+        if isPrivateOrShared {
+            guard isOwner == true else { return .denied(privateSharedReason(action)) }
+            return .allowed
+        }
+        guard let isOwner else { return .denied(unknownReason(action)) }
+        if isOwner { return .allowed }
         switch action {
         case .delete:
-            if settings?.allowDeleteChannels == false {
+            guard settings?.allowDeleteChannels == true else {
                 return .denied("Only team owners can delete channels in this team.")
             }
         case .edit:
-            if settings?.allowCreateUpdateChannels == false {
+            guard settings?.allowCreateUpdateChannels == true else {
                 return .denied("Only team owners can edit channels in this team.")
             }
         case .archive:
             return .denied("Only team owners can archive channels in this team.")
         }
         return .allowed
+    }
+
+    /// Refusal for a non-owner (or unknown owner) on a private/shared
+    /// channel: only owners may act there.
+    public static func privateSharedReason(_ action: ChannelAction) -> String {
+        switch action {
+        case .delete: return "Only team owners can delete private or shared channels."
+        case .edit: return "Only team owners can edit private or shared channels."
+        case .archive: return "Only team owners can archive private or shared channels."
+        }
+    }
+
+    /// Refusal when ownership (or the settings it would consult) could
+    /// not be read: fail closed.
+    public static func unknownReason(_ action: ChannelAction) -> String {
+        switch action {
+        case .delete: return "Couldn't confirm team ownership, so this channel can't be deleted."
+        case .edit: return "Couldn't confirm team ownership, so this channel can't be edited."
+        case .archive: return "Couldn't confirm team ownership, so this channel can't be archived."
+        }
     }
 
     /// Whether `channel` is the team's General channel: the primary id

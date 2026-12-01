@@ -46,12 +46,15 @@ final class SharedFileLinkTests: XCTestCase {
         XCTAssertNotEqual(SharedFileLink.demoLink(for: "i1"), SharedFileLink.demoLink(for: "i2"))
     }
 
-    func testLinkForPrefersCacheOverRow() {
+    func testLinkForIgnoresUntypedRowURL() {
+        // The row's share_url carries no scope, so it must never satisfy
+        // a scoped ask (review-sec4 S11): only a cached link for that
+        // exact scope does.
         let store = SharedFilesStore()
         let bare = SharedFile(id: "i1", name: "f")
         XCTAssertNil(store.link(for: bare))
         let row = SharedFile(id: "i1", name: "f", share_url: "https://row/x")
-        XCTAssertEqual(store.link(for: row), "https://row/x")
+        XCTAssertNil(store.link(for: row))
     }
 
     func testShareLinkCachesCopiesAndRecopiesWithoutRefetch() async {
@@ -62,7 +65,7 @@ final class SharedFileLinkTests: XCTestCase {
             list: { _, _ in SharedFilesResponse(ok: true, chat_id: "19:x", files: [file]) },
             link: { _, _, _ in
                 calls.mutate { $0 += 1 }
-                return SharedFileLinkResponse(ok: true, link: "https://sp/share/ABC")
+                return SharedFileLinkResponse(ok: true, link: "https://sp/share/ABC", scope: "organization")
             },
             copyLink: { s in copied.mutate { $0.append(s) } }
         )

@@ -414,10 +414,10 @@ struct FilesInspector: View {
                     Spacer(minLength: 4)
                     if v.id != versions.versions.first?.id {
                         Button("Restore") { versions.restore(v) }
-                            .disabled(versions.restoringIDs.contains(v.id))
+                            .disabled(versions.isRestoring(v))
                     }
                     Button("Download") { versions.save(v) }
-                        .disabled(versions.savingIDs.contains(v.id))
+                        .disabled(versions.isSaving(v))
                 }
                 .buttonStyle(.borderless)
             }

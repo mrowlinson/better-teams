@@ -8,6 +8,12 @@
 import Foundation
 
 /// Palette search memory: recents + sticky scope + last query.
+///
+/// Scope classification (review-misc6): DEVICE-WIDE, not
+/// account-private. The default store reads the shared defaults suite,
+/// so one profile's recents surface in another. Account-private use
+/// needs per-account keys or a per-account suite (the injectable
+/// `defaults` + key parameters exist for exactly that).
 @MainActor
 public final class SearchRecentsStore: ObservableObject {
     /// Newest first. Published so the palette's recents section updates.
@@ -42,7 +48,11 @@ public final class SearchRecentsStore: ObservableObject {
         if let loaded = defaults?.stringArray(forKey: recentsKey) {
             recents = Array(loaded.prefix(Self.maxRecents))
         }
-        if let scope = defaults?.string(forKey: scopeKey), !scope.isEmpty {
+        // Restored scope is validated like a live one (review-misc6: a
+        // corrupt/foreign value used to stick itself as the chip).
+        if let scope = defaults?.string(forKey: scopeKey),
+           JumpPaletteScope(rawValue: scope) != nil
+        {
             lastScope = scope
         }
         lastQuery = defaults?.string(forKey: queryKey) ?? ""
@@ -64,7 +74,10 @@ public final class SearchRecentsStore: ObservableObject {
     }
 
     /// Demo seed (in-memory stores only): canned recents, newest first.
+    /// Refuses persistent stores (review-misc6): demo seeding wrote
+    /// canned queries into the live shared recents.
     public func seedDemo(_ queries: [String]) {
+        guard defaults == nil else { return }
         recents = Array(queries.prefix(Self.maxRecents))
     }
 

@@ -106,15 +106,19 @@ public struct CoreCopilotTransport: CopilotTransport {
     }
 
     public func start(prompt: String, conversationID: String?) throws -> String {
-        let arg: String
-        if let c = conversationID, !c.isEmpty {
-            let obj = ["prompt": prompt, "conversation_id": c]
-            arg = String(decoding: try JSONEncoder().encode(obj), as: UTF8.self)
-        } else {
-            arg = prompt
-        }
+        let arg = Self.startArgument(prompt: prompt, conversationID: conversationID)
         let r: CopilotTurnStart = try arg.withCString { try Self.decode(ostmac_copilot_chat_start($0)) }
         return r.turnID
+    }
+
+    /// Start-turn argument, ALWAYS a JSON object. A first prompt that
+    /// happens to be JSON must stay the prompt value, never become
+    /// control fields.
+    static func startArgument(prompt: String, conversationID: String?) -> String {
+        var obj: [String: String] = ["prompt": prompt]
+        if let c = conversationID, !c.isEmpty { obj["conversation_id"] = c }
+        let data = (try? JSONEncoder().encode(obj)) ?? Data(prompt.utf8)
+        return String(decoding: data, as: UTF8.self)
     }
 
     public func poll(turnID: String) throws -> CopilotPollPayload {

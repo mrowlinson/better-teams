@@ -30,17 +30,28 @@ enum ToneDsp {
 
     struct EchoResult {
         var detected: Bool
+        /// Best-offset delay. A periodic tone's correlation peak need not
+        /// uniquely identify delay (review-misc6): the response repeats
+        /// every period, so multiples of the period correlate equally —
+        /// read this as "a" delay consistent with the peak, not "the".
         var delayMs: Double
         var correlationPeak: Double
     }
 
     /// Matched-filter echo detect: slides a one-period reference sine
     /// over `received`, normalized cross-correlation, 0.3 threshold.
+    /// Invalid rate/frequency fails closed (review-misc6: the division
+    /// and `Int` conversion trap on zero/negative input).
     static func detectEcho(
         received: [Int16], toneFreq: Double, sampleRate: Double
     ) -> EchoResult {
+        guard toneFreq > 0, sampleRate > 0,
+              toneFreq.isFinite, sampleRate.isFinite
+        else {
+            return EchoResult(detected: false, delayMs: 0, correlationPeak: 0)
+        }
         let periodSamples = Int(sampleRate / toneFreq)
-        guard received.count >= periodSamples * 2 else {
+        guard periodSamples >= 1, received.count >= periodSamples * 2 else {
             return EchoResult(detected: false, delayMs: 0, correlationPeak: 0)
         }
         var reference: [Double] = []
@@ -52,8 +63,11 @@ enum ToneDsp {
         let refEnergy = reference.reduce(0.0) { $0 + $1 * $1 }
         var bestCorr = 0.0
         var bestOffset = 0
+        // Last valid offset is `received.count - periodSamples`
+        // (offset + period - 1 is the last readable index); the old
+        // `0 ..< maxOffset` dropped it (review-misc6 off-by-one).
         let maxOffset = received.count - periodSamples
-        for offset in 0 ..< maxOffset {
+        for offset in 0 ... maxOffset {
             var cross = 0.0
             var sigEnergy = 0.0
             for (i, r) in reference.enumerated() {

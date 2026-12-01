@@ -76,7 +76,12 @@ public struct CoreMeetingRecapTransport: MeetingRecapTransport {
         let r = try target.json.withCString {
             try RustCore.call(ostmac_meeting_recap_transcript($0), as: TranscriptResponse.self)
         }
-        guard r.found, let c = r.content, !c.isEmpty else { return nil }
+        // Absent is nil; found without content is a protocol error,
+        // never proof of "no transcript".
+        guard r.found else { return nil }
+        guard let c = r.content, !c.isEmpty else {
+            throw CoreCallError.failed("transcript: found without content")
+        }
         return Data(c.utf8)
     }
 

@@ -170,6 +170,73 @@ final class CopilotTests: XCTestCase {
         XCTAssertTrue(store.inputEnabled, "error keeps the input live")
     }
 
+    // MARK: - review-ai2 (I6): per-turn ownership, bounds, licence
+
+    /// Stop during a slow poll: the late result must not publish, and
+    /// the core turn must be stopped. The stop lands while the first
+    /// poll is still in flight (not before it starts, which would end
+    /// the turn with nothing to publish either way).
+    func testStopDropsLatePoll() async {
+        let t = SlowFirstCopilotTransport()
+        let store = CopilotStore(transport: t)
+        store.refreshLicense()
+        await Self.settle { store.inputEnabled }
+        store.send("hello")
+        XCTAssertEqual(store.state, .streaming)
+        await Self.settle { t.pollsStarted >= 1 }
+        store.stop()
+        XCTAssertEqual(store.state, .ready)
+        await Self.settle { t.stopCount >= 1 }
+        XCTAssertEqual(store.messages.count, 2)
+        XCTAssertEqual(store.messages[1].text, "", "late poll must not publish after stop")
+    }
+
+    /// A transport that always throws must end the turn, not poll forever.
+    func testPollErrorsEndTheTurn() async {
+        let store = CopilotStore(transport: AlwaysDownCopilotTransport())
+        store.refreshLicense()
+        await Self.settle { store.inputEnabled }
+        store.send("hello")
+        await Self.settle { store.state != .streaming }
+        if case .error(let m) = store.state {
+            XCTAssertTrue(m.contains("responding"), m)
+        } else {
+            XCTFail("expected bounded error, got \(store.state)")
+        }
+    }
+
+    /// Polls for a foreign turn carry no signal and must bound out too.
+    func testForeignTurnPollsEndTheTurn() async {
+        let store = CopilotStore(transport: ForeignTurnCopilotTransport())
+        store.refreshLicense()
+        await Self.settle { store.inputEnabled }
+        store.send("hello")
+        await Self.settle { store.state != .streaming }
+        if case .error(let m) = store.state {
+            XCTAssertTrue(m.contains("responding"), m)
+        } else {
+            XCTFail("expected bounded error, got \(store.state)")
+        }
+    }
+
+    /// Licence revoked mid-turn: the finished turn keeps the result but
+    /// must not re-enable the input.
+    func testCompletedTurnKeepsUnlicensedDisabled() async {
+        let t = FlipCopilotTransport()
+        let store = CopilotStore(transport: t)
+        store.refreshLicense()
+        await Self.settle { store.inputEnabled }
+        store.send("hello")
+        await Self.settle { t.pollsStarted >= 1 }
+        t.licensed = false
+        store.refreshLicense()
+        await Self.settle { store.state == .disabled("no seat") }
+        await Self.settle { t.pollsStarted >= 2 }
+        await Self.settle { store.messages.last?.text == "Final" }
+        XCTAssertEqual(store.state, .disabled("no seat"))
+        XCTAssertFalse(store.inputEnabled)
+    }
+
     func testNewChatClears() async {
         let store = CopilotStore(transport: StubCopilotTransport(
             licensePayload: CopilotLicensePayload(status: "COPILOT_LICENSE", licensed: true,
@@ -233,4 +300,150 @@ final class Locked: @unchecked Sendable {
         value += 1
         return out
     }
+}
+
+/// Locked bool + counter for the review-ai2 turn-ownership stubs.
+final class Gate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var polls = 0
+    private var stops = 0
+    var flag = false
+
+    func pollStarted() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        polls += 1
+        return polls
+    }
+
+    var pollCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return polls
+    }
+
+    func stopped() {
+        lock.lock()
+        defer { lock.unlock() }
+        stops += 1
+    }
+
+    var stopCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return stops
+    }
+
+    func setFlag(_ v: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        flag = v
+    }
+
+    var flagged: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return flag
+    }
+}
+
+private func licensedPayload() -> CopilotLicensePayload {
+    CopilotLicensePayload(status: "COPILOT_LICENSE", licensed: true, reason: nil, error: nil)
+}
+
+/// First poll slow then done: proves stop() drops the late publish (I6).
+final class SlowFirstCopilotTransport: CopilotTransport {
+    let gate = Gate()
+
+    var pollsStarted: Int { gate.pollCount }
+    var stopCount: Int { gate.stopCount }
+
+    func license() throws -> CopilotLicensePayload { licensedPayload() }
+
+    func start(prompt: String, conversationID: String?) throws -> String { "t" }
+
+    func poll(turnID: String) throws -> CopilotPollPayload {
+        let n = gate.pollStarted()
+        if n == 1 {
+            Thread.sleep(forTimeInterval: 0.3)
+            return CopilotPollPayload(
+                turnID: turnID, text: "late", done: false, progress: nil,
+                answer: nil, error: nil)
+        }
+        return CopilotPollPayload(
+            turnID: turnID, text: "late", done: true, progress: nil,
+            answer: CopilotAnswerPayload(
+                text: "late", attributions: nil, suggestions: nil,
+                conversationID: nil, chatName: nil),
+            error: nil)
+    }
+
+    func stop(turnID: String) throws { gate.stopped() }
+}
+
+/// Poll always throws: the turn must bound out, not retry forever (I6).
+struct AlwaysDownCopilotTransport: CopilotTransport {
+    func license() throws -> CopilotLicensePayload { licensedPayload() }
+
+    func start(prompt: String, conversationID: String?) throws -> String { "t" }
+
+    func poll(turnID: String) throws -> CopilotPollPayload {
+        throw CopilotFailure(.server, "down")
+    }
+
+    func stop(turnID: String) throws {}
+}
+
+/// Polls answer for a foreign turn: no signal, must bound out (I6).
+struct ForeignTurnCopilotTransport: CopilotTransport {
+    func license() throws -> CopilotLicensePayload { licensedPayload() }
+
+    func start(prompt: String, conversationID: String?) throws -> String { "t" }
+
+    func poll(turnID: String) throws -> CopilotPollPayload {
+        CopilotPollPayload(
+            turnID: "other", text: "x", done: false, progress: nil,
+            answer: nil, error: nil)
+    }
+
+    func stop(turnID: String) throws {}
+}
+
+/// Licence flippable mid-turn; first poll slow, second finishes (I6).
+final class FlipCopilotTransport: CopilotTransport {
+    private let lock = NSLock()
+    private var _licensed = true
+    let gate = Gate()
+
+    var licensed: Bool {
+        get { lock.lock(); defer { lock.unlock() }; return _licensed }
+        set { lock.lock(); defer { lock.unlock() }; _licensed = newValue }
+    }
+
+    var pollsStarted: Int { gate.pollCount }
+
+    func license() throws -> CopilotLicensePayload {
+        licensed ? licensedPayload() : CopilotLicensePayload(
+            status: "UNLICENSED", licensed: false, reason: "no seat", error: nil)
+    }
+
+    func start(prompt: String, conversationID: String?) throws -> String { "t" }
+
+    func poll(turnID: String) throws -> CopilotPollPayload {
+        let n = gate.pollStarted()
+        if n == 1 {
+            Thread.sleep(forTimeInterval: 0.3)
+            return CopilotPollPayload(
+                turnID: turnID, text: "part", done: false, progress: nil,
+                answer: nil, error: nil)
+        }
+        return CopilotPollPayload(
+            turnID: turnID, text: "Final", done: true, progress: nil,
+            answer: CopilotAnswerPayload(
+                text: "Final", attributions: nil, suggestions: nil,
+                conversationID: "c1", chatName: nil),
+            error: nil)
+    }
+
+    func stop(turnID: String) throws {}
 }

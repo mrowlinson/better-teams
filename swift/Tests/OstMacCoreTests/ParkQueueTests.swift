@@ -24,8 +24,13 @@ final class ParkQueueTests: XCTestCase {
         XCTAssertTrue(CallParkCode.isRetrievable("73"))
         XCTAssertTrue(CallParkCode.isRetrievable("#731"))
         XCTAssertTrue(CallParkCode.isRetrievable("45281234"))
-        // Normalize truncates (DialPad precedent): 9 digits in, 8-digit code out.
-        XCTAssertTrue(CallParkCode.isRetrievable("452812345"))
+        // Overlong is REFUSED, never truncated-then-matched (review-misc6
+        // §8 P3: truncating to eight and then testing length let an
+        // overlong value select another parked call). `normalize` still
+        // truncates for the dial-pad field mask; retrieval counts the raw
+        // digits. Contract change from the DialPad precedent, mandated by
+        // the review finding.
+        XCTAssertFalse(CallParkCode.isRetrievable("452812345"))
     }
 
     // MARK: parse

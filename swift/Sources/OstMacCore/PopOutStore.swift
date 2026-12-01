@@ -55,6 +55,7 @@ public final class PopOutStore: ObservableObject {
     /// the still-attached old cache, bumps generation to invalidate
     /// in-flight work, clears identity-bound rows).
     public func resetForAccount(accountID: String, historyCache: MessageHistoryCache?) {
+        mirrorCancellables.removeAll()
         for s in stores.values { s.resetForAccount(displayName: nil) }
         stores.removeAll()
         drafts.removeAll()
@@ -84,6 +85,11 @@ public final class PopOutStore: ObservableObject {
         Self.visibleChatIDs(open: open, popped: poppedIDs)
     }
 
+    /// Settle + failed-flag mirror state: the failed path fires no tap,
+    /// so the published flag is watched (a no-op when the peer never
+    /// mirrored the bubble).
+    private var mirrorCancellables = Set<AnyCancellable>()
+
     /// The main-window store (send-mirror counterpart). Wires the main
     /// side and any stores already cached; `store(for:)` wires the rest.
     public func bind(main: ConversationStore) {
@@ -91,6 +97,17 @@ public final class PopOutStore: ObservableObject {
         main.onLocalSend = { [weak self] bubble in
             self?.mirrorFromMain(bubble)
         }
+        // POST-response settle lands through here (never an echo): the
+        // previous tap stays first so list rows still update.
+        let prevSettled = main.onSendSettled
+        main.onSendSettled = { [weak self] chat, settled in
+            prevSettled?(chat, settled)
+            Task { @MainActor [weak self] in
+                guard let self, let m = self.main else { return }
+                self.mirrorSettled(from: m, chat: chat, settled: settled)
+            }
+        }
+        mirrorFailedIDs(of: main)
         for (_, s) in stores {
             wireMirror(s)
         }
@@ -165,6 +182,66 @@ public final class PopOutStore: ObservableObject {
             guard let self, let s, let id = s.chatID else { return }
             guard self.main?.chatID == id else { return }
             self.main?.ingest(bubble, keepOwnership: true)
+        }
+        // A pop-out's own POST settle mirrors into main the same way
+        // (keyed by clientMessageID — never a second bubble).
+        let prevSettled = s.onSendSettled
+        s.onSendSettled = { [weak self, weak s] chat, settled in
+            prevSettled?(chat, settled)
+            Task { @MainActor [weak self, weak s] in
+                self?.mirrorSettled(from: s, chat: chat, settled: settled)
+            }
+        }
+        // The failed path fires no tap: watch the published flag and
+        // mirror it onto the peer row by clientMessageID.
+        mirrorFailedIDs(of: s)
+    }
+
+    /// Watch one store's failed-flag set (the POST-failure path fires no
+    /// tap, so ConversationStore stays untouched — this only reads the
+    /// existing published flag).
+    private func mirrorFailedIDs(of s: ConversationStore) {
+        s.$failedIDs
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self, weak s] ids in
+                Task { @MainActor [weak self, weak s] in
+                    self?.mirrorFailed(from: s, ids: ids)
+                }
+            }
+            .store(in: &mirrorCancellables)
+    }
+
+    /// The peer store for a settled/failed row: main ↔ its popped copy,
+    /// same chat only (never cross-talk).
+    private func mirrorPeer(of source: ConversationStore?, chat: String) -> ConversationStore? {
+        if let m = main, source === m {
+            guard m.chatID == chat, poppedIDs.contains(chat) else { return nil }
+            return stores[chat]
+        }
+        guard let id = source?.chatID, id == chat, main?.chatID == chat else { return nil }
+        return main
+    }
+
+    /// Settle mirror: the peer window settles its copy of the bubble in
+    /// place by clientMessageID — no echo required. No-ops when the
+    /// peer never mirrored the bubble.
+    private func mirrorSettled(from source: ConversationStore?, chat: String, settled: ChatMessage) {
+        guard let cmid = settled.clientMessageID, !cmid.isEmpty else { return }
+        guard let peer = mirrorPeer(of: source, chat: chat) else { return }
+        _ = peer.reconcileEcho(settled)
+    }
+
+    /// Failed-flag mirror: flag the peer's copy of each failed bubble
+    /// by clientMessageID (a failure is never read as "gone").
+    private func mirrorFailed(from source: ConversationStore?, ids: Set<String>) {
+        guard let source, let peer = mirrorPeer(of: source, chat: source.chatID ?? "") else { return }
+        for id in ids {
+            guard let row = source.messages.first(where: { $0.id == id }),
+                  let cmid = row.clientMessageID, !cmid.isEmpty,
+                  let target = peer.messages.first(where: { $0.clientMessageID == cmid }),
+                  !peer.failedIDs.contains(target.id)
+            else { continue }
+            peer.noteSendFailed(id: target.id)
         }
     }
 

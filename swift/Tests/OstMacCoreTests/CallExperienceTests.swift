@@ -5,6 +5,7 @@ import XCTest
 
 @testable import OstMacCore
 
+@MainActor
 final class CallExperienceTests: XCTestCase {
     // MARK: - Reducer
 
@@ -203,40 +204,48 @@ final class CallExperienceTests: XCTestCase {
 
     func testTimeoutRetiresStaleRing() {
         let s = CallStore(demo: true)
-        s.seedDemo(state: "incoming", startedAt: 100)
+        let t = Date().timeIntervalSince1970
+        s.seedDemo(state: "incoming", startedAt: UInt64(t - 10))
         XCTAssertEqual(s.phase, .inviting)
-        s.checkTimeout(now: 100 + 44.9)
+        s.checkTimeout(now: t - 10 + 44.9)
         XCTAssertEqual(s.phase, .inviting)
         XCTAssertTrue(s.bannerVisible)
-        s.checkTimeout(now: 100 + 45)
+        s.checkTimeout(now: t - 10 + 45)
         XCTAssertEqual(s.phase, .ended)
         XCTAssertFalse(s.bannerVisible)
         XCTAssertEqual(s.timeouts, 1)
         XCTAssertNotNil(s.call) // server truth untouched (missed call)
     }
 
-    func testTimeoutIgnoresUndatedAndLive() {
+    func testTimeoutUsesObservedOriginForUndated() {
         let s = CallStore(demo: true)
-        s.seedDemo(state: "incoming") // startedAt 0
-        s.checkTimeout(now: 1_000_000_000)
+        s.seedDemo(state: "incoming") // startedAt 0: origin is first-seen
+        let t0 = Date().timeIntervalSince1970
+        s.checkTimeout(now: 1_000_000_000) // before the observed deadline
         XCTAssertEqual(s.phase, .inviting)
         XCTAssertEqual(s.timeouts, 0)
+        s.checkTimeout(now: t0 + 60) // past first-seen + 45
+        XCTAssertEqual(s.phase, .ended)
+        XCTAssertEqual(s.timeouts, 1)
         // Active calls never time out.
         s.seedDemo(state: "active")
         s.checkTimeout(now: 1_000_000_000)
         XCTAssertEqual(s.phase, .active)
-        XCTAssertEqual(s.timeouts, 0)
+        XCTAssertEqual(s.timeouts, 1)
         // Dismissed rings don't double-report.
-        s.seedDemo(state: "incoming", startedAt: 100)
+        let t = Date().timeIntervalSince1970
+        s.seedDemo(state: "incoming", startedAt: UInt64(t - 10))
         s.dismiss()
-        s.checkTimeout(now: 100 + 1000)
-        XCTAssertEqual(s.timeouts, 0)
+        s.checkTimeout(now: t - 10 + 1000)
+        XCTAssertEqual(s.timeouts, 1)
     }
 
     func testTimeoutThenRecallReRings() {
         let s = CallStore(demo: true)
-        s.seedDemo(state: "incoming", startedAt: 100)
-        s.checkTimeout(now: 100 + 45)
+        let t = Date().timeIntervalSince1970
+        s.seedDemo(state: "incoming", startedAt: UInt64(t - 10))
+        s.checkTimeout(now: t + 100) // missed
+        XCTAssertEqual(s.phase, .ended)
         s.recall() // user saw the missed call in Diagnostics, re-raises it
         XCTAssertEqual(s.phase, .inviting)
         XCTAssertTrue(s.bannerVisible)

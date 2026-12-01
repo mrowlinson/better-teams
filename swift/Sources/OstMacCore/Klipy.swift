@@ -38,9 +38,11 @@ public enum KlipyError: Error, Sendable, Equatable {
 /// API-key persistence seam. Live = macOS keychain; tests inject
 /// `KlipyMemoryKeyStore` so they never touch the real keychain.
 public protocol KlipyKeyStore: Sendable {
-    func load() -> String?
-    func save(_ key: String)
-    func clear()
+    /// Absent key is nil (no error); unreadable is a typed throw —
+    /// never collapse a denied read into "no key".
+    func load() throws -> String?
+    func save(_ key: String) throws
+    func clear() throws
 }
 
 /// macOS keychain item: service "dev.ostmac.OstMac.klipy", account
@@ -51,7 +53,7 @@ public struct KlipySystemKeychain: KlipyKeyStore {
 
     public init() {}
 
-    public func load() -> String? {
+    public func load() throws -> String? {
         let q: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: Self.service,
@@ -60,16 +62,20 @@ public struct KlipySystemKeychain: KlipyKeyStore {
             kSecMatchLimit as String: kSecMatchLimitOne,
         ]
         var item: CFTypeRef?
-        guard SecItemCopyMatching(q as CFDictionary, &item) == errSecSuccess,
-              let data = item as? Data,
+        let status = SecItemCopyMatching(q as CFDictionary, &item)
+        guard status == errSecSuccess else {
+            if status == errSecItemNotFound { return nil }
+            throw KeyStoreError.accessDenied(status)
+        }
+        guard let data = item as? Data,
               let key = String(data: data, encoding: .utf8),
               !key.isEmpty
-        else { return nil }
+        else { throw KeyStoreError.decodeFailed }
         return key
     }
 
-    public func save(_ key: String) {
-        guard !key.isEmpty else { clear(); return }
+    public func save(_ key: String) throws {
+        guard !key.isEmpty else { try clear(); return }
         let data = Data(key.utf8)
         let q: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
@@ -77,50 +83,67 @@ public struct KlipySystemKeychain: KlipyKeyStore {
             kSecAttrAccount as String: Self.account,
         ]
         if SecItemCopyMatching(q as CFDictionary, nil) == errSecSuccess {
-            _ = SecItemUpdate(q as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+            let status = SecItemUpdate(q as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+            guard status == errSecSuccess else { throw KeyStoreError.saveFailed(status) }
         } else {
             var add = q
             add[kSecValueData as String] = data
-            _ = SecItemAdd(add as CFDictionary, nil)
+            let status = SecItemAdd(add as CFDictionary, nil)
+            if status == errSecDuplicateItem {
+                let retry = SecItemUpdate(q as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+                guard retry == errSecSuccess else { throw KeyStoreError.duplicateItem }
+            } else if status != errSecSuccess {
+                throw KeyStoreError.saveFailed(status)
+            }
         }
     }
 
-    public func clear() {
+    public func clear() throws {
         let q: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: Self.service,
             kSecAttrAccount as String: Self.account,
         ]
-        _ = SecItemDelete(q as CFDictionary)
+        let status = SecItemDelete(q as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else {
+            throw KeyStoreError.deleteFailed(status)
+        }
     }
 }
 
-/// In-memory key store for tests and previews.
+/// In-memory key store for tests and previews. One audited NSLock
+/// guards the secret: load/save/clear all go through it (the secret is
+/// never a plain var).
 public final class KlipyMemoryKeyStore: KlipyKeyStore, @unchecked Sendable {
-    private var key: String?
+    private let lock = NSLock()
+    private var _key: String?
 
     public init(key: String? = nil) {
-        self.key = key
+        self._key = key
     }
 
-    public func load() -> String? { key }
-    public func save(_ key: String) { self.key = key.isEmpty ? nil : key }
-    public func clear() { key = nil }
+    public func load() throws -> String? { lock.withLock { _key } }
+    public func save(_ key: String) throws { lock.withLock { _key = key.isEmpty ? nil : key } }
+    public func clear() throws { lock.withLock { _key = nil } }
 }
 
 public enum KlipyClient {
     /// Stored key, trimmed; empty when the user never set one.
-    public static func storedKey(store: KlipyKeyStore = KlipySystemKeychain()) -> String {
-        store.load()?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    /// Throws typed errors (locked keychain reads as failure, never
+    /// as "no key" — a denied read must not trigger a wipe elsewhere).
+    public static func storedKey(store: KlipyKeyStore = KlipySystemKeychain()) throws -> String {
+        try store.load()?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     }
 
     /// Persist a key (trimmed; blank clears). Views call this on edit.
-    public static func saveKey(_ key: String, store: KlipyKeyStore = KlipySystemKeychain()) {
+    /// Throws typed errors so the UI reports a failed save instead of
+    /// confirming one.
+    public static func saveKey(_ key: String, store: KlipyKeyStore = KlipySystemKeychain()) throws {
         let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
-            store.clear()
+            try store.clear()
         } else {
-            store.save(trimmed)
+            try store.save(trimmed)
         }
     }
 

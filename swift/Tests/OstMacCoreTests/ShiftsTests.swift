@@ -141,6 +141,20 @@ final class ShiftsTests: XCTestCase {
         XCTAssertNil(store.week)
     }
 
+    func testOpenToleratesDuplicateTeams() async throws {
+        let resp = Self.weekJSON()
+        let store = ShiftsStore(week: { _ in resp })
+        // No trap on the repeated id (first name wins); the week lands.
+        store.setTeams([
+            ShiftTeam(id: "team-1", name: "Store"),
+            ShiftTeam(id: "team-1", name: "Stale"),
+        ])
+        store.open(teamID: "team-1")
+        try await waitFor("loaded") { store.state == .loaded }
+        XCTAssertEqual(store.selectedTeamID, "team-1")
+        XCTAssertNotNil(store.week)
+    }
+
     func testBlankTeamIDResetsIdle() {
         let store = ShiftsStore(week: { _ in Self.weekJSON() })
         store.open(teamID: "   ")

@@ -28,6 +28,11 @@ public final class ScreenShareModel: NSObject, ObservableObject {
 
     private var stream: SCStream?
     private var sink: ShareFrameSink?
+    /// V4: share-run identity — bumped on every adopt and every stop so
+    /// late bring-ups, queued frames and stale stream errors for a
+    /// superseded run are dropped, never installed.
+    private var runID: UInt64 = 0
+    private let runGate = ShareRunGate()
     private let queue = DispatchQueue(label: "dev.ostmac.screenshare")
     /// Queue-confined live-send state (mirrors CameraCapture's boxes).
     private nonisolated let liveBox = ShareEncoderBox()
@@ -85,22 +90,46 @@ public final class ScreenShareModel: NSObject, ObservableObject {
         picker.present()
     }
 
-    /// Stop sharing (live, or mid-bring-up — honored when the start lands).
+    /// Stop sharing (live, mid-bring-up, or mid-pick — honored now).
     public func stop() {
-        guard session.beginStop() else { return }
-        guard let stream else {
+        // V4: revoke the send permit FIRST, synchronously — before the
+        // async stopCapture lands — so no queued frame or noteFrame may
+        // publish after stop.
+        setLiveSend(false)
+        // V4: invalidate this run before tearing down, so late
+        // bring-ups and queued frames for it are dropped.
+        runID &+= 1
+        runGate.set(runID)
+        preview = nil
+        // V4: flush the short final batch instead of dropping its counts.
+        if let batch = sink?.takePending(), batch.captured > 0 {
+            framesCaptured += batch.captured
+            framesSent += batch.sent
+        }
+        SCContentSharingPicker.shared.remove(self)
+        guard session.beginStop() else {
+            // V4: stop while picking cancels the picker (beginStop
+            // refuses picking — cancel via the picker instead).
+            if session.phase == .picking {
+                SCContentSharingPicker.shared.isActive = false
+                session.didCancelPick()
+            }
+            sink = nil
+            return
+        }
+        guard let mine = stream else {
             // Bring-up never built a stream (or already torn down).
-            setLiveSend(false)
             sink = nil
             _ = session.didStop()
             return
         }
-        Task {
-            try? await stream.stopCapture()
-            await MainActor.run { [weak self] in
+        Task { [mine] in
+            try? await mine.stopCapture()
+            await MainActor.run { [weak self, mine] in
                 guard let self else { return }
                 self.setLiveSend(false)
-                self.stream = nil
+                // V4: tear down only the owned stream.
+                if self.stream === mine { self.stream = nil }
                 self.sink = nil
                 _ = self.session.didStop()
             }
@@ -113,9 +142,14 @@ public final class ScreenShareModel: NSObject, ObservableObject {
         SCContentSharingPicker.shared.remove(self)
         SCContentSharingPicker.shared.isActive = false
         guard session.didPick(Self.describe(filter: filter)) else { return }
-        let sink = ShareFrameSink(owner: self, box: liveBox, flag: liveFlag)
+        // V4: bind the sink to this run at enqueue time.
+        runID &+= 1
+        runGate.set(runID)
+        let run = runID
+        let sink = ShareFrameSink(
+            owner: self, box: liveBox, flag: liveFlag, run: run, gate: runGate)
         self.sink = sink
-        Task { await bringUp(filter: filter, sink: sink) }
+        Task { await bringUp(filter: filter, sink: sink, run: run) }
     }
 
     private func notePickCancelled() {
@@ -137,7 +171,7 @@ public final class ScreenShareModel: NSObject, ObservableObject {
 
     // MARK: Stream bring-up / teardown (main-actor)
 
-    private func bringUp(filter: SCContentFilter, sink: ShareFrameSink) async {
+    private func bringUp(filter: SCContentFilter, sink: ShareFrameSink, run: UInt64) async {
         let config = SCStreamConfiguration()
         config.width = 960
         config.height = 600
@@ -155,14 +189,16 @@ public final class ScreenShareModel: NSObject, ObservableObject {
             noteStartFailed(error)
             return
         }
-        if session.phase == .starting {
+        // V4: verify stream/run identity at completion — a late bring-up
+        // for a stopped run tears its own stream down, never installs it.
+        if session.phase == .starting, run == runID, self.sink === sink {
             self.stream = stream
             _ = session.didStart()
         } else {
             // Stopped mid-bring-up: tear the just-started stream down.
             try? await stream.stopCapture()
             setLiveSend(false)
-            self.sink = nil
+            if self.sink === sink { self.sink = nil }
             _ = session.didStop()
         }
     }
@@ -180,16 +216,27 @@ public final class ScreenShareModel: NSObject, ObservableObject {
 
     /// Stream died on its own (source closed, system interrupted): fail
     /// unless we are already stopping (expected) or idle (late callback).
-    private func noteStreamDied(_ error: Error) {
+    /// V4: the supplied stream identity decides — a late error from a
+    /// superseded stream is ignored, never tears down the live one.
+    private func noteStreamDied(_ stream: SCStream, _ error: Error) {
+        guard stream === self.stream else { return }
         guard session.phase == .live else { return }
         setLiveSend(false)
-        stream = nil
+        preview = nil
+        if let batch = sink?.takePending(), batch.captured > 0 {
+            framesCaptured += batch.captured
+            framesSent += batch.sent
+        }
+        self.stream = nil
         sink = nil
         session.didFail("stream ended")
     }
 
     /// One publish tick: the latest preview + exact coalesced counters.
-    fileprivate func noteFrame(image: CGImage, captured: Int, sent: Int) {
+    /// V4: late batches from a stopped run are dropped — they must not
+    /// resurrect the preview or double-count after stop.
+    fileprivate func noteFrame(image: CGImage, captured: Int, sent: Int, run: UInt64) {
+        guard run == runID else { return }
         preview = image
         framesCaptured += captured
         framesSent += sent
@@ -235,7 +282,7 @@ extension ScreenShareModel: SCContentSharingPickerObserver {
 
 extension ScreenShareModel: SCStreamDelegate {
     public nonisolated func stream(_ stream: SCStream, didStopWithError error: Error) {
-        Task { @MainActor [weak self] in self?.noteStreamDied(error) }
+        Task { @MainActor [weak self] in self?.noteStreamDied(stream, error) }
     }
 }
 
@@ -247,21 +294,34 @@ private final class ShareFrameSink: NSObject, SCStreamOutput, @unchecked Sendabl
     private weak var owner: ScreenShareModel?
     private let box: ShareEncoderBox
     private let flag: ShareLiveFlag
-    /// Publish coalescing (sample queue only — the queue is serial).
+    /// V4: the run this sink was enqueued for — frames for a revoked run
+    /// are dropped at the gate, never encoded or published.
+    private let run: UInt64
+    private let gate: ShareRunGate
+    /// Batch state, lock-guarded: stop() takes the pending remainder
+    /// synchronously from the main actor while the sample queue may be
+    /// producing (V4 flush).
+    private let batchLock = NSLock()
     private var lastPublishMs: UInt64?
     private var pendingCaptured = 0
     private var pendingSent = 0
 
-    init(owner: ScreenShareModel, box: ShareEncoderBox, flag: ShareLiveFlag) {
+    init(
+        owner: ScreenShareModel, box: ShareEncoderBox, flag: ShareLiveFlag,
+        run: UInt64, gate: ShareRunGate
+    ) {
         self.owner = owner
         self.box = box
         self.flag = flag
+        self.run = run
+        self.gate = gate
     }
 
     func stream(
         _ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer,
         of type: SCStreamOutputType
     ) {
+        guard gate.get() == run else { return } // revoked run: drop
         guard type == .screen else { return }
         guard let attachments = CMSampleBufferGetSampleAttachmentsArray(
             sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
@@ -291,19 +351,22 @@ private final class ShareFrameSink: NSObject, SCStreamOutput, @unchecked Sendabl
 
     /// Count every frame; publish the latest preview at most 4Hz.
     /// The preview CGImage is only made for a published frame (was: one
-    /// per captured frame, 3 of 4 thrown away by the gate).
+    /// per captured frame, 3 of 4 thrown away by the gate). V4: counting
+    /// is separate from rendering — a failed conversion keeps the batch
+    /// for the next publish or the stop-path flush, never zeroes it.
     private func note(pixels: CVPixelBuffer, sent: Bool) {
+        batchLock.lock()
         pendingCaptured += 1
         if sent { pendingSent += 1 }
         let now = SharePreviewGate.nowMs()
         guard SharePreviewGate.shouldPublish(nowMs: now, lastMs: lastPublishMs) else {
+            batchLock.unlock()
             return
         }
         lastPublishMs = now
         let captured = pendingCaptured
         let sentCount = pendingSent
-        pendingCaptured = 0
-        pendingSent = 0
+        batchLock.unlock()
         // A copy on purpose: the preview outlives this callback, and
         // holding ScreenCaptureKit's own surface would starve its small
         // buffer queue (4Hz preview only; the encode path is zero-copy).
@@ -311,13 +374,42 @@ private final class ShareFrameSink: NSObject, SCStreamOutput, @unchecked Sendabl
         guard VTCreateCGImageFromCVPixelBuffer(pixels, options: nil, imageOut: &image) == noErr,
               let image
         else { return }
+        batchLock.lock()
+        pendingCaptured -= min(pendingCaptured, captured)
+        pendingSent -= min(pendingSent, sentCount)
+        batchLock.unlock()
         publish(image: image, captured: captured, sent: sentCount)
     }
 
+    /// V4: take the undelivered remainder for the stop-path flush (the
+    /// model adds it to the counters synchronously — no render).
+    func takePending() -> (captured: Int, sent: Int) {
+        batchLock.lock()
+        defer { batchLock.unlock() }
+        let out = (pendingCaptured, pendingSent)
+        pendingCaptured = 0
+        pendingSent = 0
+        return out
+    }
+
     private func publish(image: CGImage, captured: Int, sent: Int) {
-        Task { @MainActor [weak owner = self.owner] in
-            owner?.noteFrame(image: image, captured: captured, sent: sent)
+        Task { @MainActor [weak owner = self.owner, run = self.run] in
+            owner?.noteFrame(image: image, captured: captured, sent: sent, run: run)
         }
+    }
+}
+
+/// V4: NSLock-guarded share-run identity (sample-queue use from a
+/// @MainActor class). The model bumps it on adopt and stop; the sink
+/// compares its bound run against it.
+private final class ShareRunGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: UInt64 = 0
+    func set(_ run: UInt64) {
+        lock.lock(); defer { lock.unlock() }; value = run
+    }
+    func get() -> UInt64 {
+        lock.lock(); defer { lock.unlock() }; return value
     }
 }
 

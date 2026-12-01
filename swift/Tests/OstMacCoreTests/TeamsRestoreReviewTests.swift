@@ -18,7 +18,7 @@ final class TeamsRestoreReviewTests: XCTestCase {
                   channels: [TeamChannel(channelId: "19:a@thread.tacv2", name: "General"),
                              TeamChannel(channelId: "19:b@thread.tacv2", name: "Builds")]),
          TeamItem(teamId: "team-2", name: "Design",
-                  channels: [TeamChannel(channelId: "19:d@thread.tacv2", name: "General")])]
+                  channels: [TeamChannel(channelId: "19:d@thread.tacv2", name: "Mocks")])]
     }
 
     func testUpdateTeamFailurePreservesConcurrentEditOnSameTeam() async {

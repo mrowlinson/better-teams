@@ -6,6 +6,7 @@ import XCTest
 
 @testable import OstMacCore
 
+@MainActor
 final class GapG4Tests: XCTestCase {
     // MARK: - CallKit unavailable on macOS (the G4 verdict)
 

@@ -66,23 +66,27 @@ public enum ActionItems {
 
     /// "Speaker [m:ss]: one-line text" per cue, oldest first,
     /// tail-capped at CatchUp.maxTranscriptChars on a line boundary.
+    /// Blank cues carry no signal and are dropped; a negative start
+    /// omits the label rather than printing a clamped 0:00.
     public static func transcript(from cues: [TranscriptCue]) -> CappedTranscript {
-        let lines = cues.map {
-            "\($0.speaker ?? "Unknown") [\($0.startLabel)]: \(singleLine($0.text))"
+        let lines = cues.compactMap { c -> String? in
+            let body = singleLine(c.text)
+            guard !body.isEmpty else { return nil }
+            let speaker = c.speaker ?? "Unknown"
+            if c.startMs >= 0 {
+                return "\(speaker) [\(c.startLabel)]: \(body)"
+            }
+            return "\(speaker): \(body)"
         }
-        return cap(lines.joined(separator: "\n"))
+        let (text, truncated) = CatchUp.capTail(lines.joined(separator: "\n"))
+        return CappedTranscript(text: text, truncated: truncated)
     }
 
     /// Chat-thread input: the exact CatchUp transcript text (shared
-    /// seam), plus a truncation flag recomputed from the raw messages.
+    /// seam) with its truncation flag from the same builder — never a
+    /// separate approximation over different, unnormalized text.
     public static func transcript(from messages: [ChatMessage]) -> CappedTranscript {
-        let text = CatchUp.transcript(from: messages)
-        let approxFull = messages
-            .map { "\($0.sender): \($0.content)" }
-            .joined(separator: "\n").count
-        return CappedTranscript(
-            text: text,
-            truncated: !text.isEmpty && approxFull > CatchUp.maxTranscriptChars)
+        CatchUp.cappedTranscript(from: messages)
     }
 
     /// Bullets + owner + timestamp-refs instruction over the transcript.
@@ -94,7 +98,7 @@ public enum ActionItems {
         Extract the action items from this meeting. Reply with one bullet per action item, oldest first.
         Format each bullet exactly like this:
         - <task> — <owner> [<timestamp>]
-        <owner> is the person who owns it: use the speaker's name when one is named, else "Unassigned". <timestamp> is the [m:ss] label of the source turn — copy it exactly, or omit the brackets when the source has no timestamp. If there are no action items, reply exactly: No action items found.
+        <owner> is the person assigned the task in that turn (the assignee named there), not the speaker reporting it: speaker and owner are different roles, so never default to the speaker's name. Use "Unassigned" unless the turn names an owner. <timestamp> is the [m:ss] label of the source turn — copy it exactly, or omit the brackets when the source has no timestamp. If there are no action items, reply exactly: No action items found.
         \(scope)
         Transcript:
         \(transcript.text)
@@ -134,19 +138,9 @@ public enum ActionItems {
 
     // MARK: - Private
 
-    private static func cap(_ text: String) -> CappedTranscript {
-        guard text.count > CatchUp.maxTranscriptChars else {
-            return CappedTranscript(text: text, truncated: false)
-        }
-        var tail = String(text.suffix(CatchUp.maxTranscriptChars))
-        if let nl = tail.firstIndex(of: "\n") {
-            tail = String(tail[tail.index(after: nl)...])
-        }
-        return CappedTranscript(text: tail, truncated: true)
-    }
-
     private static func singleLine(_ s: String) -> String {
-        s.replacingOccurrences(of: "\n", with: " ")
+        s.replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "\n", with: " ")
             .trimmingCharacters(in: .whitespaces)
     }
 
@@ -253,16 +247,25 @@ public enum ActionItems {
 // MARK: - Cache
 
 /// Memory-only per-source extraction cache (mirrors
-/// ThreadSummaryCache). Key = sourceID + count + content
-/// fingerprint: new cues/messages invalidate, a source switch misses
-/// (effective reset, no explicit clear needed).
+/// ThreadSummaryCache). Key = account + source kind/ID + prepared
+/// input fingerprint: the hash runs over the exact transcript text
+/// the prompt carries, so cue timing and message attribution are
+/// covered even though no raw field is hashed. New cues/messages
+/// invalidate, a source switch misses (effective reset, no explicit
+/// clear needed).
 public struct ActionItemsCache: Sendable {
     /// Max sources remembered; oldest evicted first (LRU).
     public static let capacity = 20
 
+    /// Which extractor shape produced the transcript.
+    public enum SourceKind: String, Sendable {
+        case cues, messages
+    }
+
     public struct Key: Equatable, Sendable {
+        public let accountID: String?
+        public let kind: SourceKind
         public let sourceID: String?
-        public let count: Int
         public let fingerprint: Int
     }
 
@@ -271,26 +274,31 @@ public struct ActionItemsCache: Sendable {
 
     public init() {}
 
-    public static func key(sourceID: String?, cues: [TranscriptCue]) -> Key {
-        var hasher = Hasher()
-        for c in cues {
-            hasher.combine(c.id)
-            hasher.combine(c.speaker)
-            hasher.combine(c.text)
-        }
-        return Key(
-            sourceID: sourceID, count: cues.count,
-            fingerprint: hasher.finalize())
+    public static func key(
+        accountID: String? = nil, sourceID: String?, cues: [TranscriptCue]
+    ) -> Key {
+        key(
+            accountID: accountID, kind: .cues, sourceID: sourceID,
+            transcript: ActionItems.transcript(from: cues))
     }
 
-    public static func key(sourceID: String?, messages: [ChatMessage]) -> Key {
+    public static func key(
+        accountID: String? = nil, sourceID: String?, messages: [ChatMessage]
+    ) -> Key {
+        key(
+            accountID: accountID, kind: .messages, sourceID: sourceID,
+            transcript: ActionItems.transcript(from: messages))
+    }
+
+    /// Direct form: the fingerprint is the prepared transcript text.
+    public static func key(
+        accountID: String? = nil, kind: SourceKind,
+        sourceID: String?, transcript: CappedTranscript
+    ) -> Key {
         var hasher = Hasher()
-        for m in messages {
-            hasher.combine(m.id)
-            hasher.combine(m.content)
-        }
+        hasher.combine(transcript.text)
         return Key(
-            sourceID: sourceID, count: messages.count,
+            accountID: accountID, kind: kind, sourceID: sourceID,
             fingerprint: hasher.finalize())
     }
 
@@ -361,28 +369,47 @@ public final class ActionItemsStore: ObservableObject {
     }
 
     /// Extract over transcript cues (primary). `transcriptID` scopes
-    /// the cache to this transcript.
-    public func extractFromCues(_ cues: [TranscriptCue], transcriptID: String?) async {
+    /// the cache to this transcript, `accountID` to the owning account.
+    public func extractFromCues(
+        _ cues: [TranscriptCue], transcriptID: String?, accountID: String? = nil
+    ) async {
+        let transcript = ActionItems.transcript(from: cues)
         await run(
-            transcript: ActionItems.transcript(from: cues),
-            key: ActionItemsCache.key(sourceID: transcriptID, cues: cues))
+            transcript: transcript,
+            key: ActionItemsCache.key(
+                accountID: accountID, kind: .cues,
+                sourceID: transcriptID, transcript: transcript))
     }
 
     /// Extract over a chat thread (secondary). `chatID` scopes the
-    /// cache to this thread.
-    public func extractFromMessages(_ messages: [ChatMessage], chatID: String?) async {
+    /// cache to this thread, `accountID` to the owning account.
+    public func extractFromMessages(
+        _ messages: [ChatMessage], chatID: String?, accountID: String? = nil
+    ) async {
+        let transcript = ActionItems.transcript(from: messages)
         await run(
-            transcript: ActionItems.transcript(from: messages),
-            key: ActionItemsCache.key(sourceID: chatID, messages: messages))
+            transcript: transcript,
+            key: ActionItemsCache.key(
+                accountID: accountID, kind: .messages,
+                sourceID: chatID, transcript: transcript))
     }
 
     /// Back to idle (card reopen, source switch, popover dismiss).
+    /// Bumps the generation so an in-flight run can no longer publish.
     public func reset() {
+        generation += 1
         state = .idle
         lastError = nil
     }
 
+    /// Owns in-flight runs: each run captures the generation and only
+    /// the latest may store to the cache or publish state. A slow run
+    /// for a previous source is dropped, never applied.
+    private var generation = 0
+
     private func run(transcript: CappedTranscript, key: ActionItemsCache.Key) async {
+        generation += 1
+        let gen = generation
         guard !transcript.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             lastError = nil
             state = .empty(ActionItems.emptySourceCopy)
@@ -398,14 +425,17 @@ public final class ActionItemsStore: ObservableObject {
             let text = try await transport.complete(
                 baseURL: "", apiKey: "", model: "",
                 prompt: ActionItems.prompt(transcript: transcript))
+            guard gen == generation else { return }
             let items = ActionItems.parse(text)
             cache.store(key, items: items)
             lastError = nil
             state = items.isEmpty ? .empty(ActionItems.noItemsCopy) : .loaded(items)
         } catch let e as CatchUpError {
+            guard gen == generation else { return }
             lastError = e
             state = .failed(e.message)
         } catch {
+            guard gen == generation else { return }
             let wrapped = CatchUpError.onDeviceFailed(String(describing: error))
             lastError = wrapped
             state = .failed(wrapped.message)

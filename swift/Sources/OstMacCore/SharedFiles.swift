@@ -94,18 +94,20 @@ public enum SharedFilesTypeFilter: String, CaseIterable, Sendable {
         {
             return .images
         }
+        // Sheets before text: `text/csv` (and .csv names) are
+        // spreadsheets, not documents.
+        if m.contains("spreadsheet") || m.contains("sheet")
+            || m.contains("excel") || m.contains("csv")
+            || ["xls", "xlsx", "numbers", "csv"].contains(ext)
+        {
+            return .sheets
+        }
         if m.hasPrefix("text/") || m == "application/pdf"
             || m.contains("msword") || m.contains("wordprocessingml")
             || m.contains("rtf")
             || ["pdf", "doc", "docx", "pages", "txt", "md", "rtf"].contains(ext)
         {
             return .docs
-        }
-        if m.contains("spreadsheet") || m.contains("sheet")
-            || m.contains("excel") || m.contains("csv")
-            || ["xls", "xlsx", "numbers", "csv"].contains(ext)
-        {
-            return .sheets
         }
         if m.contains("presentation") || m.contains("powerpoint")
             || m.contains("keynote")
@@ -159,6 +161,9 @@ public final class SharedFilesStore: ObservableObject {
     @Published public private(set) var uploadProgress: Double?
     @Published public private(set) var savingIDs: Set<String> = []
     @Published public private(set) var linkingIDs: Set<String> = []
+    /// Sharing-link cache, keyed by `SharedFileLink.cacheKey`
+    /// (account + drive + item + permission + scope) — never the bare
+    /// file id, so a cached link cannot leak across scopes/accounts.
     @Published public private(set) var links: [String: String] = [:]
     @Published public private(set) var savedPath: String?
     /// Breadcrumb path from root (empty = root). Drives view crumbs + back.
@@ -169,6 +174,12 @@ public final class SharedFilesStore: ObservableObject {
     @Published public private(set) var gatedUploads: [String] = []
     /// D3: always nil (see `gatedUploads`); retained for API compat.
     @Published public private(set) var uploadError: String?
+    /// Confirmed deletions as composite `chatID + "\n" + fileID` keys
+    /// (FilePopOutStore.key): a failed read returns no rows, which is
+    /// "not on this page" — only these keys are known-deleted. The
+    /// host forwards them to FilePopOutStore.confirmDeleted. Cleared
+    /// on open() (a new browse session starts with no deletions).
+    @Published public private(set) var confirmedDeletedKeys: Set<String> = []
     /// Sort + type filter (bound to the toolbar controls).
     @Published public var sort: SharedFilesSort = .date
     @Published public var filter: SharedFilesTypeFilter = .all
@@ -185,8 +196,17 @@ public final class SharedFilesStore: ObservableObject {
     public private(set) var chatID: String?
     /// Owning account profile id (D1: bound into every queue item at
     /// enqueue; completions for another account never paint this view).
+    /// Also scopes the sharing-link cache (S11): a change drops cached
+    /// links and in-flight link tasks complete silently.
     /// Set by the app next to `open(chatID:)`; nil in tests/demo.
-    public var accountID: String?
+    public var accountID: String? {
+        didSet {
+            if accountID != oldValue {
+                links = [:]
+                linkingIDs = []
+            }
+        }
+    }
     public private(set) var isDemo = false
 
     /// True at the chat root list (no drill-in). View re-renders via crumbs.
@@ -210,7 +230,14 @@ public final class SharedFilesStore: ObservableObject {
     private var cache: [String: [SharedFile]] = [:]
     /// Per-chat root cache (om-fix-tabs): reopening a chat shows its rows
     /// instantly, then refreshes behind (tab switch never waits).
+    /// F4: LRU-capped (oldest insertion first, the visible chat exempt)
+    /// so a long tab-switching session cannot grow it without bound.
     private var chatCache: [String: [SharedFile]] = [:]
+    /// Insertion order for `chatCache` (front = oldest). Touched on every
+    /// write so eviction drops the stalest closed chat first.
+    private var chatCacheOrder: [String] = []
+    /// Most root lists a chat keeps cached (F4).
+    public static let maxChatCacheEntries = 10
     private static let rootKey = "root"
     private var currentKey: String { crumbs.last?.key ?? Self.rootKey }
     private let copyLinkFn: CopyLinkFn
@@ -332,6 +359,7 @@ public final class SharedFilesStore: ObservableObject {
         chatCache.removeAll()
         crumbs = []
         managingIDs = []
+        confirmedDeletedKeys = []
     }
 
     public func open(chatID: String, limit: Int32 = 20) {
@@ -341,6 +369,7 @@ public final class SharedFilesStore: ObservableObject {
         cache = [:]
         isDemo = false
         savedPath = nil
+        confirmedDeletedKeys = []
         openGeneration += 1
         // D1: other chats' rows stay queued for their own open().
         let pendingRows = uploadedSinceOpen[chatID] ?? []
@@ -373,7 +402,7 @@ public final class SharedFilesStore: ObservableObject {
                     list.contains { $0.id == f.id } ? list : Self.upsert(f, into: list)
                 }
                 cache[Self.rootKey] = merged
-                chatCache[chatID] = merged
+                setChatCache(chatID: chatID, files: merged)
                 files = merged
                 state = merged.isEmpty ? .empty : .loaded
             } catch {
@@ -392,9 +421,25 @@ public final class SharedFilesStore: ObservableObject {
     private func stashRoot() {
         guard let old = chatID else { return }
         if isRoot {
-            chatCache[old] = files
+            setChatCache(chatID: old, files: files)
         } else if let root = cache[Self.rootKey] {
-            chatCache[old] = root
+            setChatCache(chatID: old, files: root)
+        }
+    }
+
+    /// Write one chat's root list, then trim the LRU: oldest chats go
+    /// first, the currently visible chat is never evicted (it repaints
+    /// from here on the next refresh).
+    private func setChatCache(chatID: String, files: [SharedFile]) {
+        chatCache[chatID] = files
+        chatCacheOrder.removeAll { $0 == chatID }
+        chatCacheOrder.append(chatID)
+        while chatCache.count > Self.maxChatCacheEntries {
+            guard let victim = chatCacheOrder.first(where: { $0 != self.chatID })
+                ?? chatCacheOrder.first(where: { $0 != chatID })
+            else { break }
+            chatCache.removeValue(forKey: victim)
+            chatCacheOrder.removeAll { $0 == victim }
         }
     }
 
@@ -521,6 +566,11 @@ public final class SharedFilesStore: ObservableObject {
     private var lookedUp: Set<String> = []
     /// Lookups per conversation (a long history never fans out).
     public static let maxAttachmentLookups = 50
+    /// F4: `attachmentFiles` (above) is bounded independently of the
+    /// lookup count — a chat whose messages each share many files stays
+    /// capped in both rows and bytes (oldest lookups shed first).
+    public static let maxAttachmentFiles = 200
+    public static let maxAttachmentBytes: UInt64 = 4 * 1024 * 1024
 
     /// Look up the files one message shares when its attachment refs
     /// miss the loaded Shared list. One request per message per
@@ -542,7 +592,10 @@ public final class SharedFilesStore: ObservableObject {
             else { return }
             let known = Set(attachmentFiles.map(\.id))
             let fresh = resp.files.filter { !known.contains($0.id) }
-            if !fresh.isEmpty { attachmentFiles += fresh }
+            if !fresh.isEmpty {
+                attachmentFiles += fresh
+                trimAttachments()
+            }
         }
     }
 
@@ -551,13 +604,32 @@ public final class SharedFilesStore: ObservableObject {
         attachmentsChatID == chatID && lookedUp.contains(messageID)
     }
 
+    /// F4: shed oldest attachment rows past the count/byte caps.
+    private func trimAttachments() {
+        while attachmentFiles.count > Self.maxAttachmentFiles
+            || attachmentFiles.reduce(0, { $0 + $1.size }) > Self.maxAttachmentBytes
+        {
+            guard !attachmentFiles.isEmpty else { break }
+            attachmentFiles.removeFirst()
+        }
+    }
+
+    /// F4: cached root-list count (tests).
+    func chatCacheCount() -> Int { chatCache.count }
+    /// F4: is this chat's root list cached (tests).
+    func chatCacheContains(_ chatID: String) -> Bool { chatCache[chatID] != nil }
+    /// F4: cached attachment rows + bytes (tests).
+    func attachmentUsage() -> (count: Int, bytes: UInt64) {
+        (attachmentFiles.count, attachmentFiles.reduce(0, { $0 + $1.size }))
+    }
+
     /// Demo mode: canned files offline (no core). Resets nav, seeds cache.
     public func showDemo(chatID: String, files: [SharedFile]) {
         stashRoot()
         self.chatID = chatID
         crumbs = []
         cache = [Self.rootKey: files]
-        chatCache[chatID] = files
+        setChatCache(chatID: chatID, files: files)
         self.files = files
         isDemo = true
         state = files.isEmpty ? .empty : .loaded
@@ -645,7 +717,7 @@ public final class SharedFilesStore: ObservableObject {
                 if item.chatID == self.chatID, self.isRoot {
                     files = Self.upsert(resp.file, into: files)
                     cache[Self.rootKey] = files
-                    chatCache[item.chatID] = files
+                    setChatCache(chatID: item.chatID, files: files)
                     state = .loaded
                 } else if item.chatID == self.chatID {
                     // Drilled in: the FFI lands files in the chat root,
@@ -653,12 +725,12 @@ public final class SharedFilesStore: ObservableObject {
                     var root = cache[Self.rootKey] ?? chatCache[item.chatID] ?? []
                     root = Self.upsert(resp.file, into: root)
                     cache[Self.rootKey] = root
-                    chatCache[item.chatID] = root
+                    setChatCache(chatID: item.chatID, files: root)
                 } else {
                     // Viewing another chat: stash for its next open().
                     var known = chatCache[item.chatID] ?? []
                     known = Self.upsert(resp.file, into: known)
-                    chatCache[item.chatID] = known
+                    setChatCache(chatID: item.chatID, files: known)
                 }
             } catch {
                 // The banner belongs to the owning view: a failure for a
@@ -766,10 +838,14 @@ public final class SharedFilesStore: ObservableObject {
         }
     }
 
-    /// Cached sharing link for one file (createLink result, or the
-    /// row's own share_url when core filled it). Nil until linked.
-    public func link(for file: SharedFile) -> String? {
-        links[file.id] ?? file.share_url
+    /// Cached sharing link for one file + scope (createLink result).
+    /// Nil until linked for that scope. The row's own share_url is
+    /// deliberately NOT a fallback: it carries no scope, so reusing
+    /// it would copy a broader link than asked for.
+    public func link(for file: SharedFile, scope: String = "organization") -> String? {
+        guard let drive = file.drive_id else { return nil }
+        let key = SharedFileLink.cacheKey(account: accountID, drive: drive, item: file.id, scope: scope)
+        return links[key]
     }
 
     /// Create a view-only sharing link via core and copy it to the
@@ -777,29 +853,45 @@ public final class SharedFilesStore: ObservableObject {
     /// refetching (createLink is idempotent server-side anyway).
     /// No-op without a drive_id; demo mode fabricates a stable link.
     public func shareLink(_ file: SharedFile, scope: String = "organization") {
-        if let cached = link(for: file) {
+        guard let drive = file.drive_id else { return }
+        let want = SharedFileLink.normalizeScope(scope)
+        let key = SharedFileLink.cacheKey(account: accountID, drive: drive, item: file.id, scope: want)
+        if let cached = links[key] {
             copyLinkFn(cached)
             return
         }
-        guard let drive = file.drive_id else { return }
         if isDemo {
             let demo = SharedFileLink.demoLink(for: file.id)
-            links[file.id] = demo
+            links[key] = demo
             files = files.map { $0.id == file.id ? $0.withShareURL(demo) : $0 }
             copyLinkFn(demo)
             return
         }
-        guard !linkingIDs.contains(file.id) else { return }
-        linkingIDs.insert(file.id)
+        guard !linkingIDs.contains(key) else { return }
+        linkingIDs.insert(key)
         let fetcher = linkFetcher
         let itemID = file.id
+        let account = accountID
+        let gen = openGeneration
         Task {
-            defer { linkingIDs.remove(itemID) }
+            defer { linkingIDs.remove(key) }
             do {
                 let resp = try await Task.blocking {
-                    try fetcher(drive, itemID, scope)
+                    try fetcher(drive, itemID, want)
                 }.value
-                links[itemID] = resp.link
+                // A late completion after an account/chat switch is
+                // dropped silently: no cache write, no row stamp, no
+                // pasteboard copy into the new context.
+                guard account == self.accountID, gen == self.openGeneration else { return }
+                // Validate a RETURNED scope: a broader link than asked
+                // for is never cached/copied. A missing scope (legacy
+                // core/Graph responses without one) is trusted under
+                // the requested scope — cross-scope safety comes from
+                // the cache key, not the label.
+                if let got = resp.scope.map(SharedFileLink.normalizeScope), got != want {
+                    throw CoreCallError.failed("files_link: scope mismatch (asked \(want))")
+                }
+                links[key] = resp.link
                 files = files.map { $0.id == itemID ? $0.withShareURL(resp.link) : $0 }
                 copyLinkFn(resp.link)
             } catch {
@@ -810,26 +902,97 @@ public final class SharedFilesStore: ObservableObject {
 
     // MARK: - om-i3-manage: rename/move/copy/delete
 
+    /// The context a manage op captured at dispatch: its chat, its
+    /// owning level, and the browse generation. A completion whose
+    /// chat or generation moved on is dropped — never patched into a
+    /// list it no longer belongs to (stale resurrection via back()).
+    private struct ManageScope {
+        let chat: String?
+        let key: String
+        let gen: Int
+        /// The open folder at dispatch (nil at a listing root).
+        let folder: String?
+    }
+
+    private func manageScope() -> ManageScope {
+        ManageScope(
+            chat: chatID, key: currentKey, gen: openGeneration,
+            folder: crumbs.last?.itemID)
+    }
+
+    /// Apply a confirmed manage result to its owning level cache (and
+    /// the visible list when still on that level). Returns false for
+    /// a stale completion (chat switched or list reloaded): callers
+    /// then touch nothing, not even state.
+    @discardableResult
+    private func applyManaged(
+        _ scope: ManageScope, update: (inout [SharedFile]) -> Void
+    ) -> Bool {
+        guard scope.chat == chatID, scope.gen == openGeneration else { return false }
+        var level = scope.key == currentKey ? files : (cache[scope.key] ?? [])
+        update(&level)
+        cache[scope.key] = level
+        if scope.key == currentKey { files = level }
+        return true
+    }
+
+    /// Patch the conversation aggregate + revisit snapshot when they
+    /// hold the row (rename/delete land there too; a plain `files`
+    /// patch would be resurrected from these on back()/revisit).
+    /// Updates only touch rows already present — they never prepend
+    /// a foreign level's file into the aggregate.
+    private func patchAggregates(chat: String?, update: (inout [SharedFile]) -> Void) {
+        guard let chat else { return }
+        if var root = cache[Self.rootKey] {
+            let before = root
+            update(&root)
+            if root != before { cache[Self.rootKey] = root }
+        }
+        if var snap = chatCache[chat] {
+            let before = snap
+            update(&snap)
+            if snap != before { chatCache[chat] = snap }
+        }
+    }
+
+    /// Presence-safe upsert for aggregates: replaces the row in place
+    /// when present, leaves the list untouched otherwise (never
+    /// prepends a foreign level's file).
+    private static func upsertPresent(_ file: SharedFile, into list: [SharedFile]) -> [SharedFile] {
+        guard list.contains(where: { $0.id == file.id }) else { return list }
+        return upsert(file, into: list)
+    }
+
     /// Rename via core PATCH. Demo mode renames the row locally.
     /// No-op without a drive_id (offline rows) or when blank/unchanged.
     public func rename(_ file: SharedFile, to newName: String) {
         let name = newName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty, name != file.name, !managingIDs.contains(file.id) else { return }
         if isDemo {
-            files = Self.renamed(file.id, to: name, in: files)
+            let scope = manageScope()
+            if applyManaged(scope, update: { list in
+                list = Self.renamed(file.id, to: name, in: list)
+            }) { patchAggregates(chat: scope.chat) { list in
+                list = Self.renamed(file.id, to: name, in: list)
+            } }
             return
         }
         guard let drive = file.drive_id else { return }
         managingIDs.insert(file.id)
         let fetcher = renameFetcher
         let itemID = file.id
+        let scope = manageScope()
         Task {
             defer { managingIDs.remove(itemID) }
             do {
                 let resp = try await Task.blocking {
                     try fetcher(drive, itemID, name)
                 }.value
-                files = Self.upsert(resp.file, into: files)
+                if applyManaged(scope, update: { list in
+                    list = Self.upsert(resp.file, into: list)
+                }) { patchAggregates(chat: scope.chat) { list in
+                    list = Self.upsertPresent(resp.file, into: list)
+                } }
             } catch {
                 state = .error(Self.message(for: error))
             }
@@ -848,25 +1011,43 @@ public final class SharedFilesStore: ObservableObject {
         guard !folder.isEmpty, !managingIDs.contains(file.id) else { return }
         if isDemo {
             guard folder != openFolderID else { return }
-            files = Self.removed(file.id, from: files)
-            if files.isEmpty { state = .empty }
+            let scope = manageScope()
+            if applyManaged(scope, update: { list in
+                list = Self.removed(file.id, from: list)
+            }), scope.key == currentKey, files.isEmpty {
+                state = .empty
+            }
             return
         }
         guard let drive = file.drive_id else { return }
         managingIDs.insert(file.id)
         let fetcher = moveFetcher
         let itemID = file.id
+        let scope = manageScope()
+        let destKey = "\(drive)\n\(folder)"
         Task {
             defer { managingIDs.remove(itemID) }
             do {
                 let resp = try await Task.blocking {
                     try fetcher(drive, itemID, folder)
                 }.value
-                if folder == openFolderID {
-                    files = Self.upsert(resp.file, into: files)
-                } else {
-                    files = Self.removed(itemID, from: files)
-                    if files.isEmpty { state = .empty }
+                if folder == scope.folder {
+                    if applyManaged(scope, update: { list in
+                        list = Self.upsert(resp.file, into: list)
+                    }) { patchAggregates(chat: scope.chat) { list in
+                        list = Self.upsertPresent(resp.file, into: list)
+                    } }
+                } else if applyManaged(scope, update: { list in
+                    list = Self.removed(itemID, from: list)
+                }) {
+                    // The destination level (when cached) no longer
+                    // matches the server: drop it so the next visit
+                    // refetches instead of showing a stale list.
+                    if destKey != scope.key { cache.removeValue(forKey: destKey) }
+                    patchAggregates(chat: scope.chat) { list in
+                        list = Self.upsertPresent(resp.file, into: list)
+                    }
+                    if scope.key == currentKey, files.isEmpty { state = .empty }
                 }
             } catch {
                 state = .error(Self.message(for: error))
@@ -909,9 +1090,11 @@ public final class SharedFilesStore: ObservableObject {
 
     /// New Folder via core POST (Graph `.../children`); the folder lands
     /// in the open listing. Demo mode appends the folder row in memory.
-    /// Live without a drive (offline rows) no-ops, as does a channel
-    /// root: the drive root is the site root there, not the channel
-    /// folder — drill in first.
+    /// Live requires an explicit writable destination: the open folder.
+    /// The chat/channel root is an aggregate, not a drive folder — a
+    /// first-file drive guess could target the wrong drive — so mkdir
+    /// at the root no-ops (drill in first). This also covers channel
+    /// roots, whose drive root is the site root, not the channel folder.
     public func mkdir(_ name: String) {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
@@ -924,20 +1107,27 @@ public final class SharedFilesStore: ObservableObject {
                 id: id, name: trimmed,
                 drive_id: files.first?.drive_id ?? "demo-drive-1",
                 modified: Self.nowStamp(), is_folder: true)
-            files = Self.upsert(folder, into: files)
-            state = .loaded
+            let scope = manageScope()
+            if applyManaged(scope, update: { list in
+                list = Self.upsert(folder, into: list)
+            }), scope.key == currentKey {
+                state = .loaded
+            }
             return
         }
-        let drive = crumbs.last?.driveID ?? files.first?.drive_id
-        let parent = crumbs.last?.itemID ?? "root"
-        guard let drive else { return }
-        if crumbs.isEmpty, ChannelTabsStore.isChannelID(chatID ?? "") { return }
+        guard let crumb = crumbs.last else { return }
         let fetcher = mkdirFetcher
+        let scope = manageScope()
         Task {
             do {
-                let resp = try await Task.blocking { try fetcher(drive, parent, trimmed) }.value
-                files = Self.upsert(resp.file, into: files)
-                state = .loaded
+                let resp = try await Task.blocking {
+                    try fetcher(crumb.driveID, crumb.itemID, trimmed)
+                }.value
+                if applyManaged(scope, update: { list in
+                    list = Self.upsert(resp.file, into: list)
+                }), scope.key == currentKey {
+                    state = .loaded
+                }
             } catch {
                 state = .error(Self.message(for: error))
             }
@@ -947,28 +1137,64 @@ public final class SharedFilesStore: ObservableObject {
     /// Delete via core DELETE. Demo mode removes the row locally.
     /// Without a drive_id there is nothing server-side to delete: the row
     /// is dropped locally so the list still reflects the user's intent.
+    /// Every confirmed deletion records a composite key in
+    /// `confirmedDeletedKeys` (a missing row is only "not on this page";
+    /// only these keys are known-deleted).
     public func delete(_ file: SharedFile) {
         guard !managingIDs.contains(file.id) else { return }
         guard let drive = file.drive_id, !isDemo else {
-            files = Self.removed(file.id, from: files)
-            if files.isEmpty { state = .empty }
+            if isDemo { return dropLocal(file) }
+            let scope = manageScope()
+            if applyManaged(scope, update: { list in
+                list = Self.removed(file.id, from: list)
+            }) {
+                patchAggregates(chat: scope.chat) { list in
+                    list = Self.removed(file.id, from: list)
+                }
+                recordConfirmedDelete(chat: scope.chat, id: file.id)
+                if scope.key == currentKey, files.isEmpty { state = .empty }
+            }
             return
         }
         managingIDs.insert(file.id)
         let fetcher = deleteFetcher
         let itemID = file.id
+        let scope = manageScope()
         Task {
             defer { managingIDs.remove(itemID) }
             do {
                 let resp = try await Task.blocking {
                     try fetcher(drive, itemID)
                 }.value
-                files = Self.removed(resp.id, from: files)
-                if files.isEmpty { state = .empty }
+                if applyManaged(scope, update: { list in
+                    list = Self.removed(resp.id, from: list)
+                }) {
+                    patchAggregates(chat: scope.chat) { list in
+                        list = Self.removed(resp.id, from: list)
+                    }
+                    recordConfirmedDelete(chat: scope.chat, id: resp.id)
+                    if scope.key == currentKey, files.isEmpty { state = .empty }
+                }
             } catch {
                 state = .error(Self.message(for: error))
             }
         }
+    }
+
+    /// Demo-only local drop (no confirmed-delete event: demo rows are
+    /// fixtures, and demo popouts resolve from DemoData, not events).
+    private func dropLocal(_ file: SharedFile) {
+        let scope = manageScope()
+        if applyManaged(scope, update: { list in
+            list = Self.removed(file.id, from: list)
+        }), scope.key == currentKey, files.isEmpty {
+            state = .empty
+        }
+    }
+
+    private func recordConfirmedDelete(chat: String?, id: String) {
+        guard let chat, !id.isEmpty else { return }
+        confirmedDeletedKeys.insert(FilePopOutStore.key(chatID: chat, fileID: id))
     }
 
     /// ~/Downloads/<sanitized filename> (pure, testable). D13: the

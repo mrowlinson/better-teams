@@ -41,12 +41,24 @@ final class ChannelRightsTests: XCTestCase {
                        .denied("Only team owners can delete channels in this team."))
         XCTAssertEqual(ChannelRights.evaluate(.edit, isGeneral: false, isOwner: false, settings: no).reason,
                        "Only team owners can edit channels in this team.")
-        // Member with it open, or unknown: allowed (Teams decides).
+        // Member with it open: allowed (Teams decides).
         let yes = TeamMemberSettings(allowDeleteChannels: true, allowCreateUpdateChannels: true)
         XCTAssertTrue(ChannelRights.evaluate(.delete, isGeneral: false, isOwner: false, settings: yes).isAllowed)
-        XCTAssertTrue(ChannelRights.evaluate(.delete, isGeneral: false, isOwner: false, settings: nil).isAllowed)
-        // Ownership unknown never denies, even with the setting closed.
-        XCTAssertTrue(ChannelRights.evaluate(.delete, isGeneral: false, isOwner: nil, settings: no).isAllowed)
+        // Member with it unknown: denied (fail closed).
+        XCTAssertEqual(ChannelRights.evaluate(.delete, isGeneral: false, isOwner: false, settings: nil),
+                       .denied("Only team owners can delete channels in this team."))
+        // Ownership unknown denies, even with the setting closed.
+        XCTAssertEqual(ChannelRights.evaluate(.delete, isGeneral: false, isOwner: nil, settings: no),
+                       .denied("Couldn't confirm team ownership, so this channel can't be deleted."))
+        // Private/shared: owner allowed regardless of settings, anyone else refused.
+        XCTAssertTrue(ChannelRights.evaluate(.delete, isGeneral: false, isOwner: true, settings: no,
+                                             isPrivateOrShared: true).isAllowed)
+        XCTAssertEqual(ChannelRights.evaluate(.delete, isGeneral: false, isOwner: false, settings: yes,
+                                              isPrivateOrShared: true),
+                       .denied("Only team owners can delete private or shared channels."))
+        XCTAssertEqual(ChannelRights.evaluate(.edit, isGeneral: false, isOwner: nil, settings: yes,
+                                              isPrivateOrShared: true),
+                       .denied("Only team owners can edit private or shared channels."))
         // General: never deletable, even for an owner; still editable.
         XCTAssertEqual(ChannelRights.evaluate(.delete, isGeneral: true, isOwner: true, settings: yes),
                        .denied("The General channel can't be deleted."))
@@ -68,8 +80,8 @@ final class ChannelRightsTests: XCTestCase {
         // Member, delete closed / edit open.
         XCTAssertFalse(vm.permission(.delete, teamID: "mem", channelID: "m2").isAllowed)
         XCTAssertTrue(vm.permission(.edit, teamID: "mem", channelID: "m2").isAllowed)
-        // Roster unreadable: unknown owner stays allowed, General still guarded by name.
-        XCTAssertTrue(vm.permission(.delete, teamID: "unk", channelID: "u2").isAllowed)
+        // Roster unreadable: unknown owner denies (fail closed), General still guarded by name.
+        XCTAssertFalse(vm.permission(.delete, teamID: "unk", channelID: "u2").isAllowed)
         XCTAssertFalse(vm.permission(.delete, teamID: "unk", channelID: "u1").isAllowed)
     }
 

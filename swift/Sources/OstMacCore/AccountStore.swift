@@ -184,19 +184,23 @@ public final class AccountStore: ObservableObject {
     /// Record a completed sign-in: appends the account (unknown
     /// profiles only), activates it, flips the core profile.
     /// Returns false when the core profile flip fails (record kept,
-    /// active unchanged).
+    /// active unchanged; the gate desynchronizes via the throw, so
+    /// gated ops refuse until a later switch succeeds).
+    /// Async: the flip suspends on a worker (Task.blocking) instead
+    /// of parking MainActor on the profile gate (review-acc1 A2).
     @discardableResult
     public func completeAdd(
         profile: String, displayName: String, upn: String? = nil, userID: String? = nil
-    ) -> Bool {
+    ) async -> Bool {
         if !accounts.contains(where: { $0.id == profile }) {
             accounts.append(AccountRecord(
                 id: profile, displayName: displayName, upn: upn,
                 userID: userID, addedAt: Date().timeIntervalSince1970))
         }
         _ = vm(for: profile)
+        let flip = profileSetFn
         do {
-            _ = try profileSetFn(profile)
+            _ = try await Task.blocking { try flip(profile) }.value
         } catch {
             persist()
             return false
@@ -224,18 +228,23 @@ public final class AccountStore: ObservableObject {
 
     /// Switch accounts in one transaction: drain realtime → flip core
     /// profile → re-stamp UI state → resume. Unknown ids and the
-    /// current active id are no-ops (true). A failed core flip keeps
-    /// the old account active and resumes its realtime (false).
+    /// current active id are no-ops (true). A failed core flip leaves
+    /// everything untouched and returns false WITHOUT resuming: the
+    /// profile is unconfirmed (the gate desynchronizes via the throw),
+    /// so repointing auth or restarting reads would claim the wrong
+    /// identity (review-acc1 A2). Async: the flip suspends on a worker
+    /// (Task.blocking) instead of parking MainActor on the profile
+    /// gate while a window op holds it.
     @discardableResult
-    public func switchTo(_ id: String) -> Bool {
+    public func switchTo(_ id: String) async -> Bool {
         guard accounts.contains(where: { $0.id == id }) else { return true }
         guard id != activeID else { return true }
         guard let record = accounts.first(where: { $0.id == id }) else { return true }
         hooks.drainRealtime()
+        let flip = profileSetFn
         do {
-            _ = try profileSetFn(id)
+            _ = try await Task.blocking { try flip(id) }.value
         } catch {
-            hooks.resume()
             return false
         }
         activeID = id
@@ -249,14 +258,19 @@ public final class AccountStore: ObservableObject {
     /// Remove one account: its core tokens/profile file go, its
     /// namespaced caches go, its VM goes. Removing the active account
     /// falls through to the next account (or clears all when last).
-    /// Unknown ids are a no-op (true).
+    /// Unknown ids are a no-op (true). A failed fallthrough flip
+    /// returns false (no silent swallow — the UI re-stamped, but the
+    /// profile is unconfirmed and the gate refuses ops until a later
+    /// switch succeeds). Async: core calls suspend on a worker
+    /// (Task.blocking) instead of parking MainActor (review-acc1 A2).
     @discardableResult
-    public func removeAccount(_ id: String) -> Bool {
+    public func removeAccount(_ id: String) async -> Bool {
         guard let record = accounts.first(where: { $0.id == id }) else { return true }
         let wasActive = (id == activeID)
         if wasActive { hooks.drainRealtime() }
+        let signOut = signOutFn
         do {
-            _ = try signOutFn(id)
+            _ = try await Task.blocking { try signOut(id) }.value
         } catch {
             if wasActive { hooks.resume() }
             return false
@@ -267,15 +281,28 @@ public final class AccountStore: ObservableObject {
         if wasActive {
             if let next = accounts.first {
                 activeID = next.id
-                // Best-effort core flip; UI still re-stamps to `next`
-                // even if the flip fails (its refresh will surface it).
-                _ = try? profileSetFn(next.id)
+                let flip = profileSetFn
+                let target = next.id
+                do {
+                    _ = try await Task.blocking { try flip(target) }.value
+                } catch {
+                    persist()
+                    return false
+                }
                 hooks.resetForAccount(next)
                 refreshAll()
                 hooks.resume()
             } else {
                 activeID = nil
-                _ = try? profileSetFn(AccountProfile.defaultID)
+                let flip = profileSetFn
+                do {
+                    _ = try await Task.blocking {
+                        try flip(AccountProfile.defaultID)
+                    }.value
+                } catch {
+                    persist()
+                    return false
+                }
                 hooks.emptied()
             }
         }

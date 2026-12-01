@@ -18,13 +18,22 @@ public enum MessageTranslation {
 
     // MARK: - Availability gate (accept 5)
 
+    private static let availabilityLock = NSLock()
+    private static var _availabilityOverride: Bool?
+
     /// Test seam: forces `isAvailable` either way (macOS-14 branch is
     /// covered without old-OS CI). Nil (production) reads the OS gate.
-    public static var availabilityOverride: Bool?
+    /// Locked deprecated shim: prefer injecting `availability:` into
+    /// `TranslationStore.init` (per-store isolation, no global flips).
+    @available(*, deprecated, message: "Inject availability: into TranslationStore.init instead")
+    public static var availabilityOverride: Bool? {
+        get { availabilityLock.withLock { _availabilityOverride } }
+        set { availabilityLock.withLock { _availabilityOverride = newValue } }
+    }
 
     /// True when the on-device Translation framework can run (macOS 15+).
     public static var isAvailable: Bool {
-        if let forced = availabilityOverride { return forced }
+        if let forced = availabilityLock.withLock({ _availabilityOverride }) { return forced }
         if #available(macOS 15, *) { return true }
         return false
     }

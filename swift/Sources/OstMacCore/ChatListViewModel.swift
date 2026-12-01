@@ -476,16 +476,16 @@ public final class ChatListViewModel: ObservableObject, ChatSelection {
         }
     }
 
-    /// Block one 1:1 thread's user: record the block, then drop the row
-    /// locally and migrate the selection. Synchronous and local-only
-    /// (Teams exposes no block endpoint — enforcement is the hidden row
-    /// plus the app's notify/unread/mention gates). Unknown or blank
-    /// ids are a no-op.
-    public func block(chatID: String) {
+    /// Block one 1:1 thread's user: record the block (thread id + mate
+    /// id when the caller knows it), then drop the row locally and
+    /// migrate the selection. Synchronous and local-only (Teams exposes
+    /// no block endpoint — enforcement is the hidden row plus the app's
+    /// notify/unread/mention gates). Unknown or blank ids are a no-op.
+    public func block(chatID: String, mateID: String? = nil) {
         let id = chatID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !id.isEmpty else { return }
         guard let row = chatByID[id] else { return }
-        blocked.block(chatID: id, name: row.name)
+        blocked.block(chatID: id, name: row.name, mateID: mateID)
         removeLocally(chatID: id)
     }
 

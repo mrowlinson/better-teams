@@ -166,6 +166,21 @@ final class ThreadSummaryTests: XCTestCase {
         XCTAssertEqual(runner.calls.count, 2, "new message invalidates")
     }
 
+    func testCacheMissOnSenderChange() async {
+        // Same ids + content, different attribution: a re-tap must run,
+        // not replay the other sender's summary.
+        let (store, _, _, runner) = store()
+        store.adopt(CatchUpConfig(provider: .onDevice, enabled: true))
+        await store.summarize(messages: thread(5), chatID: "chat-a")
+        XCTAssertEqual(runner.calls.count, 1)
+        var recast = thread(5)
+        recast[2] = ChatMessage(
+            id: recast[2].id, sender: "Someone Else",
+            timestamp: recast[2].timestamp, content: recast[2].content)
+        await store.summarize(messages: recast, chatID: "chat-a")
+        XCTAssertEqual(runner.calls.count, 2, "sender change must invalidate")
+    }
+
     func testCacheMissOnEdit() async {
         let (store, _, _, runner) = store()
         store.adopt(CatchUpConfig(provider: .onDevice, enabled: true))
@@ -245,13 +260,17 @@ final class ThreadSummaryTests: XCTestCase {
 
 /// Touch-counting key store (local copy — CatchUpTests' is private).
 private final class CountingKeyStore2: CatchUpKeyStore, @unchecked Sendable {
-    var key: String?
-    var loads = 0
-    var saves = 0
+    private let lock = NSLock()
+    private var _key: String?
+    private var _loads = 0
+    private var _saves = 0
 
-    init(key: String? = nil) { self.key = key }
+    var loads: Int { lock.withLock { _loads } }
+    var saves: Int { lock.withLock { _saves } }
 
-    func load() -> String? { loads += 1; return key }
-    func save(_ key: String) { saves += 1; self.key = key.isEmpty ? nil : key }
-    func clear() { key = nil }
+    init(key: String? = nil) { self._key = key }
+
+    func load() -> String? { lock.withLock { _loads += 1; return _key } }
+    func save(_ key: String) { lock.withLock { _saves += 1; _key = key.isEmpty ? nil : key } }
+    func clear() { lock.withLock { _key = nil } }
 }

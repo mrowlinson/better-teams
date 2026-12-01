@@ -61,11 +61,22 @@ public final class MessageHistoryCache: @unchecked Sendable {
     }
 
     /// Disk copies keep at most this many newest messages (memory keeps
-    /// the whole loaded list for the session).
+    /// a smaller window — see `maxMemoryMessages`).
     public static let maxDiskMessages = 2000
+    /// F4: memory keeps at most this many newest messages per chat
+    /// (independent of the disk window above).
+    public static let maxMemoryMessages = 1000
+    /// F4: most chats kept in memory (oldest chat evicted first).
+    public static let maxMemoryChats = 50
+    /// F4: longest `ChatMessage.raw` kept for render mining (mention
+    /// tint, attachment refs). Hostile blobs truncate to this prefix;
+    /// realistic bubbles are far smaller.
+    public static let maxRawBytes = 16 * 1024
 
     private let lock = NSLock()
     private var memory: [String: Entry] = [:]
+    /// F4: chat insertion order (front = oldest) for the chat-count cap.
+    private var memoryOrder: [String] = []
     /// Shared-namespace generation key (path-based for disk caches, unique
     /// per memory-only instance). Bumped by removeAll; queued disk writes
     /// from an older generation drop.
@@ -136,12 +147,17 @@ public final class MessageHistoryCache: @unchecked Sendable {
         // A newer entry may have been installed while disk was read:
         // memory always wins; disk only fills an empty slot.
         if let current = memory[chatID] {
+            touchMemoryLocked(chatID: chatID)
             lock.unlock()
             return current
         }
-        memory[chatID] = e
+        // F4: disk holds the wide window; memory keeps its own.
+        let windowed = Self.diskEntry(e, cap: Self.maxMemoryMessages)
+        memory[chatID] = windowed
+        touchMemoryLocked(chatID: chatID)
+        trimMemoryLocked(except: chatID)
         lock.unlock()
-        return e
+        return windowed
     }
 
     /// Remember a chat's loaded list + older-page cursor. Memory updates
@@ -153,9 +169,16 @@ public final class MessageHistoryCache: @unchecked Sendable {
             clear(chatID: chatID)
             return
         }
-        let entry = Entry(messages: messages, pageToken: pageToken, endOfHistory: pageToken == nil)
+        let entry = Entry(
+            messages: Self.truncateRaw(messages), pageToken: pageToken,
+            endOfHistory: pageToken == nil)
         lock.lock()
-        memory[chatID] = entry
+        // F4: memory keeps its own smaller window; the disk copy keeps
+        // the full `maxDiskMessages` window. Trimming either end drops
+        // the cursor (it points before the trimmed-away oldest rows).
+        memory[chatID] = Self.diskEntry(entry, cap: Self.maxMemoryMessages)
+        touchMemoryLocked(chatID: chatID)
+        trimMemoryLocked(except: chatID)
         lock.unlock()
         let gen = CacheQueueOwners.shared.currentGeneration(key: namespaceKey)
         guard let dir = directory else { return }
@@ -170,10 +193,48 @@ public final class MessageHistoryCache: @unchecked Sendable {
         }
     }
 
+    /// F4: truncate hostile `raw` HTML to a render-sufficient prefix.
+    /// Mining (mentions, attachment refs) only reads the head of a
+    /// bubble; the cap keeps one giant paste from pinning megabytes.
+    public static func truncateRaw(_ messages: [ChatMessage]) -> [ChatMessage] {
+        messages.map { m in
+            guard let raw = m.raw, raw.utf8.count > maxRawBytes else { return m }
+            var t = m
+            t.raw = String(raw.prefix(maxRawBytes))
+            return t
+        }
+    }
+
+    /// Move a chat to the young end (call with the lock held).
+    private func touchMemoryLocked(chatID: String) {
+        memoryOrder.removeAll { $0 == chatID }
+        memoryOrder.append(chatID)
+    }
+
+    /// Evict oldest chats past the memory chat cap (call with the lock
+    /// held). The chat just written/loaded is never the victim.
+    private func trimMemoryLocked(except current: String) {
+        while memory.count > Self.maxMemoryChats {
+            guard let victim = memoryOrder.first(where: { $0 != current })
+                ?? memoryOrder.first
+            else { break }
+            memory.removeValue(forKey: victim)
+            memoryOrder.removeAll { $0 == victim }
+        }
+    }
+
+    /// F4: memory chat count (tests).
+    func memoryChatCount() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return memory.count
+    }
+
     /// Forget one chat now (memory) and delete its file behind (disk).
     private func clear(chatID: String) {
         lock.lock()
         memory[chatID] = nil
+        memoryOrder.removeAll { $0 == chatID }
         lock.unlock()
         let gen = CacheQueueOwners.shared.currentGeneration(key: namespaceKey)
         guard let dir = directory else { return }
@@ -201,6 +262,7 @@ public final class MessageHistoryCache: @unchecked Sendable {
         CacheQueueOwners.shared.invalidate(key: namespaceKey)
         lock.lock()
         memory.removeAll()
+        memoryOrder.removeAll()
         lock.unlock()
         guard let dir = directory else { return }
         queue.sync {

@@ -7,14 +7,17 @@ public enum PersonChat {
     /// Graph user ref for one directory hit: the AAD id when set,
     /// else the work email (Graph binds either). Nil when both are
     /// missing/blank (the pick falls back to the v1 copy behavior).
+    /// Refs are validated AND returned trimmed (review-misc6: the old
+    /// code checked the trimmed text but handed back the padded
+    /// original — normalize the ID once, at the source).
     public static func userRef(for person: TeamMember) -> String? {
-        if let id = person.userId, !id.trimmingCharacters(
-            in: .whitespacesAndNewlines).isEmpty
+        if let id = person.userId?.trimmingCharacters(
+            in: .whitespacesAndNewlines), !id.isEmpty
         {
             return id
         }
-        guard let email = person.email, !email.trimmingCharacters(
-            in: .whitespacesAndNewlines).isEmpty
+        guard let email = person.email?.trimmingCharacters(
+            in: .whitespacesAndNewlines), !email.isEmpty
         else { return nil }
         return email
     }

@@ -179,6 +179,90 @@ final class CatchUpCLITests: XCTestCase {
         }
     }
 
+    // MARK: - review-ai2 (I5): auth sniffing is phrase-based
+
+    func testAuthSniffRejectsBareAuthSubstring() {
+        // "Author"/"authentic" contain "auth" but are not auth failures.
+        XCTAssertFalse(CatchUpCLI.isAuthFailure(
+            stderr: "Author of the message: authentic voices", stdout: ""))
+        XCTAssertFalse(CatchUpCLI.isAuthFailure(
+            stderr: "exit 1", stdout: "login screen snapshot saved"))
+    }
+
+    func testAuthSniffKeepsTrueFailures() {
+        XCTAssertTrue(CatchUpCLI.isAuthFailure(
+            stderr: "error: not authenticated, run `opencode auth login`", stdout: ""))
+        XCTAssertTrue(CatchUpCLI.isAuthFailure(
+            stderr: "HTTP 401", stdout: ""))
+        XCTAssertTrue(CatchUpCLI.isAuthFailure(
+            stderr: "", stdout: "invalid api key"))
+        XCTAssertTrue(CatchUpCLI.isAuthFailure(
+            stderr: "session expired", stdout: ""))
+    }
+
+    // MARK: - review-ai2 (I5): live drain + cancellation (PATH seam)
+
+    /// Install a fake `opencode` at the head of PATH (restored after).
+    /// Returns the dir holding the fake.
+    private func installFakeOpenCode(script: String) throws -> String {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("fake-opencode-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(
+            at: dir, withIntermediateDirectories: true)
+        let exe = dir.appendingPathComponent("opencode")
+        try "#!/bin/sh\n\(script)\n".write(
+            to: exe, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o755], ofItemAtPath: exe.path)
+        let old = ProcessInfo.processInfo.environment["PATH"] ?? ""
+        setenv("PATH", "\(dir.path):\(old)", 1)
+        return old
+    }
+
+    private func restorePATH(_ old: String, dirPrefix: String) {
+        setenv("PATH", old, 1)
+        if let dir = try? FileManager.default.contentsOfDirectory(
+            at: FileManager.default.temporaryDirectory,
+            includingPropertiesForKeys: nil)
+            .first(where: { $0.lastPathComponent.hasPrefix(dirPrefix) })
+        {
+            try? FileManager.default.removeItem(at: dir)
+        }
+    }
+
+    /// 300KB stdout + 200KB stderr: the child would block on full pipes
+    /// if the parent waited for exit before reading.
+    func testLargeOutputDrainsConcurrently() async throws {
+        let old = try installFakeOpenCode(script: "jot -s '' -b B 300000\njot -s '' -b C 200000 >&2")
+        defer { restorePATH(old, dirPrefix: "fake-opencode-") }
+        let runner = ProcessCatchUpCLIRunner()
+        let res = try await runner.run(model: "m", prompt: "p", timeoutSeconds: 10)
+        XCTAssertEqual(res.exitCode, 0)
+        XCTAssertGreaterThanOrEqual(res.stdout.count, 300_000)
+        XCTAssertGreaterThanOrEqual(res.stderr.count, 200_000)
+    }
+
+    /// Cancelling the run task must terminate the child and surface
+    /// cancellation, not swallow it until the timeout.
+    func testCancellationTerminatesChild() async throws {
+        let old = try installFakeOpenCode(script: "sleep 30")
+        defer { restorePATH(old, dirPrefix: "fake-opencode-") }
+        let runner = ProcessCatchUpCLIRunner()
+        let task = Task {
+            try await runner.run(model: "m", prompt: "p", timeoutSeconds: 4)
+        }
+        try? await Task.sleep(nanoseconds: 200_000_000)
+        task.cancel()
+        let start = ProcessInfo.processInfo.systemUptime
+        do {
+            let res = try await task.value
+            XCTFail("expected cancellation, got exit \(res.exitCode)")
+        } catch is CancellationError {
+            // Expected.
+        }
+        XCTAssertLessThan(ProcessInfo.processInfo.systemUptime - start, 4)
+    }
+
     func testErrorMessageExtraction() {
         XCTAssertEqual(
             CatchUpCLI.errorMessage(in: #"{"type":"error","error":{"name":"N","data":{"message":"M"}}}"#),

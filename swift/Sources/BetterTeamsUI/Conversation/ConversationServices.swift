@@ -246,7 +246,10 @@ final class ConversationServices {
     /// check).
     var hasGIFKey: Bool {
         if isDemo { return true }
-        if gifKey?.isEmpty ?? true { gifKey = KlipyClient.storedKey(store: keyStore) }
+        // A denied keychain read degrades to "no GIF key" for this
+        // availability gate only (try?): it never wipes, and an explicit
+        // Save Key still reports its own typed failure in Settings.
+        if gifKey?.isEmpty ?? true { gifKey = try? KlipyClient.storedKey(store: keyStore) }
         return !(gifKey ?? "").isEmpty
     }
 

@@ -173,11 +173,103 @@ final class RulesTests: XCTestCase {
         XCTAssertFalse(KeywordMatch.contains("several things", ["re:sev-?\\d+"]))
     }
 
-    func testInvalidRegexNeverMatches() {
+    func testInvalidRegexWarnedAndDropped() {
+        // Matching still never hits an invalid pattern, but it is no
+        // longer silent: normalizeRules() warns and drops the entry.
         XCTAssertFalse(KeywordMatch.contains("anything", ["re:([unclosed"]))
         XCTAssertFalse(KeywordMatch.contains("anything", ["re:"]))
         XCTAssertFalse(KeywordMatch.contains("", ["outage"]))
         XCTAssertFalse(KeywordMatch.contains("outage", []))
+        XCTAssertEqual(KeywordMatch.invalidRegexEntries(in: ["outage", "re:([unclosed", "re:", "re:sev-?\\d+"]),
+                       ["re:([unclosed", "re:"])
+        // Bad entry dropped with a warning, good entry kept.
+        var c = cfg([NotifyRule(kind: NotifyRule.keywordAllow, value: "outage, re:([unclosed")])
+        let warnings = c.normalizeRules()
+        XCTAssertEqual(warnings.count, 1)
+        XCTAssertTrue(warnings[0].contains("re:([unclosed"))
+        XCTAssertEqual(c.notifyRules.map(\.value), ["outage"])
+        c.applyRules()
+        XCTAssertEqual(c.allowKeywords, ["outage"])
+        // A rule left with no usable entries is dropped as a whole.
+        var d = cfg([NotifyRule(kind: NotifyRule.keywordBlock, value: "re:([unclosed")])
+        XCTAssertFalse(d.normalizeRules().isEmpty)
+        XCTAssertTrue(d.notifyRules.isEmpty)
+    }
+
+    func testCommaOnlyTypesInvalidAndFailClosed() {
+        // ",,," parses to no types: invalid (needs ≥1 type).
+        XCTAssertNotNil(NotifyRule(kind: NotifyRule.messageTypes, value: ",,,").issue())
+        XCTAssertNotNil(NotifyRule(kind: NotifyRule.messageTypes, value: "  , ,").issue())
+        XCTAssertNotNil(NotifyRule(kind: NotifyRule.messageTypes, value: "").issue())
+        XCTAssertNil(NotifyRule(kind: NotifyRule.messageTypes, value: "Text, RichText").issue())
+        // A present enabled emptied rule never resolves to allow-all.
+        let explicit = cfg([NotifyRule(kind: NotifyRule.messageTypes, value: ",,,")])
+        XCTAssertEqual(explicit.effective(forChat: "Team Chat").notifyTypes, [])
+        XCTAssertEqual(decide(msg(), rules: explicit), .skip(reason: "type:Text"))
+        // Absent/disabled keep the allow-all marker.
+        XCTAssertEqual(cfg().effective(forChat: "Team Chat").notifyTypes, [NotifyRule.allowAllMarker])
+        let disabled = cfg([NotifyRule(kind: NotifyRule.messageTypes, value: ",,,", enabled: false)])
+        XCTAssertEqual(disabled.effective(forChat: "Team Chat").notifyTypes, [NotifyRule.allowAllMarker])
+    }
+
+    func testCommaInRegexSurvives() {
+        XCTAssertEqual(NotifyRule.parseKeywords("re:a{1,3}"), ["re:a{1,3}"])
+        XCTAssertEqual(
+            NotifyRule.parseKeywords("outage, re:a{1,3}, urgent"),
+            ["outage", "re:a{1,3}", "urgent"])
+        XCTAssertEqual(
+            NotifyRule.parseKeywords("outage\nre:hi,bye\nurgent"),
+            ["outage", "re:hi,bye", "urgent"])
+        XCTAssertEqual(NotifyRule.parseKeywords("a,,b"), ["a", "b"])
+        XCTAssertTrue(KeywordMatch.contains("aaab", ["re:a{1,3}"]))
+        let c = cfg([NotifyRule(kind: NotifyRule.keywordAllow, value: "outage, re:a{1,3}")])
+        XCTAssertEqual(
+            decide(msg(text: "aaab"), rules: c),
+            .notify(reason: "keyword-allow"))
+    }
+
+    func testPrecompiledMatcherVerdicts() {
+        // Same verdicts as the old per-event compile path, for valid
+        // rules (pins testRegexKeyword/testWordBoundary behavior
+        // through the precompiled gate the filter now reads).
+        let m = KeywordMatcher(keywords: ["outage", "c++", "#release", "re:sev-?\\d+", "re:a{1,3}b"])
+        XCTAssertTrue(m.contains("OUTAGE in prod"))
+        XCTAssertFalse(m.contains("outages reported"))
+        XCTAssertTrue(m.contains("fixed in c++ now"))
+        XCTAssertTrue(m.contains("see #release notes"))
+        XCTAssertTrue(m.contains("sev123 firing"))
+        XCTAssertTrue(m.contains("SEV-9 firing"))
+        XCTAssertFalse(m.contains("several things"))
+        XCTAssertTrue(m.contains("aaab"))
+        XCTAssertFalse(m.contains("quiet"))
+        XCTAssertFalse(m.contains(""))
+        XCTAssertFalse(KeywordMatcher(keywords: []).contains("outage"))
+        // Invalid entries compile to nothing (never match).
+        XCTAssertFalse(KeywordMatcher(keywords: ["re:([unclosed"]).contains("anything"))
+    }
+
+    func testMatcherCaps() {
+        let many = (0..<60).map { "word\($0)" }
+        let m = KeywordMatcher(keywords: many)
+        XCTAssertEqual(m.sources.count, KeywordMatcher.maxPatterns)
+        XCTAssertTrue(m.contains("word0 here"))
+        XCTAssertFalse(m.contains("word59 here"))
+        let far = String(repeating: "x", count: KeywordMatcher.maxInputChars + 100) + "outage"
+        XCTAssertFalse(KeywordMatcher(keywords: ["outage"]).contains(far))
+        XCTAssertTrue(KeywordMatcher(keywords: ["outage"]).contains("outage " + String(repeating: "x", count: 5000)))
+    }
+
+    func testLoadSurfacesNormalizeWarnings() throws {
+        let dir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let path = dir.appendingPathComponent("rules.json").path
+        var c = RulesConfig()
+        c.notifyRules = [NotifyRule(kind: NotifyRule.keywordAllow, value: "re:([unclosed")]
+        try c.save(to: path)
+        let loaded = RulesConfig.loadBestEffortWithWarnings(from: path)
+        XCTAssertFalse(loaded.warnings.isEmpty)
+        XCTAssertTrue(loaded.config.notifyRules.isEmpty)
+        XCTAssertEqual(RulesConfig.loadBestEffort(from: path), loaded.config)
     }
 
     // MARK: per-chat scope + order

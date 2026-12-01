@@ -239,7 +239,7 @@ public enum ChatFilter {
         }
         // Keyword block beats everything below (keeps its reason even
         // on structural/meeting bodies).
-        if KeywordMatch.contains(text, eff.blockKeywords) {
+        if eff.blockMatcher.contains(text) {
             return .skip(reason: "keyword-block")
         }
         // Structural bodies: never notifiable, beat keyword-allow.
@@ -265,7 +265,7 @@ public enum ChatFilter {
         case .normal:
             break
         }
-        if KeywordMatch.contains(text, eff.allowKeywords) {
+        if eff.allowMatcher.contains(text) {
             return .notify(reason: "keyword-allow")
         }
         // Own message?
@@ -320,7 +320,7 @@ public enum ChatFilter {
         signal: MeetingSignal, ownerMRI: String?, eff: EffectiveRules
     ) -> Bool {
         guard signal == .normal else { return false }
-        if KeywordMatch.contains(text, eff.blockKeywords) { return false }
+        if eff.blockMatcher.contains(text) { return false }
         if isOwnMessage(
             senderMRI: message.senderID, senderName: message.sender,
             ownerMRI: ownerMRI, ownerDisplayName: eff.ownerDisplayName,
@@ -383,23 +383,21 @@ public enum KeywordMatch {
     public static let regexPrefix = "re:"
 
     public static func contains(_ text: String, _ keywords: [String]) -> Bool {
-        guard !keywords.isEmpty, !text.isEmpty else { return false }
-        let range = NSRange(text.startIndex..<text.endIndex, in: text)
-        for raw in keywords {
-            let kw = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !kw.isEmpty else { continue }
-            if kw.hasPrefix(regexPrefix) {
-                let pattern = String(kw.dropFirst(regexPrefix.count))
-                guard !pattern.isEmpty,
-                      let re = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive)
-                else { continue }
-                if re.firstMatch(in: text, range: range) != nil { return true }
-            } else {
-                guard let re = try? NSRegularExpression(pattern: wordPattern(for: kw), options: .caseInsensitive) else { continue }
-                if re.firstMatch(in: text, range: range) != nil { return true }
-            }
+        KeywordMatcher(keywords: keywords).contains(text)
+    }
+
+    /// The `re:` entries that can never match (empty pattern or
+    /// uncompilable). Plain entries are always valid (escaped
+    /// literally). Used by normalizeRules() to warn instead of
+    /// silently dropping.
+    public static func invalidRegexEntries(in keywords: [String]) -> [String] {
+        keywords.filter {
+            let kw = $0.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard kw.hasPrefix(regexPrefix) else { return false }
+            let pattern = String(kw.dropFirst(regexPrefix.count))
+            guard !pattern.isEmpty else { return true }
+            return (try? NSRegularExpression(pattern: pattern, options: .caseInsensitive)) == nil
         }
-        return false
     }
 
     /// Escaped literal with `\b` where the phrase edge is a word char.
@@ -412,5 +410,65 @@ public enum KeywordMatch {
 
     static func isWordChar(_ c: Character) -> Bool {
         c.isLetter || c.isNumber || c == "_"
+    }
+}
+
+/// Precompiled keyword matcher: every entry compiled ONCE (plain
+/// entries via the word-boundary pattern, `re:` entries raw), then
+/// reused per message. resolve() builds one per keyword gate, so
+/// the filter never recompiles per event. Caps: the first 50
+/// entries compile (the rest are dropped); matching scans the
+/// first 4096 input chars. Invalid `re:` entries compile to
+/// nothing (never match — normalizeRules() flags them at load).
+public struct KeywordMatcher: Sendable, Equatable {
+    /// Max entries compiled (first N win, in list order).
+    public static let maxPatterns = 50
+    /// Max input chars scanned per contains().
+    public static let maxInputChars = 4096
+
+    /// Source entries, trimmed (the compared identity: same sources
+    /// = same matcher; compiled forms derive from these).
+    public let sources: [String]
+    /// Compiled forms, in source order (invalid entries omitted).
+    let regexes: [NSRegularExpression]
+
+    public init(keywords: [String]) {
+        var sources: [String] = []
+        var regexes: [NSRegularExpression] = []
+        sources.reserveCapacity(min(keywords.count, Self.maxPatterns))
+        regexes.reserveCapacity(min(keywords.count, Self.maxPatterns))
+        for raw in keywords.prefix(Self.maxPatterns) {
+            let kw = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !kw.isEmpty else { continue }
+            sources.append(kw)
+            if kw.hasPrefix(KeywordMatch.regexPrefix) {
+                let pattern = String(kw.dropFirst(KeywordMatch.regexPrefix.count))
+                if !pattern.isEmpty,
+                   let re = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive)
+                {
+                    regexes.append(re)
+                }
+            } else if let re = try? NSRegularExpression(
+                pattern: KeywordMatch.wordPattern(for: kw), options: .caseInsensitive)
+            {
+                regexes.append(re)
+            }
+        }
+        self.sources = sources
+        self.regexes = regexes
+    }
+
+    public static func == (lhs: KeywordMatcher, rhs: KeywordMatcher) -> Bool {
+        lhs.sources == rhs.sources
+    }
+
+    public func contains(_ text: String) -> Bool {
+        guard !regexes.isEmpty, !text.isEmpty else { return false }
+        let head = text.count > Self.maxInputChars ? String(text.prefix(Self.maxInputChars)) : text
+        let range = NSRange(head.startIndex..<head.endIndex, in: head)
+        for re in regexes where re.firstMatch(in: head, range: range) != nil {
+            return true
+        }
+        return false
     }
 }

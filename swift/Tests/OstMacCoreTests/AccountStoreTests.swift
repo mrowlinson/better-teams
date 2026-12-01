@@ -91,7 +91,7 @@ final class AccountStoreTests: XCTestCase {
         XCTAssertEqual(s.accounts[0].displayName, Self.alice)
     }
 
-    func testBeginAddThenCompleteAddActivates() {
+    func testBeginAddThenCompleteAddActivates() async {
         let d = suite("add")
         let profiles = ProfileBox()
         let s = store(d, profiles: profiles)
@@ -99,28 +99,30 @@ final class AccountStoreTests: XCTestCase {
         let pending = s.beginAdd()
         XCTAssertTrue(pending.profile.hasPrefix("acct-"))
         XCTAssertTrue(s.accounts.count == 1) // not listed until complete
-        XCTAssertTrue(s.completeAdd(
-            profile: pending.profile, displayName: Self.bob, upn: Self.bobUPN))
+        let addedBob = await s.completeAdd(
+            profile: pending.profile, displayName: Self.bob, upn: Self.bobUPN)
+        XCTAssertTrue(addedBob)
         XCTAssertEqual(s.accounts.count, 2)
         XCTAssertEqual(s.activeID, pending.profile)
         XCTAssertEqual(profiles.profiles, [pending.profile]) // core flipped once
     }
 
-    func testCompleteAddFailureKeepsRecordButNotActive() {
+    func testCompleteAddFailureKeepsRecordButNotActive() async {
         let d = suite("addfail")
         let profiles = ProfileBox()
         profiles.fail = true
         let s = store(d, profiles: profiles)
         s.adoptLegacy(displayName: Self.alice)
         let pending = s.beginAdd()
-        XCTAssertFalse(s.completeAdd(profile: pending.profile, displayName: Self.bob))
+        let r1 = await s.completeAdd(profile: pending.profile, displayName: Self.bob)
+        XCTAssertFalse(r1)
         XCTAssertEqual(s.accounts.count, 2) // record kept for retry
         XCTAssertEqual(s.activeID, AccountProfile.defaultID) // active unchanged
     }
 
     // MARK: - Switch
 
-    func testSwitchRunsOrderedStages() {
+    func testSwitchRunsOrderedStages() async {
         let d = suite("switch")
         let profiles = ProfileBox()
         let order = OrderBox()
@@ -128,57 +130,69 @@ final class AccountStoreTests: XCTestCase {
         s.adoptLegacy(displayName: Self.alice)
         let pending = s.beginAdd()
         profiles.profiles = []
-        XCTAssertTrue(s.completeAdd(profile: pending.profile, displayName: Self.bob))
+        let r2 = await s.completeAdd(profile: pending.profile, displayName: Self.bob)
+        XCTAssertTrue(r2)
         order.events = []
         profiles.profiles = []
-        XCTAssertTrue(s.switchTo(AccountProfile.defaultID))
+        let r3 = await s.switchTo(AccountProfile.defaultID)
+        XCTAssertTrue(r3)
         XCTAssertEqual(s.activeID, AccountProfile.defaultID)
         XCTAssertEqual(profiles.profiles, [AccountProfile.defaultID])
         XCTAssertEqual(order.events, ["drain", "reset:default", "resume"])
     }
 
-    func testSwitchToActiveOrUnknownIsNoop() {
+    func testSwitchToActiveOrUnknownIsNoop() async {
         let d = suite("noop")
         let profiles = ProfileBox()
         let order = OrderBox()
         let s = store(d, profiles: profiles, order: order)
         s.adoptLegacy(displayName: Self.alice)
-        XCTAssertTrue(s.switchTo(AccountProfile.defaultID)) // already active
-        XCTAssertTrue(s.switchTo("no-such-account")) // unknown
+        let r4 = await s.switchTo(AccountProfile.defaultID)
+        XCTAssertTrue(r4) // already active
+        let r5 = await s.switchTo("no-such-account")
+        XCTAssertTrue(r5) // unknown
         XCTAssertTrue(profiles.profiles.isEmpty)
         XCTAssertTrue(order.events.isEmpty)
         XCTAssertEqual(s.activeID, AccountProfile.defaultID)
     }
 
-    func testSwitchFailureKeepsOldAccountAndResumes() {
+    func testSwitchFailureKeepsOldAccountWithoutResume() async {
         let d = suite("switchfail")
         let profiles = ProfileBox()
         let order = OrderBox()
         let s = store(d, profiles: profiles, order: order)
         s.adoptLegacy(displayName: Self.alice)
         let pending = s.beginAdd()
-        XCTAssertTrue(s.completeAdd(profile: pending.profile, displayName: Self.bob))
+        let r6 = await s.completeAdd(profile: pending.profile, displayName: Self.bob)
+        XCTAssertTrue(r6)
         profiles.fail = true
         order.events = []
-        XCTAssertFalse(s.switchTo(AccountProfile.defaultID))
+        let r7 = await s.switchTo(AccountProfile.defaultID)
+        XCTAssertFalse(r7)
         XCTAssertEqual(s.activeID, pending.profile) // old stays active
-        XCTAssertEqual(order.events, ["drain", "resume"]) // no reset on failure
+        // review-acc1 A2: no reset AND no resume on failure — the
+        // profile is unconfirmed, so repointing auth would claim the
+        // wrong identity (the real gate desynchronizes via the throw).
+        XCTAssertEqual(order.events, ["drain"])
     }
 
     // MARK: - Remove
 
-    func testRemoveInactiveKeepsActiveUntouched() {
+    func testRemoveInactiveKeepsActiveUntouched() async {
         let d = suite("removeinactive")
         let profiles = ProfileBox()
         let order = OrderBox()
         let s = store(d, profiles: profiles, order: order)
         s.adoptLegacy(displayName: Self.alice)
         let pending = s.beginAdd()
-        XCTAssertTrue(s.completeAdd(profile: pending.profile, displayName: Self.bob))
-        XCTAssertTrue(s.switchTo(AccountProfile.defaultID))
+        let r8 = await s.completeAdd(profile: pending.profile, displayName: Self.bob)
+        XCTAssertTrue(r8)
+        let r9 = await s.switchTo(AccountProfile.defaultID)
+        XCTAssertTrue(r9)
         order.events = []
         profiles.profiles = []
-        XCTAssertTrue(s.removeAccount(pending.profile))
+        let r10 = await s.removeAccount(pending.profile)
+        XCTAssertTrue(r10)
         XCTAssertEqual(profiles.profiles, ["signout:\(pending.profile)"])
         XCTAssertEqual(order.events, ["caches:\(pending.profile)"])
         XCTAssertEqual(s.accounts.count, 1)
@@ -186,24 +200,26 @@ final class AccountStoreTests: XCTestCase {
         XCTAssertNil(s.vms[pending.profile]) // VM dropped
     }
 
-    func testRemoveActiveFallsThroughToNext() {
+    func testRemoveActiveFallsThroughToNext() async {
         let d = suite("removeactive")
         let profiles = ProfileBox()
         let order = OrderBox()
         let s = store(d, profiles: profiles, order: order)
         s.adoptLegacy(displayName: Self.alice)
         let pending = s.beginAdd()
-        XCTAssertTrue(s.completeAdd(profile: pending.profile, displayName: Self.bob))
+        let r11 = await s.completeAdd(profile: pending.profile, displayName: Self.bob)
+        XCTAssertTrue(r11)
         order.events = []
         profiles.profiles = []
-        XCTAssertTrue(s.removeAccount(pending.profile)) // active
+        let r12 = await s.removeAccount(pending.profile)
+        XCTAssertTrue(r12) // active
         XCTAssertEqual(s.activeID, AccountProfile.defaultID)
         XCTAssertEqual(
             order.events,
             ["drain", "caches:\(pending.profile)", "reset:default", "resume"])
     }
 
-    func testRemoveLastEmptiesAndRestoresDefault() {
+    func testRemoveLastEmptiesAndRestoresDefault() async {
         let d = suite("removelast")
         let profiles = ProfileBox()
         let order = OrderBox()
@@ -211,30 +227,34 @@ final class AccountStoreTests: XCTestCase {
         s.adoptLegacy(displayName: Self.alice)
         order.events = []
         profiles.profiles = []
-        XCTAssertTrue(s.removeAccount(AccountProfile.defaultID))
+        let r13 = await s.removeAccount(AccountProfile.defaultID)
+        XCTAssertTrue(r13)
         XCTAssertTrue(s.accounts.isEmpty)
         XCTAssertNil(s.activeID)
         XCTAssertEqual(profiles.profiles, ["signout:default", "default"])
         XCTAssertEqual(order.events, ["drain", "caches:default", "emptied"])
     }
 
-    func testRemoveUnknownIsNoop() {
+    func testRemoveUnknownIsNoop() async {
         let d = suite("removeunknown")
         let s = store(d)
         s.adoptLegacy(displayName: Self.alice)
-        XCTAssertTrue(s.removeAccount("no-such-account"))
+        let r14 = await s.removeAccount("no-such-account")
+        XCTAssertTrue(r14)
         XCTAssertEqual(s.accounts.count, 1)
     }
 
     // MARK: - Relaunch restore
 
-    func testRelaunchRestoresListAndActive() {
+    func testRelaunchRestoresListAndActive() async {
         let d = suite("relaunch")
         let first = store(d)
         first.adoptLegacy(displayName: Self.alice)
         let pending = first.beginAdd()
-        XCTAssertTrue(first.completeAdd(profile: pending.profile, displayName: Self.bob))
-        XCTAssertTrue(first.switchTo(AccountProfile.defaultID))
+        let r15 = await first.completeAdd(profile: pending.profile, displayName: Self.bob)
+        XCTAssertTrue(r15)
+        let r16 = await first.switchTo(AccountProfile.defaultID)
+        XCTAssertTrue(r16)
         // Fresh store over the same defaults = relaunch.
         let second = store(d)
         XCTAssertEqual(second.accounts.map(\.id), [AccountProfile.defaultID, pending.profile])

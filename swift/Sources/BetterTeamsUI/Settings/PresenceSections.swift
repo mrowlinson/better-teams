@@ -60,6 +60,10 @@ struct OutOfOfficeSection: View {
     @State private var message = ""
     @State private var start = Date()
     @State private var duration: PresenceLockDuration = .untilOff
+    /// Explicit external-reply choice (review-sec4 S12): no implicit
+    /// default — Off unless the user picks otherwise.
+    @State private var externalAudience = 0 // 0 off, 1 contacts, 2 everyone
+    @State private var externalMessage = ""
 
     /// Current overlay (server echo when signed in, adopted otherwise).
     private var overlay: (title: String, note: String?) {
@@ -85,11 +89,25 @@ struct OutOfOfficeSection: View {
                 }
             }
             .disabled(!live || ooo.loading)
+            Picker("External replies", selection: $externalAudience) {
+                Text("Off").tag(0)
+                Text("Contacts only").tag(1)
+                Text("Everyone").tag(2)
+            }
+            .disabled(!live || ooo.loading)
+            if externalAudience != 0 {
+                TextField(
+                    "External reply", text: $externalMessage,
+                    prompt: Text("Reply sent outside the org"))
+                    .disabled(!live || ooo.loading)
+            }
             HStack {
                 Button("Set Out of Office") {
-                    ooo.save(.scheduled(message: message, start: start, duration: duration))
+                    ooo.save(.scheduled(
+                        message: message, start: start, duration: duration,
+                        external: chosenExternal))
                 }
-                .disabled(!live || ooo.loading || message.trimmingCharacters(in: .whitespaces).isEmpty)
+                .disabled(!live || ooo.loading || !canSet)
                 Button("Turn Off", role: .destructive) { ooo.save(.off) }
                     .disabled(!live || ooo.loading)
             }
@@ -110,6 +128,29 @@ struct OutOfOfficeSection: View {
 
     /// Prefill the start picker from the current schedule (nil = leave now).
     private func oooStart() -> Date? { ooo.setting.start }
+
+    /// The user's explicit external choice: enabling external replies
+    /// requires its own message (never a copy of the internal one).
+    private var chosenExternal: OutOfOfficeExternal {
+        let trimmed = externalMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+        return switch externalAudience {
+        case 1: .contactsOnly(message: trimmed)
+        case 2: .all(message: trimmed)
+        default: .none
+        }
+    }
+
+    /// Set needs the internal message, plus a non-blank external
+    /// message whenever external replies are enabled.
+    private var canSet: Bool {
+        guard !message.trimmingCharacters(in: .whitespaces).isEmpty else { return false }
+        if externalAudience != 0,
+           externalMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        {
+            return false
+        }
+        return true
+    }
 }
 
 struct PresenceScheduleSection: View {

@@ -40,7 +40,21 @@ public final class UnifiedFilesStore: ObservableObject {
     @Published public private(set) var linkingIDs: Set<String> = []
     /// Rows with a rename/move/copy/delete in flight (by row key).
     @Published public private(set) var managingIDs: Set<String> = []
+    /// Sharing-link cache, keyed by `SharedFileLink.cacheKey`
+    /// (account + drive + item + permission + scope) — never the bare
+    /// row id, so a cached link cannot leak across scopes/accounts.
     @Published public private(set) var links: [String: String] = [:]
+    /// Account this listing belongs to (set by AppState on sign-in /
+    /// switch; nil = unknown). Scopes the link cache; a change drops
+    /// cached links and in-flight link tasks complete silently.
+    public var accountID: String? {
+        didSet {
+            if accountID != oldValue {
+                links = [:]
+                linkingIDs = []
+            }
+        }
+    }
     /// Saved local copies by row key (Save-first flow: QL + share read here).
     @Published public private(set) var savedPaths: [String: String] = [:]
     @Published public private(set) var gatedUploads: [String] = []
@@ -424,6 +438,9 @@ public final class UnifiedFilesStore: ObservableObject {
         self.specs = specs
         self.rows = rows
         isDemo = true
+        // A demo switch is a context switch: in-flight link tasks from
+        // the live listing complete silently (no late copy).
+        loadGeneration += 1
         state = rows.isEmpty ? .empty : .loaded
     }
 
@@ -578,38 +595,66 @@ public final class UnifiedFilesStore: ObservableObject {
         }
     }
 
-    /// Cached sharing link for one row (createLink result, or the row's
-    /// own share_url when core filled it). Nil until linked.
-    public func link(for row: UnifiedFileRow) -> String? {
-        links[row.id] ?? row.file.share_url
+    /// Cached sharing link for one row + scope (createLink result).
+    /// Nil until linked for that scope. The row's own share_url is
+    /// deliberately NOT a fallback: it carries no scope, so reusing
+    /// it would copy a broader link than asked for.
+    public func link(for row: UnifiedFileRow, scope: String = "organization") -> String? {
+        guard let drive = row.file.drive_id else { return nil }
+        let key = SharedFileLink.cacheKey(account: accountID, drive: drive, item: row.file.id, scope: scope)
+        return links[key]
+    }
+
+    /// Key for one row's link request (account + drive + item +
+    /// permission + scope). Rows without a drive_id have no link.
+    private func linkKey(for row: UnifiedFileRow, scope: String) -> String? {
+        guard let drive = row.file.drive_id else { return nil }
+        return SharedFileLink.cacheKey(account: accountID, drive: drive, item: row.file.id, scope: scope)
     }
 
     /// Create a view-only sharing link via core and copy it to the
     /// pasteboard. Cached links re-copy without refetching. No-op
     /// without a drive_id; demo mode fabricates a stable link.
     public func shareLink(_ row: UnifiedFileRow, scope: String = "organization") {
-        if let cached = link(for: row) {
+        let want = SharedFileLink.normalizeScope(scope)
+        guard let drive = row.file.drive_id,
+              let key = linkKey(for: row, scope: want)
+        else { return }
+        if let cached = links[key] {
             copyLinkFn(cached)
             return
         }
-        guard let drive = row.file.drive_id else { return }
         if isDemo {
             let demo = SharedFileLink.demoLink(for: row.file.id)
-            links[row.id] = demo
+            links[key] = demo
             copyLinkFn(demo)
             return
         }
-        guard !linkingIDs.contains(row.id) else { return }
-        linkingIDs.insert(row.id)
+        guard !linkingIDs.contains(key) else { return }
+        linkingIDs.insert(key)
         let fetcher = linkFetcher
         let file = row.file
+        let account = accountID
+        let gen = loadGeneration
         Task {
-            defer { linkingIDs.remove(row.id) }
+            defer { linkingIDs.remove(key) }
             do {
                 let resp = try await Task.blocking {
-                    try fetcher(drive, file.id, scope)
+                    try fetcher(drive, file.id, want)
                 }.value
-                links[row.id] = resp.link
+                // A late completion after an account/reload switch is
+                // dropped silently: no cache write, no pasteboard copy
+                // into the new context.
+                guard account == self.accountID, gen == self.loadGeneration else { return }
+                // Validate a RETURNED scope: a broader link than asked
+                // for is never cached/copied. A missing scope (legacy
+                // core/Graph responses without one) is trusted under
+                // the requested scope — cross-scope safety comes from
+                // the cache key, not the label.
+                if let got = resp.scope.map(SharedFileLink.normalizeScope), got != want {
+                    throw CoreCallError.failed("files_link: scope mismatch (asked \(want))")
+                }
+                links[key] = resp.link
                 copyLinkFn(resp.link)
             } catch {
                 state = .error(Self.message(for: error))
@@ -624,46 +669,60 @@ public final class UnifiedFilesStore: ObservableObject {
     /// single Copy Link. Rows without a drive_id are skipped; one row
     /// goes through `shareLink`.
     public func shareLinks(_ rows: [UnifiedFileRow], scope: String = "organization") {
+        let want = SharedFileLink.normalizeScope(scope)
         let rows = rows.filter { $0.file.drive_id != nil }
         guard rows.count > 1 else {
-            if let row = rows.first { shareLink(row, scope: scope) }
+            if let row = rows.first { shareLink(row, scope: want) }
             return
         }
         var known: [String: String] = [:]
-        var missing: [UnifiedFileRow] = []
+        var missing: [(row: UnifiedFileRow, key: String)] = []
         for row in rows {
-            if let cached = link(for: row) {
+            guard let key = linkKey(for: row, scope: want) else { continue }
+            if let cached = links[key] {
                 known[row.id] = cached
             } else if isDemo {
                 let demo = SharedFileLink.demoLink(for: row.file.id)
-                links[row.id] = demo
+                links[key] = demo
                 known[row.id] = demo
-            } else if !linkingIDs.contains(row.id) {
-                missing.append(row)
+            } else if !linkingIDs.contains(key) {
+                missing.append((row, key))
             }
         }
         guard !missing.isEmpty else {
             copyLinkFn(rows.compactMap { known[$0.id] }.joined(separator: "\n"))
             return
         }
-        for row in missing { linkingIDs.insert(row.id) }
+        for (_, key) in missing { linkingIDs.insert(key) }
         let fetcher = linkFetcher
         let found = known
+        let account = accountID
+        let gen = loadGeneration
         Task {
             var out = found
             var failure: Error?
-            for row in missing {
+            for (row, key) in missing {
                 let file = row.file
                 guard let drive = file.drive_id else { continue }
                 do {
-                    let resp = try await Task.blocking { try fetcher(drive, file.id, scope) }.value
-                    links[row.id] = resp.link
+                    let resp = try await Task.blocking { try fetcher(drive, file.id, want) }.value
+                    guard account == self.accountID, gen == self.loadGeneration else {
+                        for (_, k) in missing { linkingIDs.remove(k) }
+                        return
+                    }
+                    if let got = resp.scope.map(SharedFileLink.normalizeScope), got != want {
+                        throw CoreCallError.failed("files_link: scope mismatch (asked \(want))")
+                    }
+                    links[key] = resp.link
                     out[row.id] = resp.link
                 } catch {
                     failure = error
                 }
-                linkingIDs.remove(row.id)
+                linkingIDs.remove(key)
             }
+            // An account/reload switch mid-batch drops the whole copy:
+            // a half-old pasteboard must not land in the new context.
+            guard account == self.accountID, gen == self.loadGeneration else { return }
             let text = rows.compactMap { out[$0.id] }.joined(separator: "\n")
             if !text.isEmpty { copyLinkFn(text) }
             if let failure { state = .error(Self.message(for: failure)) }

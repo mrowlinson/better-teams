@@ -53,8 +53,19 @@ final class CacheQueueOwners: @unchecked Sendable {
 }
 
 public final class SectionCache: @unchecked Sendable {
+    /// F4: in-memory cap (~8MB). Past it the largest snapshot goes
+    /// first (ties break oldest-first).
+    public static let maxMemoryBytes = 8 * 1024 * 1024
+    /// F4: on-disk cap for the whole directory (~32MB). Past it the
+    /// oldest file goes first.
+    public static let maxDiskBytes = 32 * 1024 * 1024
+
     private let lock = NSLock()
     private var memory: [String: Data] = [:]
+    /// F4: per-key bytes + insertion order for the memory trim above.
+    private var memorySizes: [String: Int] = [:]
+    private var memoryOrder: [String] = []
+    private var memoryBytes = 0
     /// Last bytes actually persisted to disk per key. Memory equality alone
     /// cannot gate a retry: a failed write must not suppress the next save.
     private var diskSaved: [String: Data] = [:]
@@ -112,7 +123,7 @@ public final class SectionCache: @unchecked Sendable {
             source = "disk"
             if let data {
                 lock.lock()
-                memory[key] = data
+                insertMemoryLocked(key: key, data: data)
                 lock.unlock()
             }
         }
@@ -147,7 +158,7 @@ public final class SectionCache: @unchecked Sendable {
             } else {
                 unchanged = diskSaved[key] == data
             }
-            memory[key] = data
+            insertMemoryLocked(key: key, data: data)
             lock.unlock()
             guard !unchanged, let dir else { return }
             let url = dir.appendingPathComponent(Self.fileName(for: key))
@@ -169,6 +180,10 @@ public final class SectionCache: @unchecked Sendable {
                     wrote = false
                 }
             }
+            if wrote {
+                // F4: a fresh file may push the directory past its cap.
+                Self.sweepDiskIfNeeded(in: dir)
+            }
             guard wrote else {
                 Log.store.error("snapshot save failed \(kind, privacy: .public) \(data.count, privacy: .public)B")
                 return
@@ -189,10 +204,75 @@ public final class SectionCache: @unchecked Sendable {
     /// queued saves first and invalidates them, so completion is awaitable:
     /// when removeAll returns, nothing pending can refill the cache.
     /// Must not be called from within the cache's own queue.
+    /// F4: memory accounting (tests).
+    func memoryUsage() -> (count: Int, bytes: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (memory.count, memoryBytes)
+    }
+
+    /// Insert under the caller's lock; trims past the memory cap.
+    private func insertMemoryLocked(key: String, data: Data) {
+        if let old = memorySizes[key] { memoryBytes -= old }
+        memory[key] = data
+        memorySizes[key] = data.count
+        memoryBytes += data.count
+        memoryOrder.removeAll { $0 == key }
+        memoryOrder.append(key)
+        trimMemoryLocked()
+    }
+
+    /// Shed largest snapshots first (oldest wins ties) past the cap.
+    private func trimMemoryLocked() {
+        while memoryBytes > Self.maxMemoryBytes, !memory.isEmpty {
+            var victim: String?
+            var victimSize = -1
+            for k in memoryOrder {
+                let s = memorySizes[k] ?? 0
+                if s > victimSize { victimSize = s; victim = k }
+            }
+            guard let v = victim ?? memoryOrder.first else { break }
+            memoryBytes -= memorySizes[v] ?? 0
+            memory.removeValue(forKey: v)
+            memorySizes.removeValue(forKey: v)
+            memoryOrder.removeAll { $0 == v }
+        }
+    }
+
+    /// Oldest-first sweep of one snapshots directory past its byte cap.
+    /// Regular `.json` files only (same guard as `removeFiles`).
+    static func sweepDiskIfNeeded(in dir: URL, fileManager: FileManager = .default) {
+        guard let urls = try? fileManager.contentsOfDirectory(
+            at: dir, includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey],
+            options: .skipsHiddenFiles) else { return }
+        var rows: [(url: URL, size: Int, mtime: Date)] = []
+        var total = 0
+        for url in urls where url.pathExtension == "json" {
+            guard let vals = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]),
+                  vals.isRegularFile == true
+            else { continue }
+            let size = vals.fileSize ?? 0
+            total += size
+            rows.append((url, size, vals.contentModificationDate ?? .distantPast))
+        }
+        guard total > maxDiskBytes else { return }
+        rows.sort {
+            if $0.mtime != $1.mtime { return $0.mtime < $1.mtime }
+            return $0.url.path < $1.url.path
+        }
+        for row in rows {
+            guard total > maxDiskBytes else { break }
+            if (try? fileManager.removeItem(at: row.url)) != nil { total -= row.size }
+        }
+    }
+
     public func removeAll() {
         CacheQueueOwners.shared.invalidate(key: namespaceKey)
         lock.lock()
         memory.removeAll()
+        memorySizes.removeAll()
+        memoryOrder.removeAll()
+        memoryBytes = 0
         diskSaved.removeAll()
         lock.unlock()
         guard let dir = directory else { return }

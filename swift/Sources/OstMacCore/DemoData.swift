@@ -328,8 +328,10 @@ public enum DemoData {
     /// row (same person, same presence as their directory hit); groups
     /// carry no dots.
     public static func peerPresence() -> [String: UserPresenceResponse] {
+        // One person, one presence: Ava's pin carries her directory id
+        // (review-misc6: was "ava-demo", matching nothing).
         [avaID: UserPresenceResponse(
-            ok: true, id: "ava-demo", availability: "Busy", activity: "InACall"),
+            ok: true, id: "demo-u-ava", availability: "Busy", activity: "InACall"),
          tomID: UserPresenceResponse(
             ok: true, id: "demo-u-tom", availability: "Available", activity: "Available"),
          meganID: UserPresenceResponse(
@@ -1402,12 +1404,15 @@ public enum DemoData {
     ]
 
     /// Paragraphs appended in this demo session (pageID → bodies).
+    /// NSLock-guarded: all three accessors below go through it.
+    private static let appendedLock = NSLock()
     private static var demoAppended: [String: [String]] = [:]
 
     public static func notePage(for pageID: String) -> NotePageResponse? {
         guard let base = demoPageBodies[pageID] else { return nil }
         var html = base.html
-        for para in demoAppended[pageID] ?? [] {
+        let paras = appendedLock.withLock { demoAppended[pageID] ?? [] }
+        for para in paras {
             let escaped = para
                 .replacingOccurrences(of: "&", with: "&amp;")
                 .replacingOccurrences(of: "<", with: "&lt;")
@@ -1420,12 +1425,12 @@ public enum DemoData {
 
     /// Offline append (demo Notes tab): records the paragraph locally.
     public static func appendDemo(pageID: String, text: String) {
-        demoAppended[pageID, default: []].append(text)
+        appendedLock.withLock { demoAppended[pageID, default: []].append(text) }
     }
 
     /// Reset demo appends (tests).
     public static func resetDemoAppends() {
-        demoAppended = [:]
+        appendedLock.withLock { demoAppended = [:] }
     }
 
     // MARK: - Sidebar churn demo (om-sidebarchurn: --show-sidebarchurn)

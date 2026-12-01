@@ -23,6 +23,7 @@ final class TickStormCounter: @unchecked Sendable {
     }
 }
 
+@MainActor
 final class TickStormPerfTests: XCTestCase {
     /// Burst refresh collapses: one in-flight + one drain re-read.
     func testRefreshCoalescesBurst() async {

@@ -124,9 +124,9 @@ final class CatchUpTabsTests: XCTestCase {
         var calls: [(String, Date)] = []
         d.backfill = { id, since in
             await MainActor.run { calls.append((id, since)) }
-            return [ChatMessage(id: "older", sender: "Megan Harper",
+            return CatchUpBackfillResult(messages: [ChatMessage(id: "older", sender: "Megan Harper",
                                 timestamp: iso.string(from: self.now.addingTimeInterval(-9 * 24 * 3600)),
-                                content: "Contract for the Orion vendor is signed")]
+                                content: "Contract for the Orion vendor is signed")], complete: true)
         }
         d.ingest(chatID: "c1", chatName: "One", messages: [
             ChatMessage(id: "n", sender: "Tom Becker", timestamp: iso.string(from: now.addingTimeInterval(-3600)),

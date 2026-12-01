@@ -7,12 +7,12 @@ import OstMacCore
 
 @MainActor
 final class GIFKeyTests: XCTestCase {
-    func testLaterSavedKeyApplies() {
+    func testLaterSavedKeyApplies() throws {
         let services = ConversationServices(demo: false)
         let store = KlipyMemoryKeyStore()
         services.keyStore = store
         XCTAssertFalse(services.hasGIFKey, "no key yet")
-        KlipyClient.saveKey("  abc123  ", store: store)
+        try KlipyClient.saveKey("  abc123  ", store: store)
         XCTAssertTrue(services.hasGIFKey, "later-saved key applies without relaunch")
     }
 

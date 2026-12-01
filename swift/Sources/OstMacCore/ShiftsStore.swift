@@ -110,6 +110,20 @@ public final class ShiftsStore: ObservableObject {
     /// `isManager` = own id among them; defaults closed (false) until
     /// both the roster and the own id land.
     @Published public private(set) var managerUserIDs: Set<String> = []
+    /// Account whose teams are on screen (host-set in seed; nil =
+    /// unknown/demo). A change clears rights + owned state and
+    /// invalidates in-flight loads: rights never cross accounts (C10).
+    public var accountID: String? {
+        didSet {
+            guard accountID != oldValue else { return }
+            openGeneration += 1
+            membersGeneration += 1
+            requestsGeneration += 1
+            clearRights()
+            ownUserID = nil
+            notice = nil
+        }
+    }
     /// Change requests of the selected team (pending first).
     @Published public private(set) var requests: [ShiftChangeRequest] = []
     /// Requests fetch running behind the grid (never blanks it).
@@ -151,6 +165,33 @@ public final class ShiftsStore: ObservableObject {
     /// schedule for `week:` fetchers). The grid is built from it.
     private var lastResponse: ShiftWeekResponse?
     private var openGeneration = 0
+    /// (account, team) the rights below were read for (C10). `isManager`
+    /// holds only while the bound pair matches the current selection: a
+    /// team or account change fails closed until the roster re-confirms.
+    /// Composes with A6 `resetForAccount` below (week cache + picker):
+    /// this side owns rights + queue, that side owns cached weeks.
+    var rightsAccountID: String?
+    var rightsTeamID: String?
+    /// Ownership-fetch generation (C10): week navigation bumps
+    /// `openGeneration`, never this — paging weeks must not discard the
+    /// only ownership answer.
+    private var membersGeneration = 0
+    /// Request-queue generation (C11): concurrent queue reloads
+    /// coalesce; only the newest completion applies.
+    var requestsGeneration = 0
+
+    /// Drop team-bound rights + queue (C10): team change, account
+    /// change, no-teams/teams-error. Fail closed until the roster
+    /// re-confirms.
+    private func clearRights() {
+        managerUserIDs = []
+        requests = []
+        requestsError = nil
+        memberNames = [:]
+        rightsAccountID = nil
+        rightsTeamID = nil
+    }
+
     /// Owning account (d1-accounts, A6): `fetchWeek`/`prefetch` capture
     /// it (with the generation and cache) and write only when all three
     /// still match — a late A week must never land in B's cache or disk.
@@ -159,11 +200,21 @@ public final class ShiftsStore: ObservableObject {
     /// d1-accounts (A6): drop cached weeks, invalidate in-flight fetches
     /// and prefetches, and pin the store to the new account. Without
     /// this a late A response writes B's week cache and snapshot.
+    /// Rights + queue are owned by `accountID`/`clearRights` (C10);
+    /// `seedShifts` rebinds them after this reset.
     public func resetForAccount(accountID: String) {
         owningAccountID = accountID
         openGeneration += 1
+        membersGeneration += 1
+        requestsGeneration += 1
+        clearRights()
         teams = []
         selectedTeamID = nil
+        ownUserID = nil
+        managerUserIDs = []
+        requests = []
+        requestsError = nil
+        notice = nil
         memberNames = [:]
         weekCache.removeAll()
         memberNamesCache.removeAll()
@@ -437,25 +488,34 @@ public final class ShiftsStore: ObservableObject {
 
     /// Roster names for the people rows (nil fetcher = none; best effort: a failure keeps
     /// the fallback labels, never an error state). Owner ids land
-    /// alongside (manager gating reads them, never the names).
-    private func loadMembers(teamID: String, generation gen: Int) {
-        guard let fetcher = membersFetcher else { return }
+    /// alongside (manager gating reads them, never the names). Bound to
+    /// the (account, team) pair read (C10): user ids only — a membership
+    /// row id must never name an owner or a person.
+    private func loadMembers(teamID: String) {
+        // Already bound to this context: no refetch.
+        guard teamID != rightsTeamID || rightsAccountID != accountID,
+              let fetcher = membersFetcher
+        else { return }
+        membersGeneration += 1
+        let gen = membersGeneration
+        let account = accountID
         Task {
             guard let resp = try? await Task.blocking(operation: { try fetcher(teamID) }).value,
-                  gen == openGeneration
+                  gen == membersGeneration,
+                  teamID == selectedTeamID,
+                  account == accountID
             else { return }
             var names: [String: String] = [:]
             var owners = Set<String>()
             for m in resp.members {
-                if let id = m.userId, !id.isEmpty {
-                    names[id] = m.displayName
-                    if m.isOwner { owners.insert(id) }
-                }
-                names[m.id] = m.displayName
-                if m.isOwner { owners.insert(m.id) }
+                guard let id = m.userId, !id.isEmpty else { continue }
+                names[id] = m.displayName
+                if m.isOwner { owners.insert(id) }
             }
             memberNames = names
             setManagerIDs(owners)
+            rightsTeamID = teamID
+            rightsAccountID = account
             memberNamesCache[teamID] = names
             saveSnapshot()
         }
@@ -539,6 +599,9 @@ public final class ShiftsStore: ObservableObject {
         let gen = openGeneration
         let id = teamID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !id.isEmpty else {
+            membersGeneration += 1
+            requestsGeneration += 1
+            clearRights()
             selectedTeamID = nil
             week = nil
             gridTeamID = nil
@@ -547,13 +610,21 @@ public final class ShiftsStore: ObservableObject {
             state = .idle
             return
         }
+        let previousTeam = selectedTeamID
         selectedTeamID = id
+        if previousTeam != id {
+            // New team context (C10): team A's rights + queue must not
+            // show under team B while its roster loads. Fail closed.
+            membersGeneration += 1
+            clearRights()
+        }
         pendingWeekStart = nil
         weekError = nil
         notice = nil
         let start = weekStart
         if let hit = weekCache[Self.cacheKey(id, start)] {
-            // Seen this session: show it now, refresh behind.
+            // Seen this session: show it now, refresh behind (the
+            // behind-refresh rebinds rights + queue via firstLanded).
             if id != gridTeamID { memberNames = memberNamesCache[id] ?? [:] }
             lastResponse = hit.response
             gridTeamID = id
@@ -573,7 +644,13 @@ public final class ShiftsStore: ObservableObject {
                 candidates.append(team.id)
             }
         }
-        let names = Dictionary(uniqueKeysWithValues: teams.map { ($0.id, $0.name) })
+        // External data: repeated team ids keep the first name
+        // (deterministic — never a trapping initializer over the list).
+        var names: [String: String] = [:]
+        names.reserveCapacity(teams.count)
+        for team in teams {
+            if names[team.id] == nil { names[team.id] = team.name }
+        }
         loadProgress = hasGrid ? nil : ShiftsLoadProgress(done: 0, total: candidates.count)
         let fetcher = weekFetcher
         let limit = Self.maxConcurrentTeams
@@ -605,12 +682,15 @@ public final class ShiftsStore: ObservableObject {
                         case .week: break
                         case .failed(let error):
                             // A refresh failed: the grid on screen stays.
+                            // The queue still reloads behind it (C11).
                             isLoadingWeek = false
                             weekError = Self.message(for: error, teamName: names[id])
+                            loadRequests(teamID: id)
                             return true
                         case .noShifts:
                             isLoadingWeek = false
                             weekError = Self.notUsingShiftsMessage(teamName: names[id])
+                            loadRequests(teamID: id)
                             return true
                         }
                     }
@@ -623,7 +703,7 @@ public final class ShiftsStore: ObservableObject {
                         isLoadingWeek = false
                         loadProgress = nil
                         rebuild()
-                        loadMembers(teamID: candidate, generation: gen)
+                        loadMembers(teamID: candidate)
                         loadRequests(teamID: candidate)
                         prefetch(around: start, team: candidate, calendar: .current)
                         return true
@@ -662,21 +742,26 @@ public final class ShiftsStore: ObservableObject {
 
     /// Fire-and-forget reload. With no selected team (zero-teams
     /// seed) Retry re-asks the host to reload teams instead of
-    /// no-op'ing (F6).
+    /// no-op'ing (F6). The queue reload rides along inside `open`
+    /// (C11: one queue load per refresh, never a fan-out).
     public func refresh() {
         guard let id = selectedTeamID else {
             reloadTeams?()
             return
         }
-        loadRequests(teamID: id)
         open(teamID: id)
     }
 
     /// Zero-teams seed (F6): the teams list settled with no rows
     /// (live fetch fail/zero teams). Lands `.empty` with the picker
     /// cleared — the browser shows join/retry guidance — instead of
-    /// stranding `.idle`'s infinite spinner.
+    /// stranding `.idle`'s infinite spinner. Invalidates outstanding
+    /// loads and clears old requests/rights (C10).
     public func showNoTeams() {
+        openGeneration += 1
+        membersGeneration += 1
+        requestsGeneration += 1
+        clearRights()
         teams = []
         selectedTeamID = nil
         week = nil
@@ -688,7 +773,13 @@ public final class ShiftsStore: ObservableObject {
     /// Teams-list load failure (F6): surfaces the failure in the
     /// browser's `.error` state with Retry (sanitized, never raw
     /// JSON) instead of stranding `.idle`'s infinite spinner.
+    /// Invalidates outstanding loads and clears old requests/rights
+    /// (C10).
     public func showTeamsError(_ message: String) {
+        openGeneration += 1
+        membersGeneration += 1
+        requestsGeneration += 1
+        clearRights()
         teams = []
         selectedTeamID = nil
         week = nil

@@ -227,4 +227,128 @@ final class SharedFilesTests: XCTestCase {
         XCTAssertThrowsError(try RustCore.sharedDelete(driveID: "d", itemID: "  "))
     }
 
+    // MARK: review-misc2 group 2
+
+    func testTextCsvClassifiedAsSheet() {
+        XCTAssertEqual(
+            SharedFilesTypeFilter.sheets.matches(
+                SharedFile(id: "c", name: "data.csv", mime: "text/csv")), true)
+        XCTAssertEqual(
+            SharedFilesTypeFilter.docs.matches(
+                SharedFile(id: "c", name: "data.csv", mime: "text/csv")), false)
+        // Controls: plain text stays a doc, xlsx stays a sheet.
+        XCTAssertEqual(
+            SharedFilesTypeFilter.docs.matches(
+                SharedFile(id: "t", name: "n.txt", mime: "text/plain")), true)
+        XCTAssertEqual(
+            SharedFilesTypeFilter.sheets.matches(
+                SharedFile(id: "x", name: "b.xlsx",
+                           mime: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")),
+            true)
+    }
+
+    func testMkdirAtRootNoOpsLive() async {
+        let mkdirCalls = LockedBox([(String, String, String)]())
+        let folder = SharedFile(id: "fld", name: "F", drive_id: "D1", is_folder: true)
+        let store = SharedFilesStore(
+            list: { _, _ in SharedFilesResponse(ok: true, chat_id: "19:x", files: [folder]) },
+            children: { _, _, _ in SharedFileChildrenResponse(ok: true, files: []) },
+            mkdir: { d, p, n in
+                mkdirCalls.mutate { $0.append((d, p, n)) }
+                return SharedFileManageResponse(
+                    ok: true, file: SharedFile(id: "new", name: n, drive_id: d, is_folder: true))
+            })
+        store.open(chatID: "19:x")
+        await TestWait.until { store.state == .loaded }
+        // Root is an aggregate, not a writable folder: no-op, no fetch.
+        store.mkdir("Nope")
+        // Settle: a dispatched fetch would have landed by now.
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertTrue(mkdirCalls.value.isEmpty)
+        XCTAssertEqual(store.files.map(\.id), ["fld"])
+        // Inside an explicit folder the destination is (drive, folder).
+        store.drill(folder)
+        await TestWait.until { store.files.isEmpty && store.state == .loaded }
+        store.mkdir("Yes")
+        await TestWait.until { !mkdirCalls.value.isEmpty }
+        XCTAssertEqual(mkdirCalls.value.count, 1)
+        XCTAssertEqual(mkdirCalls.value[0].0, "D1")
+        XCTAssertEqual(mkdirCalls.value[0].1, "fld")
+        XCTAssertEqual(mkdirCalls.value[0].2, "Yes")
+        XCTAssertEqual(store.files.map(\.name), ["Yes"])
+    }
+
+    func testRenameUpdatesOwningCacheAcrossBackNavigation() async {
+        let f1 = SharedFile(id: "f1", name: "a", drive_id: "D1")
+        let folder = SharedFile(id: "fld", name: "F", drive_id: "D1", is_folder: true)
+        let childrenCalls = LockedBox(0)
+        let store = SharedFilesStore(
+            list: { _, _ in SharedFilesResponse(ok: true, chat_id: "19:x", files: [folder]) },
+            children: { _, _, _ in
+                childrenCalls.mutate { $0 += 1 }
+                return SharedFileChildrenResponse(ok: true, files: [f1])
+            },
+            rename: { _, _, name in
+                SharedFileManageResponse(
+                    ok: true, file: SharedFile(id: "f1", name: name, drive_id: "D1"))
+            })
+        store.open(chatID: "19:x")
+        await TestWait.until { store.files.map(\.id) == ["fld"] }
+        store.drill(folder)
+        await TestWait.until { store.files.map(\.id) == ["f1"] }
+        XCTAssertEqual(childrenCalls.value, 1)
+        store.rename(f1, to: "b")
+        await TestWait.until { store.files.first?.name == "b" }
+        // Back out and drill in again: the owning level cache carries
+        // the rename — no refetch, no stale resurrection.
+        store.back()
+        await TestWait.until { store.files.map(\.id) == ["fld"] }
+        store.drill(folder)
+        await TestWait.until { store.files.first?.name == "b" }
+        XCTAssertEqual(childrenCalls.value, 1, "re-drill must hit the updated cache")
+    }
+
+    func testStaleRenameAfterChatSwitchIsDropped() async {
+        let f1 = SharedFile(id: "f1", name: "a", drive_id: "D1")
+        let g1 = SharedFile(id: "g1", name: "g", drive_id: "D1")
+        let gate = LockedBox(false)
+        let store = SharedFilesStore(
+            list: { chat, _ in
+                SharedFilesResponse(
+                    ok: true, chat_id: chat,
+                    files: chat == "A" ? [f1] : [g1])
+            },
+            rename: { _, _, name in
+                while !gate.value { Thread.sleep(forTimeInterval: 0.01) }
+                return SharedFileManageResponse(
+                    ok: true, file: SharedFile(id: "f1", name: name, drive_id: "D1"))
+            })
+        store.open(chatID: "A")
+        await TestWait.until { store.files.map(\.id) == ["f1"] }
+        store.rename(f1, to: "b")
+        store.open(chatID: "B")
+        await TestWait.until { store.files.map(\.id) == ["g1"] }
+        gate.value = true
+        await TestWait.until { store.managingIDs.isEmpty }
+        // The late completion belongs to A: B's list is untouched.
+        XCTAssertEqual(store.files.map(\.id), ["g1"])
+        XCTAssertEqual(store.files.first?.name, "g")
+    }
+
+    func testDeleteRecordsConfirmedDelete() async {
+        let f1 = SharedFile(id: "f1", name: "a", drive_id: "D1")
+        let f2 = SharedFile(id: "f2", name: "b", drive_id: "D1")
+        let store = SharedFilesStore(
+            list: { _, _ in SharedFilesResponse(ok: true, chat_id: "19:x", files: [f1, f2]) },
+            delete: { _, _ in SharedFileDeleteResponse(ok: true, id: "f1") })
+        store.open(chatID: "19:x")
+        await TestWait.until { store.files.count == 2 }
+        store.delete(f1)
+        await TestWait.until { store.files.count == 1 }
+        XCTAssertEqual(store.files.map(\.id), ["f2"])
+        XCTAssertEqual(
+            store.confirmedDeletedKeys,
+            [FilePopOutStore.key(chatID: "19:x", fileID: "f1")])
+    }
+
 }

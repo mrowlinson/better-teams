@@ -6,6 +6,7 @@ import XCTest
 
 @testable import OstMacCore
 
+@MainActor
 final class GapG3G5Tests: XCTestCase {
     // MARK: - G3 harness (ring hooks + fake ringer)
 

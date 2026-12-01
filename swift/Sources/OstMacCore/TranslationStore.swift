@@ -195,6 +195,10 @@ public final class TranslationStore: ObservableObject {
 
     private let defaults: UserDefaults
     private let providerOverride: MessageTranslator?
+    /// Per-store availability injection (nil = read the global gate).
+    /// Lets tests isolate availability per store instead of flipping
+    /// the process-wide `MessageTranslation.availabilityOverride`.
+    private let availability: Bool?
     /// Type-erased TranslationSessionHub (macOS 15+): AnyObject so this
     /// ungated store loads on macOS 14 (cast only inside #available).
     private var hub: AnyObject?
@@ -202,10 +206,12 @@ public final class TranslationStore: ObservableObject {
 
     public init(
         provider: MessageTranslator? = nil,
-        defaults: UserDefaults = .standard
+        defaults: UserDefaults = .standard,
+        availability: Bool? = nil
     ) {
         self.providerOverride = provider
         self.defaults = defaults
+        self.availability = availability
         self.targetLanguageCode =
             defaults.string(forKey: MessageTranslation.targetDefaultsKey)
                 ?? MessageTranslation.defaultTargetCode()
@@ -284,7 +290,7 @@ public final class TranslationStore: ObservableObject {
         let input = MessageTranslation.inputText(for: message)
         let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
         let target = targetLanguageCode
-        guard MessageTranslation.isAvailable else {
+        guard availability ?? MessageTranslation.isAvailable else {
             entries[message.id] = TranslatedEntry(
                 text: "", targetCode: target, sourceText: input,
                 state: .failed)

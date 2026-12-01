@@ -31,35 +31,76 @@ public enum ImageFullRes {
             return url.hasSuffix("-full") ? url : url + "-full"
         }
         if let full = driveItemContentURL(for: url) { return full }
-        guard let views = url.range(of: "/views/", options: .caseInsensitive) else {
+        // F6/row225: match on URL *path*, never the raw string — a query
+        // like `?r=/views/x` on any host must not rewrite. Host allowlist
+        // + AMS `/v1/objects/<id>/views/<name>` route required.
+        guard var comps = URLComponents(string: url),
+              let host = comps.host?.lowercased(),
+              isAMSViewHost(host)
+        else { return url }
+        let pep = comps.percentEncodedPath
+        guard let r = pep.range(of: "/views/", options: [.caseInsensitive, .backwards]) else {
             return url
         }
-        let nameStart = views.upperBound
-        var nameEnd = url.endIndex
-        for i in url[nameStart...].indices {
-            let c = url[i]
-            if c == "/" || c == "?" || c == "#" {
-                nameEnd = i
-                break
-            }
-        }
-        let name = String(url[nameStart ..< nameEnd])
-        if fullViews.contains(name.lowercased()) { return url }
-        return String(url[..<nameStart]) + fullView + String(url[nameEnd...])
+        // Route check on path segments: `views` must be second-to-last
+        // with `objects` earlier (…/objects/<id>/views/<name>).
+        let segs = pep.split(separator: "/", omittingEmptySubsequences: true)
+        guard segs.count >= 4,
+              segs[segs.count - 2].caseInsensitiveCompare("views") == .orderedSame,
+              segs[..<(segs.count - 2)].contains(where: { $0.caseInsensitiveCompare("objects") == .orderedSame })
+        else { return url }
+        // The view name runs to end-of-path (path carries no ?/#).
+        let tail = String(pep[r.upperBound...])
+        if tail.contains("/") || fullViews.contains(tail.lowercased()) { return url }
+        comps.percentEncodedPath = String(pep[..<r.upperBound]) + fullView
+        return comps.string ?? url
     }
 
-    /// Drive-item thumbnail → the item's own `/content` download (query
-    /// dropped: thumbnail size params mean nothing to `/content`).
-    /// Nil when the URL is not a `/thumbnails/<set>/<size>/content` URL.
+    /// Drive-item thumbnail → the item's own `/content` download.
+    /// Nil unless host allowlisted AND path matches the
+    /// `…/items/<id>/thumbnails/<set>/<size>/content` route.
+    /// Query/fragment dropped BY DESIGN: thumbnail query params (size
+    /// selectors, `prefer=noredirect`) address the thumbnail rendition,
+    /// not the item download, and these routes authenticate via bearer
+    /// headers (see `RichMediaCache.defaultFetch`), never URL signatures —
+    /// so there is no signature to preserve and nothing to regenerate.
     static func driveItemContentURL(for url: String) -> String? {
-        let path = url.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false)[0]
-        guard let r = path.range(of: "/thumbnails/", options: [.caseInsensitive, .backwards]) else {
-            return nil
-        }
-        let tail = path[r.upperBound...].split(separator: "/", omittingEmptySubsequences: false)
-        guard tail.count == 3, !tail[0].isEmpty, !tail[1].isEmpty,
-              tail[2].lowercased() == "content"
+        guard let comps = URLComponents(string: url),
+              let host = comps.host?.lowercased(),
+              isDriveItemHost(host)
         else { return nil }
-        return String(path[..<r.lowerBound]) + "/content"
+        let segs = comps.percentEncodedPath.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        // […, "items", <id>, "thumbnails", <set>, <size>, "content"]
+        guard segs.count >= 6,
+              segs[segs.count - 6].caseInsensitiveCompare("items") == .orderedSame,
+              !segs[segs.count - 5].isEmpty,
+              segs[segs.count - 4].caseInsensitiveCompare("thumbnails") == .orderedSame,
+              !segs[segs.count - 3].isEmpty, !segs[segs.count - 2].isEmpty,
+              segs[segs.count - 1].caseInsensitiveCompare("content") == .orderedSame
+        else { return nil }
+        var out = comps
+        out.percentEncodedPath = "/" + segs[..<(segs.count - 4)].joined(separator: "/") + "/content"
+        out.query = nil
+        out.fragment = nil
+        return out.string
+    }
+
+    /// Hosts whose `/v1/objects/…/views/…` URLs rewrite to `imgo`.
+    /// Dotless hosts (`https://h/…`) are test fixtures — the path-route
+    /// check above still applies to them.
+    private static func isAMSViewHost(_ host: String) -> Bool {
+        domainMatches(host, suffix: "asm.skype.com")
+            || domainMatches(host, suffix: "teams.microsoft.com")
+            || !host.contains(".")
+    }
+
+    /// Hosts whose `/items/<id>/thumbnails/…` URLs collapse to `/content`.
+    /// Strict: no fixture exception — unknown-host tails stay untouched.
+    private static func isDriveItemHost(_ host: String) -> Bool {
+        host == "graph.microsoft.com" || domainMatches(host, suffix: "sharepoint.com")
+    }
+
+    private static func domainMatches(_ host: String, suffix: String) -> Bool {
+        host == suffix || host.hasSuffix("." + suffix)
     }
 }

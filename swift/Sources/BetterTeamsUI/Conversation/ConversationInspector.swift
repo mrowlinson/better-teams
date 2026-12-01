@@ -429,7 +429,7 @@ struct CatchUpPane: View {
         case .idle:
             Button("Find Action Items") {
                 let msgs = conv.messages
-                Task { await items.extractFromMessages(msgs, chatID: chatID) }
+                Task { await items.extractFromMessages(msgs, chatID: chatID, accountID: conv.accountID) }
             }
             .disabled(updating)
         case .loading:
@@ -658,7 +658,7 @@ enum CatchUpRunner {
         let period = digest.period
         let filter = digest.filterContext(chatID: chatID)
         items.reset()
-        Task { await store.summarize(messages: msgs, chatID: chatID, period: period, filter: filter) }
+        Task { await store.summarize(messages: msgs, chatID: chatID, period: period, filter: filter, accountID: conv.accountID) }
     }
 
     static func run(_ m: WindowModel, chatID: String) {

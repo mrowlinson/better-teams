@@ -37,11 +37,40 @@ public enum CodeBlocks {
     /// fences stay prose, never drop).
     public static let maxBlocks = 50
 
+    /// One shared line tokenizer (review-misc6: `segments`,
+    /// `codeRanges` and `containsFence` walked/copied lines separately;
+    /// now all three share this walk). Yields each source line's text
+    /// WITHOUT its terminator plus the line's full range (INCLUDING the
+    /// terminator) in the original text. CRLF-aware at the grapheme
+    /// level: a Swift `Character` comparison never sees a lone `\n`
+    /// inside a `\r\n` cluster, so the walk matches `\n` and `\r\n`
+    /// clusters explicitly (a lone `\r` stays line content, as before).
+    /// Line text is therefore terminator-free, which also normalizes
+    /// incoming CRLF to LF in `segments` output; ranges still index the
+    /// original text, so exclusion ranges keep covering the bytes.
+    static func lineRanges(in text: String) -> [(line: String, range: Range<String.Index>)] {
+        var out: [(line: String, range: Range<String.Index>)] = []
+        var lineStart = text.startIndex
+        var i = text.startIndex
+        while i < text.endIndex {
+            let ch = text[i]
+            if ch == "\n" || ch == "\r\n" {
+                out.append((String(text[lineStart ..< i]), lineStart ..< text.index(after: i)))
+                i = text.index(after: i)
+                lineStart = i
+            } else {
+                i = text.index(after: i)
+            }
+        }
+        out.append((String(text[lineStart...]), lineStart ..< text.endIndex))
+        return out
+    }
+
     /// True when `text` holds at least one fence line. Cheap pre-check so
     /// fence-less messages keep the legacy render path bit-identical.
     public static func containsFence(in text: String) -> Bool {
-        for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
-            if fenceMarker(String(line)) != nil { return true }
+        for (line, _) in lineRanges(in: text) {
+            if fenceMarker(line) != nil { return true }
         }
         return false
     }
@@ -52,7 +81,7 @@ public enum CodeBlocks {
     /// lines). An unclosed fence runs to end of text (GitHub parity;
     /// covers mid-typing states). Code interiors are byte-exact.
     public static func segments(in text: String) -> [Segment] {
-        let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        let lines = lineRanges(in: text).map(\.line)
         var out: [Segment] = []
         var prose: [String] = []
         var code: [String]? = nil
@@ -107,25 +136,12 @@ public enum CodeBlocks {
     /// Ranges covering each fenced block INCLUDING its fence lines (for
     /// shortcode/link/mention exclusion over the original text).
     public static func codeRanges(in text: String) -> [Range<String.Index>] {
-        // Line walk with ranges: opening fence line start → closing fence
-        // line end (or text end when unclosed).
-        var lines: [(line: String, range: Range<String.Index>)] = []
-        var lineStart = text.startIndex
-        var i = text.startIndex
-        while i < text.endIndex {
-            if text[i] == "\n" {
-                lines.append((String(text[lineStart ..< i]), lineStart ..< text.index(after: i)))
-                i = text.index(after: i)
-                lineStart = i
-            } else {
-                i = text.index(after: i)
-            }
-        }
-        lines.append((String(text[lineStart...]), lineStart ..< text.endIndex))
+        // Range walk over the shared tokenizer: opening fence line start
+        // → closing fence line end (or text end when unclosed).
         var out: [Range<String.Index>] = []
         var open: (start: String.Index, char: Character, len: Int)? = nil
         var blocks = 0
-        for (line, range) in lines {
+        for (line, range) in lineRanges(in: text) {
             if let o = open {
                 if isCloser(line, char: o.char, length: o.len) {
                     out.append(o.start ..< range.upperBound)
@@ -147,6 +163,14 @@ public enum CodeBlocks {
     /// Composer → core body: line endings normalized, outer whitespace
     /// trimmed (existing send contract), interior bytes untouched —
     /// indentation survives verbatim.
+    ///
+    /// Deliberate boundary (review-misc6): the outer trim includes the
+    /// FIRST content line's leading indent — unfenced pasted code loses
+    /// that one indent, by the composer send contract (pinned by
+    /// testSendBodyNormalizesEndingsTrimsOuterOnly). INTERIOR lines keep
+    /// every space/tab, and fenced interiors stay byte-exact end to
+    /// end. Paste preserves everything (CodePaste.resolve never trims);
+    /// send trims the edges. CRLF in, LF out, both ways.
     public static func sendBody(for text: String) -> String {
         CodePaste.normalize(text).trimmingCharacters(in: .whitespacesAndNewlines)
     }

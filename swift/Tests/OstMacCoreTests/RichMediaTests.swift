@@ -329,6 +329,28 @@ final class RichMediaTests: XCTestCase {
         XCTAssertEqual(model.phase, .failed("not an image"))
     }
 
+    func testRemoteImageModelConcurrentLoadsSettle() async throws {
+        // F6/row225 stampede lock: 20 racing load() calls must settle to
+        // one loaded image with no hang. (Fetch/decode coalescing lives
+        // downstream, so this pins the outcome, not the fetch count.)
+        let bytes = try DemoMedia.data(for: DemoMedia.photo1)
+        let model = RemoteImageModel(
+            url: DemoMedia.photo1, messageID: "m-conc",
+            cache: RichMediaCache(diskDir: nil, memory: .pinned),
+            fetcher: { _ in
+                try? await Task.sleep(nanoseconds: 50_000_000)
+                return bytes
+            })
+        for _ in 0..<20 { model.load() }
+        var settled = false
+        for _ in 0..<200 {
+            if model.phase == .loaded { settled = true; break }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertTrue(settled, "concurrent loads settle")
+        XCTAssertNotNil(model.image)
+    }
+
     // MARK: - Realtime raw passthrough
 
     func testRealtimeRawRoundTrip() throws {

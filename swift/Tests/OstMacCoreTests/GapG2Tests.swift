@@ -54,15 +54,22 @@ final class GapG2Tests: XCTestCase {
 
     // MARK: - gate: direct paths (no flips)
 
-    func testGateUnseededRunsDirect() throws {
+    func testGateUnseededRefusesExplicitTarget() throws {
+        // review-acc1 A2: an explicitly targeted op while the gate was
+        // never seeded/restored refuses — the old fail-open ran it on
+        // whatever profile happened to be active.
         let gate = AccountProfileGate()
         var flips: [String] = []
-        let out = try gate.run(under: "acct-b", { 7 }) {
-            flips.append($0)
-            return self.profile($0)
+        XCTAssertThrowsError(
+            try gate.run(under: "acct-b", { 7 }) {
+                flips.append($0)
+                return self.profile($0)
+            }
+        ) { err in
+            XCTAssertEqual(err as? AccountGateError, .unknownProfile)
         }
-        XCTAssertEqual(out, 7)
         XCTAssertTrue(flips.isEmpty)
+        XCTAssertFalse(gate.isDesynchronized) // refusal, not desync
     }
 
     func testGateActiveRunsDirect() throws {
@@ -141,19 +148,52 @@ final class GapG2Tests: XCTestCase {
         XCTAssertNotNil(gate.lastFlipError)
     }
 
-    func testGateFlipBackFailureRetriesThenRecords() throws {
+    func testGateFlipBackFailureDesyncAndRefuses() throws {
+        // review-acc1 A2: the op's success is DISCARDED and a
+        // desynchronized error throws when the flip-back fails twice
+        // (retrying an already successful write is not recovery); the
+        // gate then refuses everything until a setActive succeeds.
         let gate = AccountProfileGate()
         gate.seed("acct-a")
         var flips: [String] = []
         // Flip TO succeeds; every flip BACK fails.
-        let out = try gate.run(under: "acct-b", { "ok" }) {
-            flips.append($0)
-            if $0 == "acct-a" { throw FlipBoom.fail }
-            return self.profile($0)
+        XCTAssertThrowsError(
+            try gate.run(under: "acct-b", { "ok" }) {
+                flips.append($0)
+                if $0 == "acct-a" { throw FlipBoom.fail }
+                return self.profile($0)
+            }
+        ) { err in
+            guard let gateErr = err as? AccountGateError,
+                  case .desynchronized(_) = gateErr
+            else {
+                return XCTFail("expected desynchronized, got \(err)")
+            }
         }
-        XCTAssertEqual(out, "ok")
         XCTAssertEqual(flips, ["acct-b", "acct-a", "acct-a"])
         XCTAssertNotNil(gate.lastFlipError)
+        XCTAssertTrue(gate.isDesynchronized)
+        // Refused until restored — even a direct op.
+        var ran = false
+        XCTAssertThrowsError(
+            try gate.run(under: "acct-a", {
+                ran = true
+                return 0
+            }) { self.profile($0) }
+        )
+        XCTAssertFalse(ran)
+        // A successful setActive restores the gate.
+        var restored: [String] = []
+        let resp = try gate.setActive("acct-a") {
+            restored.append($0)
+            return self.profile($0)
+        }
+        XCTAssertEqual(resp.profile, "acct-a")
+        XCTAssertEqual(restored, ["acct-a"])
+        XCTAssertFalse(gate.isDesynchronized)
+        XCTAssertNil(gate.lastFlipError)
+        let out: Int = try gate.run(under: "acct-a", { 1 }) { self.profile($0) }
+        XCTAssertEqual(out, 1)
     }
 
     func testGateSetActiveRecords() throws {
@@ -168,7 +208,10 @@ final class GapG2Tests: XCTestCase {
         XCTAssertEqual(gate.activeID, "acct-b")
     }
 
-    func testGateSetActiveFailureRecordsNothing() {
+    func testGateSetActiveFailureDesyncs() {
+        // review-acc1 A2: a failed restore leaves the gate
+        // desynchronized (the record is unconfirmed) — ops refuse until
+        // a later setActive succeeds.
         let gate = AccountProfileGate()
         gate.seed("acct-a")
         XCTAssertThrowsError(
@@ -176,13 +219,22 @@ final class GapG2Tests: XCTestCase {
         )
         XCTAssertEqual(gate.activeID, "acct-a")
         XCTAssertNotNil(gate.lastFlipError)
+        XCTAssertTrue(gate.isDesynchronized)
     }
 
     // MARK: - runners
 
-    func testDirectRunnerPassesThrough() throws {
+    func testDirectRunnerRefusesExplicitTarget() throws {
+        // review-acc1 A1: the direct runner cannot bind a profile, so
+        // an explicit account id throws instead of silently running on
+        // whatever profile happens to be active.
         let r = DirectAccountCoreRunner()
-        XCTAssertEqual(try r.run({ 3 }, accountID: "acct-b"), 3)
+        XCTAssertThrowsError(try r.run({ 3 }, accountID: "acct-b")) { err in
+            XCTAssertEqual(
+                err as? AccountGateError, .explicitTargetUnsupported("acct-b"))
+        }
+        // Blank trims to empty → runs (nil-equivalent, active profile).
+        XCTAssertEqual(try r.run({ 3 }, accountID: "  "), 3)
         XCTAssertEqual(try r.run({ 4 }, accountID: nil), 4)
     }
 

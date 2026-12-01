@@ -668,6 +668,98 @@ final class TeamsAuthClientTests: XCTestCase {
         }
         XCTAssertEqual(api.calls.count, 0)
     }
+
+    // MARK: review-misc2 group 1 (serialization, audience, clock)
+
+    func testJsonThrowsOnUnserializableBody() {
+        XCTAssertThrowsError(
+            try TeamsAuthClient.json(["x": Double.nan])
+        )
+    }
+
+    func testPostSerializationFailureSendsNothing() async throws {
+        let api = StubAPIFetcher()
+        let c = try await client(api: api)
+        await XCTAssertThrowsErrorAsync {
+            _ = try await c.graphPost("/chats", body: ["x": Double.nan])
+        }
+        XCTAssertTrue(api.calls.isEmpty, "unencodable body must not dispatch")
+    }
+
+    private func skypeStaleSlots() -> TokenSlots {
+        var s = TokenSlots()
+        s.accessToken = StoredTokenValue(
+            token: "FIXTURE-AAD", expiresAt: now + 3_600
+        )
+        s.graphToken = StoredTokenValue(
+            token: "FIXTURE-GRAPH", expiresAt: now + 3_600
+        )
+        s.skypeToken = StoredTokenValue(
+            token: "FIXTURE-SKYPE-OLD", expiresAt: now - 100
+        )
+        s.refreshToken = "FIXTURE-RT"
+        return s
+    }
+
+    func testSkypeAudienceRefreshesOnStaleSkype() async throws {
+        let store = MemoryTokenStore(now: { fxNow })
+        try store.save(skypeStaleSlots(), profile: "p")
+        let api = StubAPIFetcher()
+        let rf = successStub()
+        // Graph/AAD fresh but Skype stale: a Skype build must refresh.
+        let c = try await TeamsAuthClient.build(
+            profile: "p", store: store, refreshFetcher: rf,
+            apiFetcher: api, audience: .skype, now: { fxNow }
+        )
+        XCTAssertGreaterThan(rf.calls.count, 0, "stale skype must trigger refresh")
+        XCTAssertEqual(c.slots.skypeToken?.token, "FIXTURE-SKYPE")
+    }
+
+    func testSkypeAudienceThrowsWhenSkypeUnmintable() async throws {
+        let store = MemoryTokenStore(now: { fxNow })
+        try store.save(skypeStaleSlots(), profile: "p")
+        let api = StubAPIFetcher()
+        let rf = successStub()
+        rf.authz = StubRefreshFetcher.Outcome.http(500)
+        await XCTAssertThrowsErrorAsync {
+            _ = try await TeamsAuthClient.build(
+                profile: "p", store: store, refreshFetcher: rf,
+                apiFetcher: api, audience: .skype, now: { fxNow }
+            )
+        }
+    }
+
+    func testGraphAudienceIgnoresStaleSkype() async throws {
+        let store = MemoryTokenStore(now: { fxNow })
+        try store.save(skypeStaleSlots(), profile: "p")
+        let api = StubAPIFetcher()
+        let rf = successStub()
+        // Default (graph) audience preserves the old behavior: a stale
+        // Skype slot alone never triggers a refresh.
+        _ = try await TeamsAuthClient.build(
+            profile: "p", store: store, refreshFetcher: rf,
+            apiFetcher: api, now: { fxNow }
+        )
+        XCTAssertEqual(rf.calls.count, 0)
+    }
+
+    func testClientUsesInjectedClockEndToEnd() async throws {
+        // expiresAt 10000 is long past on the wall clock but fresh for
+        // the injected now (1000 + 300 skew < 10000).
+        var s = TokenSlots()
+        s.accessToken = StoredTokenValue(token: "FIXTURE-AAD", expiresAt: 10_000)
+        s.graphToken = StoredTokenValue(token: "FIXTURE-GRAPH", expiresAt: 10_000)
+        s.refreshToken = "FIXTURE-RT"
+        let store = MemoryTokenStore(now: { fxNow })
+        try store.save(s, profile: "p")
+        let api = StubAPIFetcher()
+        let c = try await TeamsAuthClient.build(
+            profile: "p", store: store, refreshFetcher: successStub(),
+            apiFetcher: api, now: { 1_000 }
+        )
+        _ = try await c.graphGet("/me")
+        XCTAssertEqual(api.calls.count, 1, "injected clock says fresh: must dispatch")
+    }
 }
 
 // MARK: - Async throw assertion (XCTest has no built-in)

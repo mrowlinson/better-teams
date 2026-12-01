@@ -151,20 +151,85 @@ public struct LiveTeamsClient: TeamsClient {
 /// Canned client for tests. Set `failure` to throw from every call.
 /// Unknown chat ids return an empty (ok) page, like a quiet core.
 public final class MockTeamsClient: TeamsClient, @unchecked Sendable {
-    public var chatsResponse: ChatsResponse
-    public var messagesByChat: [String: MessagesResponse]
-    public var teamsResponse: TeamsResponse
-    public var activityItems: [ActivityItem]
-    public var failure: Error?
-    public private(set) var sent: [(chatID: String, text: String)] = []
-    public private(set) var seenPageTokens: [String?] = []
-    public private(set) var seenLimits: [Int32] = []
-    public private(set) var seenSearchQueries: [String] = []
-    public private(set) var seenMentionsOnly: [Bool] = []
-    public private(set) var seenFileQueries: [(query: String?, chatID: String?)] = []
-    public private(set) var seenPresenceIDs: [String?] = []
-    public private(set) var seenChatPageTokens: [String?] = []
-    public private(set) var seenSearchFrom: [Int32] = []
+    /// One audited NSLock for all mutable mock state: every property
+    /// getter/setter and every protocol method goes through it.
+    private let lock = NSLock()
+    private var _chatsResponse: ChatsResponse
+    private var _messagesByChat: [String: MessagesResponse]
+    private var _teamsResponse: TeamsResponse
+    private var _activityItems: [ActivityItem]
+    private var _failure: Error?
+    private var _sent: [(chatID: String, text: String)] = []
+    private var _seenPageTokens: [String?] = []
+    private var _seenLimits: [Int32] = []
+    private var _seenSearchQueries: [String] = []
+    private var _seenMentionsOnly: [Bool] = []
+    private var _seenFileQueries: [(query: String?, chatID: String?)] = []
+    private var _seenPresenceIDs: [String?] = []
+    private var _seenChatPageTokens: [String?] = []
+    private var _seenSearchFrom: [Int32] = []
+    private var _reacted: [(chatID: String, messageID: String, emoji: String, remove: Bool)] = []
+
+    public var chatsResponse: ChatsResponse {
+        get { lock.withLock { _chatsResponse } }
+        set { lock.withLock { _chatsResponse = newValue } }
+    }
+    public var messagesByChat: [String: MessagesResponse] {
+        get { lock.withLock { _messagesByChat } }
+        set { lock.withLock { _messagesByChat = newValue } }
+    }
+    public var teamsResponse: TeamsResponse {
+        get { lock.withLock { _teamsResponse } }
+        set { lock.withLock { _teamsResponse = newValue } }
+    }
+    public var activityItems: [ActivityItem] {
+        get { lock.withLock { _activityItems } }
+        set { lock.withLock { _activityItems = newValue } }
+    }
+    public var failure: Error? {
+        get { lock.withLock { _failure } }
+        set { lock.withLock { _failure = newValue } }
+    }
+    public private(set) var sent: [(chatID: String, text: String)] {
+        get { lock.withLock { _sent } }
+        set { lock.withLock { _sent = newValue } }
+    }
+    public private(set) var seenPageTokens: [String?] {
+        get { lock.withLock { _seenPageTokens } }
+        set { lock.withLock { _seenPageTokens = newValue } }
+    }
+    public private(set) var seenLimits: [Int32] {
+        get { lock.withLock { _seenLimits } }
+        set { lock.withLock { _seenLimits = newValue } }
+    }
+    public private(set) var seenSearchQueries: [String] {
+        get { lock.withLock { _seenSearchQueries } }
+        set { lock.withLock { _seenSearchQueries = newValue } }
+    }
+    public private(set) var seenMentionsOnly: [Bool] {
+        get { lock.withLock { _seenMentionsOnly } }
+        set { lock.withLock { _seenMentionsOnly = newValue } }
+    }
+    public private(set) var seenFileQueries: [(query: String?, chatID: String?)] {
+        get { lock.withLock { _seenFileQueries } }
+        set { lock.withLock { _seenFileQueries = newValue } }
+    }
+    public private(set) var seenPresenceIDs: [String?] {
+        get { lock.withLock { _seenPresenceIDs } }
+        set { lock.withLock { _seenPresenceIDs = newValue } }
+    }
+    public private(set) var seenChatPageTokens: [String?] {
+        get { lock.withLock { _seenChatPageTokens } }
+        set { lock.withLock { _seenChatPageTokens = newValue } }
+    }
+    public private(set) var seenSearchFrom: [Int32] {
+        get { lock.withLock { _seenSearchFrom } }
+        set { lock.withLock { _seenSearchFrom = newValue } }
+    }
+    public private(set) var reacted: [(chatID: String, messageID: String, emoji: String, remove: Bool)] {
+        get { lock.withLock { _reacted } }
+        set { lock.withLock { _reacted = newValue } }
+    }
 
     public init(
         chats: ChatsResponse = DemoData.chatsResponse(),
@@ -172,10 +237,10 @@ public final class MockTeamsClient: TeamsClient, @unchecked Sendable {
         teams: TeamsResponse = DemoData.teamsResponse(),
         activity: [ActivityItem]? = nil
     ) {
-        self.activityItems = activity ?? MockTeamsClient.demoActivity()
-        self.chatsResponse = chats
+        self._activityItems = activity ?? MockTeamsClient.demoActivity()
+        self._chatsResponse = chats
         if let m = messagesByChat {
-            self.messagesByChat = m
+            self._messagesByChat = m
         } else {
             var d: [String: MessagesResponse] = [:]
             for c in chats.chats {
@@ -183,51 +248,58 @@ public final class MockTeamsClient: TeamsClient, @unchecked Sendable {
                     ok: true, chat_id: c.chatId,
                     messages: DemoData.messages(for: c.chatId), page_token: nil)
             }
-            self.messagesByChat = d
+            self._messagesByChat = d
         }
-        self.teamsResponse = teams
+        self._teamsResponse = teams
     }
 
     public func chats(limit: Int32, pageToken: String?) throws -> ChatsResponse {
-        if let f = failure { throw f }
-        seenLimits.append(limit)
-        seenChatPageTokens.append(pageToken)
+        if let f = lock.withLock({ _failure }) { throw f }
+        let resp = lock.withLock { () -> ChatsResponse in
+            _seenLimits.append(limit)
+            _seenChatPageTokens.append(pageToken)
+            return ChatsResponse(
+                ok: true,
+                chats: Array(_chatsResponse.chats.prefix(Int(limit))),
+                next_link: _chatsResponse.next_link)
+        }
         // Single canned window (mirrors the fixture): request tokens are
         // recorded, the fixture's own next_link passes through like live.
-        return ChatsResponse(
-            ok: true, chats: Array(chatsResponse.chats.prefix(Int(limit))),
-            next_link: chatsResponse.next_link)
+        return resp
     }
 
     public func messages(chatID: String, limit: Int32, pageToken: String?) throws -> MessagesResponse {
-        if let f = failure { throw f }
-        seenLimits.append(limit)
-        seenPageTokens.append(pageToken)
-        if let m = messagesByChat[chatID] {
-            return MessagesResponse(
-                ok: true, chat_id: m.chat_id,
-                messages: Array(m.messages.prefix(Int(limit))), page_token: m.page_token)
+        if let f = lock.withLock({ _failure }) { throw f }
+        return lock.withLock { () -> MessagesResponse in
+            _seenLimits.append(limit)
+            _seenPageTokens.append(pageToken)
+            if let m = _messagesByChat[chatID] {
+                return MessagesResponse(
+                    ok: true, chat_id: m.chat_id,
+                    messages: Array(m.messages.prefix(Int(limit))), page_token: m.page_token)
+            }
+            return MessagesResponse(ok: true, chat_id: chatID, messages: [], page_token: nil)
         }
-        return MessagesResponse(ok: true, chat_id: chatID, messages: [], page_token: nil)
     }
 
     public func send(chatID: String, text: String) throws -> SendResponse {
-        if let f = failure { throw f }
-        sent.append((chatID: chatID, text: text))
-        return SendResponse(ok: true, chat_id: chatID, id: "srv-\(chatID)-\(sent.count)")
+        if let f = lock.withLock({ _failure }) { throw f }
+        let n = lock.withLock { () -> Int in
+            _sent.append((chatID: chatID, text: text))
+            return _sent.count
+        }
+        return SendResponse(ok: true, chat_id: chatID, id: "srv-\(chatID)-\(n)")
     }
 
-    public private(set) var reacted: [(chatID: String, messageID: String, emoji: String, remove: Bool)] = []
-
     public func react(chatID: String, messageID: String, emoji: String, remove: Bool) throws -> SendResponse {
-        if let f = failure { throw f }
-        reacted.append((chatID: chatID, messageID: messageID, emoji: emoji, remove: remove))
+        if let f = lock.withLock({ _failure }) { throw f }
+        lock.withLock { _reacted.append((chatID: chatID, messageID: messageID, emoji: emoji, remove: remove)) }
         return SendResponse(ok: true, chat_id: chatID)
     }
 
     public func teams() throws -> TeamsResponse {
-        if let f = failure { throw f }
-        return teamsResponse
+        if let f = lock.withLock({ _failure }) { throw f }
+        return lock.withLock { _teamsResponse }
     }
 
     /// Canned feed: one mention, one reply, one reaction (mirrors the demo
@@ -253,10 +325,12 @@ public final class MockTeamsClient: TeamsClient, @unchecked Sendable {
     }
 
     public func searchMessages(query: String, limit: Int32, from: Int32) throws -> SearchResponse {
-        if let f = failure { throw f }
-        seenSearchQueries.append(query)
-        seenLimits.append(limit)
-        seenSearchFrom.append(from)
+        if let f = lock.withLock({ _failure }) { throw f }
+        lock.withLock {
+            _seenSearchQueries.append(query)
+            _seenLimits.append(limit)
+            _seenSearchFrom.append(from)
+        }
         let full = DemoData.messageSearchResponse(for: query)
         let start = min(Int(from), full.hits.count)
         let page = Array(full.hits.dropFirst(start).prefix(Int(limit)))
@@ -269,24 +343,28 @@ public final class MockTeamsClient: TeamsClient, @unchecked Sendable {
     }
 
     public func activity(limit: Int32, mentionsOnly: Bool) throws -> [ActivityItem] {
-        if let f = failure { throw f }
-        seenLimits.append(limit)
-        seenMentionsOnly.append(mentionsOnly)
-        let rows = mentionsOnly ? activityItems.filter { $0.kind == .mention } : activityItems
+        if let f = lock.withLock({ _failure }) { throw f }
+        let rows = lock.withLock { () -> [ActivityItem] in
+            _seenLimits.append(limit)
+            _seenMentionsOnly.append(mentionsOnly)
+            return mentionsOnly ? _activityItems.filter { $0.kind == .mention } : _activityItems
+        }
         return Array(rows.prefix(Int(limit)))
     }
 
     public func agenda(limit: Int32) throws -> MeetingsResponse {
-        if let f = failure { throw f }
-        seenLimits.append(limit)
+        if let f = lock.withLock({ _failure }) { throw f }
+        lock.withLock { _seenLimits.append(limit) }
         return MeetingsResponse(
             ok: true, meetings: Array(DemoData.meetings.prefix(Int(limit))))
     }
 
     public func files(query: String?, chatID: String?, limit: Int32) throws -> [SharedFile] {
-        if let f = failure { throw f }
-        seenLimits.append(limit)
-        seenFileQueries.append((query: query, chatID: chatID))
+        if let f = lock.withLock({ _failure }) { throw f }
+        lock.withLock {
+            _seenLimits.append(limit)
+            _seenFileQueries.append((query: query, chatID: chatID))
+        }
         let rows: [SharedFile]
         if let q = query, !q.isEmpty {
             rows = DemoData.fileSearchResponse(for: q).files
@@ -299,14 +377,14 @@ public final class MockTeamsClient: TeamsClient, @unchecked Sendable {
     }
 
     public func presence() throws -> PresenceResponse {
-        if let f = failure { throw f }
-        seenPresenceIDs.append(nil)
+        if let f = lock.withLock({ _failure }) { throw f }
+        lock.withLock { _seenPresenceIDs.append(nil) }
         return DemoData.ownPresence()
     }
 
     public func userPresence(id: String) throws -> UserPresenceResponse {
-        if let f = failure { throw f }
-        seenPresenceIDs.append(id)
+        if let f = lock.withLock({ _failure }) { throw f }
+        lock.withLock { _seenPresenceIDs.append(id) }
         // Live takes user ids, so the mock looks up by user id too — never
         // by the chat-keyed fixture map.
         let byUserID = Dictionary(
@@ -317,11 +395,13 @@ public final class MockTeamsClient: TeamsClient, @unchecked Sendable {
     }
 
     public func catchUp(limit: Int32) throws -> CatchUpSummary {
-        if let f = failure { throw f }
-        seenLimits.append(limit)
-        let chats = Array(chatsResponse.chats.prefix(Int(limit)))
+        if let f = lock.withLock({ _failure }) { throw f }
+        let (chats, byChat) = lock.withLock { () -> ([ChatItem], [String: MessagesResponse]) in
+            _seenLimits.append(limit)
+            return (Array(_chatsResponse.chats.prefix(Int(limit))), _messagesByChat)
+        }
         return CatchUpSummary(chats: chats.map { c in
-            let msgs = messagesByChat[c.chatId]?.messages ?? []
+            let msgs = byChat[c.chatId]?.messages ?? []
             let last = msgs.last
             return CatchUpEntry(
                 chatID: c.chatId, name: c.name, recentCount: msgs.count,

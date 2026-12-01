@@ -355,6 +355,30 @@ final class GapG8Tests: XCTestCase {
         XCTAssertEqual(pops.entry(for: v.key)?.file.name, "b.pdf")
     }
 
+    // review-misc2 group 2: a refresh miss is "not on this page"
+    // (snapshot kept); only a confirmed deletion drops it.
+    func testConfirmDeletedDropsOnlyConfirmed() {
+        let pops = FilePopOutStore()
+        let v = pops.pop(
+            chatID: "c1", file: sharedFile(id: "f1", name: "a.pdf"))!
+        // Missing from the list: the snapshot stays.
+        XCTAssertFalse(pops.refresh(chatID: "c1", files: []))
+        XCTAssertEqual(pops.entry(for: v.key)?.file.name, "a.pdf")
+        // Other keys (even other chats) never match.
+        XCTAssertFalse(pops.confirmDeleted(
+            keys: [FilePopOutStore.key(chatID: "c2", fileID: "f1")]))
+        XCTAssertEqual(pops.entry(for: v.key)?.file.name, "a.pdf")
+        // Confirmed: the snapshot drops, the window key stays popped
+        // (the preview renders "no longer available"), revision bumps.
+        let rev = pops.revision
+        XCTAssertTrue(pops.confirmDeleted(keys: [v.key]))
+        XCTAssertNil(pops.entry(for: v.key))
+        XCTAssertTrue(pops.isPopped(key: v.key))
+        XCTAssertGreaterThan(pops.revision, rev)
+        // Repeat is a no-op (no revision churn).
+        XCTAssertFalse(pops.confirmDeleted(keys: [v.key]))
+    }
+
     func testFileValueCodable() throws {
         let v = FilePopoutValue(key: "c1\nf1")
         let data = try JSONEncoder().encode(v)

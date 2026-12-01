@@ -106,6 +106,10 @@ public enum CallRingPolicy {
     /// it any time before that.
     public static let timeoutSecs: TimeInterval = 45
 
+    /// Short grace keeping an event-adopted invite alive until the slot
+    /// lands (the feed beats the read by one poll).
+    public static let inviteGraceSecs: TimeInterval = 5
+
     /// True when a ring started at `startedAt` (epoch secs) has outlived
     /// `timeout`. Undated rings (startedAt 0) never auto-clear.
     public static func isExpired(
@@ -114,6 +118,17 @@ public enum CallRingPolicy {
     ) -> Bool {
         guard startedAt > 0 else { return false }
         return now - TimeInterval(startedAt) >= timeout
+    }
+
+    /// Ring deadline: dated rings use startedAt; undated rings
+    /// (startedAt 0 — older core builds omit it) fall back to the
+    /// first-observed time so they still expire instead of trapping.
+    public static func deadline(
+        startedAt: UInt64, observedAt: TimeInterval,
+        timeout: TimeInterval = timeoutSecs
+    ) -> TimeInterval {
+        let origin = startedAt > 0 ? TimeInterval(startedAt) : observedAt
+        return origin + timeout
     }
 
     /// The banner shows only for live phases on a non-dismissed call.

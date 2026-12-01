@@ -39,9 +39,14 @@ public enum DemoTeams {
 
         public init() {}
 
+        /// Record membership (join/create). Re-adding clears the left
+        /// flag (review-misc6: a rejoined team stayed in `leftTeams` and
+        /// `applied(to:)` kept filtering it out). Deletes stay deleted
+        /// (`deletedTeams` is untouched — only `leaveTeam` is undone).
         public func add(_ team: TeamItem) {
             lock.lock()
             defer { lock.unlock() }
+            leftTeams.remove(team.teamId)
             guard !added.contains(where: { $0.teamId == team.teamId }) else { return }
             added.append(team)
         }
@@ -233,13 +238,30 @@ public enum DemoTeams {
     }
 
     /// Demo create: a team with a General channel, recorded in the ledger.
+    /// Name-derived ids are disambiguated (review-misc6: "Foo Bar" and
+    /// "Foo-Bar" slugged identically and the second create vanished in
+    /// `Ledger.add`'s dedupe).
     public static func create(_ name: String, ledger: Ledger) -> TeamCreateResponse {
         let slug = name.lowercased().filter { $0.isLetter || $0.isNumber }
-        let team = TeamItem(teamId: "demo-team-new-\(slug)", name: name, channels: [
-            TeamChannel(channelId: "demo-chan-new-\(slug)-general", name: "General"),
+        var qualified = slug
+        var n = 2
+        while Self.teamIDTaken("demo-team-new-\(qualified)", ledger: ledger) {
+            qualified = "\(slug)-\(n)"
+            n += 1
+        }
+        let team = TeamItem(teamId: "demo-team-new-\(qualified)", name: name, channels: [
+            TeamChannel(channelId: "demo-chan-new-\(qualified)-general", name: "General"),
         ])
         ledger.add(team)
         return TeamCreateResponse(ok: true, team: team)
+    }
+
+    /// Every team id the session can already show (canned + extras +
+    /// joinable + this session's ledger).
+    static func teamIDTaken(_ id: String, ledger: Ledger) -> Bool {
+        if ledger.teams.contains(where: { $0.teamId == id }) { return true }
+        let canned = DemoData.teams + extraTeams + joinable
+        return canned.contains(where: { $0.teamId == id })
     }
 
     /// The demo channel tab served by a catalog app (native TeamsJS host).

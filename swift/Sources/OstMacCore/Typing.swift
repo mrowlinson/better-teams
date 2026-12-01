@@ -71,12 +71,19 @@ public final class TypingStore: ObservableObject {
 
     /// A real message supersedes that sender's indicator (the bubble is
     /// the typing resolved). Unknown senders are a no-op (no publish).
+    /// Cleanup is MRI-keyed (review-misc6): when the sender MRI is
+    /// known, ONLY that key clears — the old display-name sweep could
+    /// clear a distinct sender sharing the name despite the known MRI.
+    /// The name sweep stays for MRI-less events only.
     public func noteMessage(chatID: String, sender: String, senderID: String? = nil) {
         guard var thread = byChat[chatID] else { return }
         let before = thread.count
-        if let sid = senderID { thread.removeValue(forKey: sid) }
-        for key in thread.keys where thread[key]?.displayName == sender {
-            thread.removeValue(forKey: key)
+        if let sid = senderID {
+            thread.removeValue(forKey: sid)
+        } else {
+            for key in thread.keys where thread[key]?.displayName == sender {
+                thread.removeValue(forKey: key)
+            }
         }
         guard thread.count != before else { return }
         if thread.isEmpty {

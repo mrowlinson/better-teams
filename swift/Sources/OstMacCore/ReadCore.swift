@@ -121,16 +121,24 @@ public enum CoreReads {
     }
 
     public static func teams() throws -> TeamsResponse {
+        try teams(profile: CoreLocal.activeProfileID())
+    }
+
+    /// Joined teams for one explicit profile (hosted-app reads pass
+    /// the window's account; never ambient). Cache and coalescer keys
+    /// include the profile so two accounts never share a slot.
+    public static func teams(profile: String) throws -> TeamsResponse {
         // Launch-r2: the launch fan-out (TeamsViewModel.load, planner
         // teams, TeamsSync kicks) fires teams() back-to-back — one
         // fetch, shared result, plus a short TTL for sequential
         // repeats. TTL (10s) stays under the TeamsSync tick (15s), so
         // every scheduled refresh still fetches fresh.
-        if let hit = freshTeamsCache() { return hit }
-        let resp = try teamsCoalescer.run(key: "teams") {
-            try teams(ctx: production())
+        let name = TomlConfig.normalize(profile)
+        if let hit = freshTeamsCache(profile: name) { return hit }
+        let resp = try teamsCoalescer.run(key: "teams:" + name) {
+            try teams(profile: name, ctx: production())
         }
-        storeTeamsCache(resp)
+        storeTeamsCache(resp, profile: name)
         return resp
     }
 
@@ -140,23 +148,23 @@ public enum CoreReads {
     /// Launch-window cache for the production teams fetch above.
     nonisolated static let teamsCacheTTL: TimeInterval = 10
     private static let teamsCacheLock = NSLock()
-    private static var teamsCache: (at: Date, value: TeamsResponse)?
+    private static var teamsCache: [String: (at: Date, value: TeamsResponse)] = [:]
 
-    private static func freshTeamsCache() -> TeamsResponse? {
+    private static func freshTeamsCache(profile: String) -> TeamsResponse? {
         teamsCacheLock.lock(); defer { teamsCacheLock.unlock() }
-        guard let c = teamsCache, Date().timeIntervalSince(c.at) < teamsCacheTTL else { return nil }
+        guard let c = teamsCache[profile], Date().timeIntervalSince(c.at) < teamsCacheTTL else { return nil }
         return c.value
     }
 
-    private static func storeTeamsCache(_ value: TeamsResponse) {
+    private static func storeTeamsCache(_ value: TeamsResponse, profile: String) {
         teamsCacheLock.lock(); defer { teamsCacheLock.unlock() }
-        teamsCache = (Date(), value)
+        teamsCache[profile] = (Date(), value)
     }
 
     /// Test seam: clear the production teams cache (test isolation).
     static func teamsCacheClear() {
         teamsCacheLock.lock(); defer { teamsCacheLock.unlock() }
-        teamsCache = nil
+        teamsCache = [:]
     }
 
     public static func meetings(limit: Int32 = 20) throws -> MeetingsResponse {
@@ -372,8 +380,12 @@ public enum CoreReads {
     }
 
     static func teams(ctx: ReadContext) throws -> TeamsResponse {
+        try teams(profile: CoreLocal.activeProfileID(), ctx: ctx)
+    }
+
+    static func teams(profile: String, ctx: ReadContext) throws -> TeamsResponse {
         let token = try graphToken(
-            profile: CoreLocal.activeProfileID(), code: "teams", ctx: ctx
+            profile: profile, code: "teams", ctx: ctx
         )
         let data = try graphGET(
             "/me/joinedTeams", code: "teams", token: token, http: ctx.http

@@ -81,6 +81,7 @@ public enum TeamsAuthClient {
         public let profile: String
         let slots: TokenSlots
         let fetcher: any TeamsAuthFetcher
+        let now: @Sendable () -> UInt64
 
         func graphToken() throws -> String {
             guard let t = slots.graphToken else {
@@ -88,7 +89,7 @@ public enum TeamsAuthClient {
                     "No Graph token. Run 'teams-cli login' first."
                 )
             }
-            if t.isExpired(now: TokenStatus.nowSecs()) {
+            if t.isExpired(now: now()) {
                 throw TeamsAuthError.auth(
                     "Graph token expired. Run 'teams-cli login'."
                 )
@@ -102,7 +103,7 @@ public enum TeamsAuthClient {
                     "No Skype token. Run 'teams-cli login' first."
                 )
             }
-            if t.isExpired(now: TokenStatus.nowSecs()) {
+            if t.isExpired(now: now()) {
                 throw TeamsAuthError.auth(
                     "Skype token expired. Run 'teams-cli login'."
                 )
@@ -170,7 +171,7 @@ public enum TeamsAuthClient {
                         "Authorization": "Bearer \(token)",
                         "Content-Type": "application/json",
                     ],
-                    body: TeamsAuthClient.json(body)
+                    body: try TeamsAuthClient.json(body)
                 ),
                 url: url.absoluteString
             )
@@ -219,7 +220,7 @@ public enum TeamsAuthClient {
                         "Authorization": "Bearer \(token)",
                         "Content-Type": "application/json",
                     ],
-                    body: TeamsAuthClient.json(body)
+                    body: try TeamsAuthClient.json(body)
                 ),
                 url: url.absoluteString
             )
@@ -293,7 +294,7 @@ public enum TeamsAuthClient {
                         "X-SkypeToken": token,
                         "Content-Type": "application/json",
                     ],
-                    body: TeamsAuthClient.json(body)
+                    body: try TeamsAuthClient.json(body)
                 ),
                 url: urlString
             )
@@ -343,7 +344,7 @@ public enum TeamsAuthClient {
                         "Authentication": "skypetoken=\(token)",
                         "Content-Type": "application/json",
                     ],
-                    body: TeamsAuthClient.json(body)
+                    body: try TeamsAuthClient.json(body)
                 ),
                 url: urlString
             )
@@ -361,7 +362,7 @@ public enum TeamsAuthClient {
                         "Authentication": "skypetoken=\(token)",
                         "Content-Type": "application/json",
                     ],
-                    body: TeamsAuthClient.json(body)
+                    body: try TeamsAuthClient.json(body)
                 ),
                 url: urlString
             )
@@ -377,7 +378,7 @@ public enum TeamsAuthClient {
             var data: Data?
             if let body {
                 headers["Content-Type"] = "application/json"
-                data = TeamsAuthClient.json(body)
+                data = try TeamsAuthClient.json(body)
             }
             return try await checked(
                 fetcher.send(
@@ -415,12 +416,22 @@ public enum TeamsAuthClient {
         }
     }
 
+    /// Token audience the built client must serve. A fresh Graph/AAD
+    /// pair does not imply a usable Skype token (the Skype exchange is
+    /// best-effort), so a Skype build also refreshes on a missing or
+    /// expired Skype slot and throws when refresh cannot produce one.
+    public enum Audience: Sendable {
+        case graph
+        case skype
+    }
+
     public static func build(
         profile: String,
         store: any TokenStore,
         refreshFetcher: any TokenRefreshFetcher,
         apiFetcher: any TeamsAuthFetcher,
         singleflight: RefreshSingleflight? = nil,
+        audience: Audience = .graph,
         now: @Sendable @escaping () -> UInt64 = { TokenStatus.nowSecs() }
     ) async throws -> Client {
         let name = TomlConfig.normalize(profile)
@@ -429,6 +440,8 @@ public enum TeamsAuthClient {
         let needsRefresh =
             slots.accessToken.map { $0.isExpired(now: nowVal) } ?? true
             || slots.graphToken.map { $0.isExpired(now: nowVal) } ?? true
+            || (audience == .skype
+                && (slots.skypeToken.map { $0.isExpired(now: nowVal) } ?? true))
         if needsRefresh {
             guard slots.refreshToken != nil else {
                 throw TeamsAuthError.auth(
@@ -460,7 +473,19 @@ public enum TeamsAuthClient {
             }
             slots = store.load(profile: name)
         }
-        return Client(profile: name, slots: slots, fetcher: apiFetcher)
+        if audience == .skype {
+            let skypeBad = slots.skypeToken.map {
+                $0.isExpired(now: now())
+            } ?? true
+            if skypeBad {
+                throw TeamsAuthError.auth(
+                    "No Skype token. Run 'teams-cli login' first."
+                )
+            }
+        }
+        return Client(
+            profile: name, slots: slots, fetcher: apiFetcher, now: now
+        )
     }
 
     static func url(_ s: String) throws -> URL {
@@ -471,8 +496,18 @@ public enum TeamsAuthClient {
         return url
     }
 
-    static func json(_ body: [String: Any]) -> Data {
-        (try? JSONSerialization.data(withJSONObject: body)) ?? Data()
+    static func json(_ body: [String: Any]) throws -> Data {
+        // Validate first: `data(withJSONObject:)` raises an NSException
+        // (uncatchable in Swift) for non-conforming numbers like NaN —
+        // only a thrown error keeps a bad body from crashing the app.
+        guard JSONSerialization.isValidJSONObject(body) else {
+            throw TeamsAuthError.http("cannot encode request body")
+        }
+        do {
+            return try JSONSerialization.data(withJSONObject: body)
+        } catch {
+            throw TeamsAuthError.http("cannot encode request body: \(error)")
+        }
     }
 
     /// Status check mirroring Rust `check_response` (same shape, but

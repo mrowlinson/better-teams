@@ -99,7 +99,15 @@ public final class MeetingRecapViewModel: ObservableObject {
     private let transport: any MeetingRecapTransport
     private let download: FileDownload
     private var started = false
-    private var generation = 0
+    /// Per-part generations (one shared counter let a retry strand or
+    /// resurrect a sibling part's in-flight read). A part (re)starts
+    /// a read only on its own bumped counter; completions publish
+    /// only when it still matches.
+    private var sourcesGen = 0
+    private var recordingGen = 0
+    private var transcriptGen = 0
+    private var notesGen = 0
+    private var aiRecapGen = 0
 
     public init(threadID: String?, title: String, fileRecording: RecordingItem? = nil,
                 fileTranscript: TranscriptItem? = nil, transport: any MeetingRecapTransport,
@@ -121,6 +129,9 @@ public final class MeetingRecapViewModel: ObservableObject {
 
     /// Re-read everything that failed (the viewer's Try Again). A failed
     /// artifacts read (what the failed parts rest on) reads again first.
+    /// Each retried part restarts on its own bumped counter, so a
+    /// second Try Again invalidates the first one's in-flight reads
+    /// without touching the parts that are still (or already) fine.
     public func retry() {
         if sources.isFailed {
             reload()
@@ -131,10 +142,14 @@ public final class MeetingRecapViewModel: ObservableObject {
             rereadSources(threadID)
             return
         }
-        if recording.isFailed { recording = .loading; readRecording(s, generation) }
-        if transcript.isFailed { transcript = .loading; readTranscript(s, generation) }
-        if notes.isFailed { notes = .loading; readNotes(s, generation) }
-        if aiRecap.isFailed { aiRecap = .loading; readAIRecap(s, generation) }
+        if recording.isFailed {
+            recording = .loading; recordingGen += 1; readRecording(s, recordingGen)
+        }
+        if transcript.isFailed {
+            transcript = .loading; transcriptGen += 1; readTranscript(s, transcriptGen)
+        }
+        if notes.isFailed { notes = .loading; notesGen += 1; readNotes(s, notesGen) }
+        if aiRecap.isFailed { aiRecap = .loading; aiRecapGen += 1; readAIRecap(s, aiRecapGen) }
     }
 
     /// Drive files matched after the recap opened (the Recaps lists
@@ -144,10 +159,10 @@ public final class MeetingRecapViewModel: ObservableObject {
         fileRecording = recording
         fileTranscript = transcript
         guard let s = sources.value else { return }
-        if case .absent = self.recording, recording != nil { readRecording(s, generation) }
+        if case .absent = self.recording, recording != nil { readRecording(s, recordingGen) }
         if case .absent = self.transcript, transcript != nil {
             self.transcript = .loading
-            readTranscript(s, generation)
+            readTranscript(s, transcriptGen)
         }
     }
 
@@ -161,10 +176,10 @@ public final class MeetingRecapViewModel: ObservableObject {
         recordingsListError = recordings
         transcriptsListError = transcripts
         guard threadID == nil, let s = sources.value else { return }
-        if recording.value == nil { readRecording(s, generation) }
+        if recording.value == nil { readRecording(s, recordingGen) }
         if transcript.value == nil {
             transcript = .loading
-            readTranscript(s, generation)
+            readTranscript(s, transcriptGen)
         }
     }
 
@@ -175,26 +190,30 @@ public final class MeetingRecapViewModel: ObservableObject {
     }
 
     private func reload() {
-        generation += 1
-        let gen = generation
+        sourcesGen += 1
+        recordingGen += 1
+        transcriptGen += 1
+        notesGen += 1
+        aiRecapGen += 1
+        let gen = sourcesGen
         sources = .loading
         recording = .loading
         transcript = .loading
         notes = .loading
         aiRecap = .loading
         guard let threadID else {
-            apply(sources: .none, gen)
+            apply(sources: .none)
             return
         }
         let transport = transport
         Task {
             let result = await Task.blocking { Result { try transport.sources(threadID: threadID) } }.value
-            guard gen == generation else { return }
+            guard gen == sourcesGen else { return }
             switch result {
             // A failed (or impossible) artifacts read leaves each part it
             // rests on failed, never "none" (readRecording/-Transcript/-Notes);
             // the intelligent recap reads by thread on its own.
-            case .success(let s): apply(sources: s, gen)
+            case .success(let s): apply(sources: s)
             case .failure(let e):
                 // The chat couldn't be read: every part is unknown, so every
                 // part shows the failure (never "none").
@@ -209,9 +228,12 @@ public final class MeetingRecapViewModel: ObservableObject {
     }
 
     /// Sources again (the artifacts read failed before): parts already
-    /// shown stay (no flash); the others read again.
+    /// shown stay (no flash); the others read again. Bumps the sources
+    /// counter so a concurrent earlier attempt is dropped, and each
+    /// restarted part reads on its own bumped counter.
     private func rereadSources(_ threadID: String) {
-        let gen = generation
+        sourcesGen += 1
+        let gen = sourcesGen
         let transport = transport
         if recording.value == nil { recording = .loading }
         if transcript.value == nil { transcript = .loading }
@@ -219,14 +241,20 @@ public final class MeetingRecapViewModel: ObservableObject {
         if aiRecap.value == nil { aiRecap = .loading }
         Task {
             let result = await Task.blocking { Result { try transport.sources(threadID: threadID) } }.value
-            guard gen == generation else { return }
+            guard gen == sourcesGen else { return }
             switch result {
             case .success(let s):
                 sources = .loaded(s)
-                if recording.value == nil { readRecording(s, gen) }
-                if transcript.value == nil { readTranscript(s, gen) }
-                if notes.value == nil { readNotes(s, gen) }
-                if aiRecap.value == nil { readAIRecap(s, gen) }
+                if recording.value == nil {
+                    recordingGen += 1; readRecording(s, recordingGen)
+                }
+                if transcript.value == nil {
+                    transcriptGen += 1; readTranscript(s, transcriptGen)
+                }
+                if notes.value == nil { notesGen += 1; readNotes(s, notesGen) }
+                if aiRecap.value == nil {
+                    aiRecapGen += 1; readAIRecap(s, aiRecapGen)
+                }
             case .failure(let e):
                 let m = MeetingRecapCopy.failure(e)
                 if recording.value == nil { recording = .failed(m) }
@@ -237,12 +265,12 @@ public final class MeetingRecapViewModel: ObservableObject {
         }
     }
 
-    private func apply(sources s: MeetingRecapSources, _ gen: Int) {
+    private func apply(sources s: MeetingRecapSources) {
         sources = .loaded(s)
-        readRecording(s, gen)
-        readTranscript(s, gen)
-        readNotes(s, gen)
-        readAIRecap(s, gen)
+        readRecording(s, recordingGen)
+        readTranscript(s, transcriptGen)
+        readNotes(s, notesGen)
+        readAIRecap(s, aiRecapGen)
     }
 
     private func readRecording(_ s: MeetingRecapSources, _ gen: Int) {
@@ -264,7 +292,7 @@ public final class MeetingRecapViewModel: ObservableObject {
         let transport = transport
         Task {
             let r = await Task.blocking { Result { try transport.recording(target) } }.value
-            guard gen == generation else { return }
+            guard gen == recordingGen else { return }
             switch r {
             case .success(let item): recording = .loaded(item)
             case .failure(let e): recording = .failed(MeetingRecapCopy.failure(e))
@@ -317,7 +345,7 @@ public final class MeetingRecapViewModel: ObservableObject {
                     return nil
                 }
             }.value
-            guard gen == generation else { return }
+            guard gen == transcriptGen else { return }
             switch r {
             case .success(let cues?) where !cues.isEmpty: transcript = .loaded(cues)
             case .success where teamsHasOne: transcript = .failed(MeetingRecapCopy.transcriptUnlocated)
@@ -348,7 +376,7 @@ public final class MeetingRecapViewModel: ObservableObject {
         let transport = transport
         Task {
             let r = await Task.blocking { Result { try transport.notesText(ref) } }.value
-            guard gen == generation else { return }
+            guard gen == notesGen else { return }
             switch r {
             case .success(let text): notes = .loaded(MeetingNotesContent(title: title, webURL: url, text: text))
             // The link is known even when the preview read fails: the
@@ -368,7 +396,7 @@ public final class MeetingRecapViewModel: ObservableObject {
         let transport = transport
         Task {
             let r = await Task.blocking { Result { try transport.intelligentRecap(threadID: threadID, fileURL: file) } }.value
-            guard gen == generation else { return }
+            guard gen == aiRecapGen else { return }
             switch r {
             case .success(let recap?) where !recap.isEmpty: aiRecap = .loaded(recap)
             case .success(let recap): aiRecap = .absent(recap?.unavailableReason ?? MeetingRecapCopy.noAIRecap)
@@ -402,13 +430,17 @@ public final class MeetingRecapStore {
     }
 
     /// A meeting chat's recap (Recap tab, Calendar), with drive files
-    /// matched by title as a fallback.
+    /// matched by title as a fallback. A cache hit still adopts new
+    /// fallbacks (the drive lists often land after the recap opened) —
+    /// a hit that ignored them would strand absent parts forever.
     public func model(threadID: String, title: String, fileRecording: RecordingItem? = nil,
                       fileTranscript: TranscriptItem? = nil) -> MeetingRecapViewModel {
-        remember("thread:" + threadID) {
+        let m = remember("thread:" + threadID) {
             MeetingRecapViewModel(threadID: threadID, title: title, fileRecording: fileRecording,
                                   fileTranscript: fileTranscript, transport: transport, download: download)
         }
+        m.updateFiles(recording: fileRecording, transcript: fileTranscript)
+        return m
     }
 
     /// A drive recording/transcript with no known meeting chat.

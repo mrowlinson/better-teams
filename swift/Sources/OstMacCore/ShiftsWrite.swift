@@ -92,12 +92,17 @@ public struct ShiftWriteIDResponse: Decodable, Sendable {
 }
 
 /// True when a core-call failure is the missing-scope refusal (the
-/// detail names `Schedule.ReadWrite.All`). Host shows scope-pending.
+/// detail usually names `Schedule.ReadWrite.All`, but the bare
+/// `{ok:false,error:"scope"}` code carries no permission string).
+/// Host shows scope-pending. The match is code-shaped, never a bare
+/// substring (`telescope` is not a refusal).
 public func isShiftScopeError(_ error: Error) -> Bool {
-    if case CoreCallError.failed(let m) = error {
-        return m.contains("Schedule.ReadWrite.All")
-    }
-    return false
+    guard case CoreCallError.failed(let m) = error else { return false }
+    if m.contains("Schedule.ReadWrite.All") { return true }
+    let lower = m.lowercased()
+    if lower.trimmingCharacters(in: .whitespacesAndNewlines) == "scope" { return true }
+    return lower.range(of: #"(^|[\s:"'])scope($|[\s:"',}])"#,
+                       options: .regularExpression) != nil
 }
 
 /// Write-path seam (same shape as the week fetchers): live closures
@@ -190,21 +195,36 @@ public struct ShiftsWriter: Sendable {
                     }
                 }
             },
-            shiftCreate: { _, user, start, end, name, theme, notes in
+            shiftCreate: { teamID, user, start, end, name, theme, notes in
                 let id = session.nextShiftID()
                 session.withLock {
-                    session.extraShifts.append(ShiftItem(
+                    session.extraShifts[teamID, default: []].append(ShiftItem(
                         id: id, userId: (user?.isEmpty == false) ? user : nil,
                         displayName: name ?? "", start: start, end: end,
                         theme: theme, notes: notes, isDraft: true))
                 }
                 return id
             },
-            shiftUpdate: { _, shiftID, start, end, name, theme, notes in
+            shiftUpdate: { teamID, shiftID, start, end, name, theme, notes in
                 session.withLock {
-                    let base = session.extraShifts.first { $0.id == shiftID }
-                    let cur = base ?? ShiftItem(id: shiftID, displayName: name ?? "")
-                    session.shiftOverlay[shiftID] = ShiftItem(
+                    // Merge base, narrowest first (review-misc6): a prior
+                    // overlay for this id, then a created draft, then the
+                    // canned base FOR THIS TEAM, then a fresh shell. The
+                    // old code read the global extras only — updating a
+                    // canned shift wiped its user/start/end/theme and
+                    // dropped earlier overlay edits — and ignored the
+                    // team, so one team's edits landed everywhere.
+                    let prior: ShiftItem? = {
+                        guard let team = session.shiftOverlay[teamID],
+                              let item = team[shiftID]
+                        else { return nil }
+                        return item
+                    }()
+                    let extra = session.extraShifts[teamID]?.first { $0.id == shiftID }
+                    let canned = ShiftsDemo.response(teamID: teamID).shifts.first { $0.id == shiftID }
+                    let cur = prior ?? extra ?? canned ?? ShiftItem(id: shiftID, displayName: name ?? "")
+                    var overlay = session.shiftOverlay[teamID] ?? [:]
+                    overlay[shiftID] = ShiftItem(
                         id: shiftID, userId: cur.userId,
                         displayName: (name?.isEmpty == false) ? name! : cur.displayName,
                         start: (start?.isEmpty == false) ? start : cur.start,
@@ -212,18 +232,19 @@ public struct ShiftsWriter: Sendable {
                         theme: (theme?.isEmpty == false) ? theme : cur.theme,
                         notes: (notes?.isEmpty == false) ? notes : cur.notes,
                         isDraft: true)
+                    session.shiftOverlay[teamID] = overlay
                 }
             },
-            shiftDelete: { _, shiftID in
+            shiftDelete: { teamID, shiftID in
                 session.withLock {
-                    session.extraShifts.removeAll { $0.id == shiftID }
-                    session.shiftOverlay[shiftID] = nil
+                    session.extraShifts[teamID]?.removeAll { $0.id == shiftID }
+                    session.shiftOverlay[teamID]?[shiftID] = nil
                 }
             },
-            timeOffCreate: { _, user, reason, start, end in
+            timeOffCreate: { teamID, user, reason, start, end in
                 let id = session.nextShiftID()
                 session.withLock {
-                    session.extraTimeOff.append(TimeOffItem(
+                    session.extraTimeOff[teamID, default: []].append(TimeOffItem(
                         id: id, userId: (user.isEmpty ? nil : user),
                         reasonId: reason, start: start, end: end, isDraft: true))
                 }
@@ -456,9 +477,15 @@ extension RustCore {
 @MainActor
 extension ShiftsStore {
     /// Host-side manager gate: the signed-in user owns this team.
-    /// Closed (false) until both the roster and the own id land.
+    /// Closed (false) until both the roster and the own id land, and
+    /// only while the bound (account, team) pair still matches the
+    /// selection (C10): a team or account change fails closed until the
+    /// roster re-confirms. The server re-checks every write regardless.
     public var isManager: Bool {
-        guard let own = ownUserID?.trimmingCharacters(in: .whitespacesAndNewlines),
+        guard let team = selectedTeamID, !team.isEmpty,
+              team == rightsTeamID,
+              rightsAccountID == accountID,
+              let own = ownUserID?.trimmingCharacters(in: .whitespacesAndNewlines),
               !own.isEmpty
         else { return false }
         return managerUserIDs.contains(own)
@@ -486,43 +513,51 @@ extension ShiftsStore {
         !requests.isEmpty || requestsError != nil || notice != nil || (isManager && hasDrafts)
     }
 
-    /// Reload the selected team's requests (called on open/refresh
-    /// and after every successful write). Never blanks the grid.
+    /// Reload the selected team's requests (manual refresh; open and
+    /// post-write reloads go through `loadRequests(teamID:)`). Never
+    /// blanks the grid.
     public func loadRequests() {
         guard let team = selectedTeamID else { return }
         loadRequests(teamID: team)
     }
 
     func loadRequests(teamID: String) {
+        // Coalesce per team (C11): concurrent queue reloads (open,
+        // refresh, post-write) collapse; only the newest applies.
+        requestsGeneration += 1
+        let gen = requestsGeneration
         setRequestsLoading(true)
         let writer = writer
         Task {
             var out: [ShiftChangeRequest] = []
             var scopePending = false
-            var failed = false
+            var failedKinds: [String] = []
             for kind in ["swap", "offer", "timeoff"] {
                 do {
                     out += try await Task.blocking(operation: { try writer.fetchRequests(teamID, kind) }).value
                 } catch {
-                    if isShiftScopeError(error) { scopePending = true } else { failed = true }
+                    if isShiftScopeError(error) { scopePending = true } else { failedKinds.append(kind) }
                 }
             }
-            guard teamID == self.selectedTeamID else { return }
+            guard gen == requestsGeneration, teamID == self.selectedTeamID else { return }
+            let sorted = out.sorted {
+                ($0.isPending ? 0 : 1, $0.kind, $0.id) < ($1.isPending ? 0 : 1, $1.kind, $1.id)
+            }
             if scopePending {
                 setRequests([], error: ShiftsWriter.scopePendingMessage)
-            } else if failed, out.isEmpty, !self.requests.isEmpty {
+            } else if failedKinds.isEmpty {
+                setRequests(sorted, error: nil)
+            } else if !out.isEmpty {
+                // Partial failure: keep the categories that landed and
+                // note the gap instead of wiping the queue (C11).
+                setRequests(sorted, error: "Couldn't refresh some change requests.")
+            } else if !self.requests.isEmpty {
                 // Transient failure behind a landed list: keep the
                 // list, note the staleness inline (never raw JSON).
                 setRequestsLoading(false)
                 requestsErrorNote("Couldn't refresh change requests.")
-            } else if failed {
-                setRequests([], error: "Couldn't load change requests.")
             } else {
-                setRequests(
-                    out.sorted {
-                        ($0.isPending ? 0 : 1, $0.kind, $0.id) < ($1.isPending ? 0 : 1, $1.kind, $1.id)
-                    },
-                    error: nil)
+                setRequests([], error: "Couldn't load change requests.")
             }
         }
     }
@@ -539,10 +574,13 @@ extension ShiftsStore {
         return team
     }
 
-    /// Write, then reload requests + the week grid on screen.
-    private func didWrite() {
-        loadRequests()
-        refresh()
+    /// Write, then reload the originating context only (C11): the
+    /// team's week (single-team fetch, never a picker probe) plus one
+    /// queue reload — not the pre-fix triple queue read. A team switch
+    /// mid-write leaves the new selection alone.
+    private func didWrite(teamID: String) {
+        guard teamID == selectedTeamID else { return }
+        open(teamID: teamID)
     }
 
     /// Member: swap one shift (optionally to one member).
@@ -554,7 +592,7 @@ extension ShiftsStore {
         let id = try await Task.blocking(operation: {
             try writer.swapCreate(team, shiftID, receiverUserID, message)
         }).value
-        didWrite()
+        didWrite(teamID: team)
         return id
     }
 
@@ -567,7 +605,7 @@ extension ShiftsStore {
         let id = try await Task.blocking(operation: {
             try writer.offerCreate(team, shiftID, receiverUserID, message)
         }).value
-        didWrite()
+        didWrite(teamID: team)
         return id
     }
 
@@ -580,7 +618,7 @@ extension ShiftsStore {
         let id = try await Task.blocking(operation: {
             try writer.timeOffRequestCreate(team, reasonID, start, end, message)
         }).value
-        didWrite()
+        didWrite(teamID: team)
         return id
     }
 
@@ -593,7 +631,7 @@ extension ShiftsStore {
         try await Task.blocking(operation: {
             try writer.decide(team, request.kind, request.id, approve, message)
         }).value
-        didWrite()
+        didWrite(teamID: team)
     }
 
     /// Manager: create one draft shift (nil user = open shift).
@@ -607,7 +645,7 @@ extension ShiftsStore {
         let id = try await Task.blocking(operation: {
             try writer.shiftCreate(team, userID, start, end, displayName, theme, notes)
         }).value
-        didWrite()
+        didWrite(teamID: team)
         return id
     }
 
@@ -621,7 +659,7 @@ extension ShiftsStore {
         try await Task.blocking(operation: {
             try writer.shiftUpdate(team, shiftID, start, end, displayName, theme, notes)
         }).value
-        didWrite()
+        didWrite(teamID: team)
     }
 
     /// Manager: delete one shift.
@@ -630,7 +668,7 @@ extension ShiftsStore {
         let team = try teamOrThrow()
         let writer = writer
         try await Task.blocking(operation: { try writer.shiftDelete(team, shiftID) }).value
-        didWrite()
+        didWrite(teamID: team)
     }
 
     /// Manager: create one draft time-off instance directly.
@@ -643,16 +681,24 @@ extension ShiftsStore {
         let id = try await Task.blocking(operation: {
             try writer.timeOffCreate(team, userID, reasonID, start, end)
         }).value
-        didWrite()
+        didWrite(teamID: team)
         return id
     }
 
-    /// Manager: publish drafts (optionally notifying the team).
-    public func publishDrafts(notifyTeam: Bool) async throws {
+    /// Manager: publish drafts (optionally notifying the team). Sends
+    /// the week on screen (C11): the UI presents week publishing
+    /// ("Unpublished drafts on this week"), so nil bounds — the whole
+    /// schedule — would over-publish. Pass `wholeSchedule: true` only
+    /// behind an explicit whole-schedule confirmation.
+    public func publishDrafts(notifyTeam: Bool, wholeSchedule: Bool = false) async throws {
         try requireManager()
         let team = try teamOrThrow()
+        let bounds: (String, String)? =
+            wholeSchedule ? nil : Self.rangeBounds(weekStart: weekStart)
         let writer = writer
-        try await Task.blocking(operation: { try writer.share(team, notifyTeam, nil, nil) }).value
-        didWrite()
+        try await Task.blocking(operation: {
+            try writer.share(team, notifyTeam, bounds?.0, bounds?.1)
+        }).value
+        didWrite(teamID: team)
     }
 }

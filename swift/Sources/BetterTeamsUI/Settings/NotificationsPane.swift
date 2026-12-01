@@ -72,6 +72,9 @@ struct NotificationsPane: View {
                            text: "Never beats Always.")
             } footer: {
                 if let keywordIssue { Text(keywordIssue).font(.caption).foregroundStyle(.secondary) }
+                if !rules.ruleWarnings.isEmpty {
+                    Text(rules.ruleWarnings.joined(separator: "\n")).font(.caption).foregroundStyle(.secondary)
+                }
             }
             Section {
                 let ids = (rules.config.mentionOnlyChatIDs.union(rules.config.mutedChatIDs)).sorted()

@@ -69,10 +69,15 @@ public final class TeamTagsStore: ObservableObject {
         error = nil
         guard demo else { error = TeamTags.unavailableReason; return false }
         guard let valid = TeamTags.validName(name) else { error = "Give the tag a name (up to 100 characters)."; return false }
-        let trimmed = Array(memberIDs.prefix(TeamTags.maxCreateMembers))
+        // Validate, never silently drop (review-misc6: members past 25
+        // vanished without a word — refuse with the cap surfaced).
+        guard memberIDs.count <= TeamTags.maxCreateMembers else {
+            error = "Tags hold up to \(TeamTags.maxCreateMembers) members."
+            return false
+        }
         tags.append(TeamTag(id: "\(teamID)-tag-\(UUID().uuidString.prefix(8).lowercased())",
                             displayName: valid, description: description?.isEmpty == true ? nil : description,
-                            memberIDs: trimmed))
+                            memberIDs: memberIDs))
         persist()
         return true
     }
@@ -102,6 +107,10 @@ public final class TeamTagsStore: ObservableObject {
         error = nil
         guard demo else { error = TeamTags.unavailableReason; return false }
         guard let i = tags.firstIndex(where: { $0.id == id }) else { return false }
+        guard memberIDs.count <= TeamTags.maxCreateMembers else {
+            error = "Tags hold up to \(TeamTags.maxCreateMembers) members."
+            return false
+        }
         tags[i].memberIDs = memberIDs
         persist()
         return true

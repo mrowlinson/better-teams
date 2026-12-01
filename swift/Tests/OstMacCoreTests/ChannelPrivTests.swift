@@ -69,28 +69,28 @@ final class ChannelPrivTests: XCTestCase {
     func testArchiveFlipsFlag() async {
         let model = model()
         await model.load()
-        XCTAssertNil(model.teams[0].channels[0].isArchived)
-        let ok = await model.archiveChannel(teamID: "team-1", channelID: "19:general@thread.tacv2")
+        XCTAssertNil(model.teams[0].channels[1].isArchived)
+        let ok = await model.archiveChannel(teamID: "team-1", channelID: "19:random@thread.tacv2")
         XCTAssertTrue(ok)
-        XCTAssertEqual(model.teams[0].channels[0].isArchived, true)
+        XCTAssertEqual(model.teams[0].channels[1].isArchived, true)
         XCTAssertNil(model.actionError)
     }
 
     func testUnarchiveClearsFlag() async {
         let model = model()
         await model.load()
-        _ = await model.archiveChannel(teamID: "team-1", channelID: "19:general@thread.tacv2")
-        let ok = await model.unarchiveChannel(teamID: "team-1", channelID: "19:general@thread.tacv2")
+        _ = await model.archiveChannel(teamID: "team-1", channelID: "19:random@thread.tacv2")
+        let ok = await model.unarchiveChannel(teamID: "team-1", channelID: "19:random@thread.tacv2")
         XCTAssertTrue(ok)
-        XCTAssertEqual(model.teams[0].channels[0].isArchived, false)
+        XCTAssertEqual(model.teams[0].channels[1].isArchived, false)
     }
 
     func testArchiveFailureRollsBack() async {
         let model = model(archiver: { _, _ in throw CoreCallError.failed("denied") })
         await model.load()
-        let ok = await model.archiveChannel(teamID: "team-1", channelID: "19:general@thread.tacv2")
+        let ok = await model.archiveChannel(teamID: "team-1", channelID: "19:random@thread.tacv2")
         XCTAssertFalse(ok)
-        XCTAssertNil(model.teams[0].channels[0].isArchived)
+        XCTAssertNil(model.teams[0].channels[1].isArchived)
         XCTAssertEqual(model.actionError, "denied")
     }
 
@@ -108,7 +108,8 @@ final class ChannelPrivTests: XCTestCase {
         XCTAssertTrue(ChannelRights.evaluate(.archive, isGeneral: false, isOwner: true, settings: no).isAllowed)
         XCTAssertEqual(ChannelRights.evaluate(.archive, isGeneral: false, isOwner: false, settings: no),
                        .denied("Only team owners can archive channels in this team."))
-        XCTAssertTrue(ChannelRights.evaluate(.archive, isGeneral: false, isOwner: nil, settings: no).isAllowed)
+        XCTAssertEqual(ChannelRights.evaluate(.archive, isGeneral: false, isOwner: nil, settings: no),
+                       .denied("Couldn't confirm team ownership, so this channel can't be archived."))
         XCTAssertEqual(ChannelRights.evaluate(.archive, isGeneral: true, isOwner: true, settings: no),
                        .denied("The General channel can't be archived."))
     }

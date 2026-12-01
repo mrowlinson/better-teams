@@ -74,14 +74,18 @@ final class OutOfOfficeTests: XCTestCase {
     }
 
     func testScheduledBodyShape() {
+        // review-sec4 S12: the external reply is the explicit choice,
+        // never a copy of the internal text under a forced audience.
         let start = Date(timeIntervalSince1970: 1_764_000_000)
         let end = start.addingTimeInterval(3600)
-        let body = OutOfOfficeSetting(enabled: true, start: start, end: end, message: "m").patchBody()
+        let body = OutOfOfficeSetting(
+            enabled: true, start: start, end: end, message: "m",
+            external: .contactsOnly(message: "ext")).patchBody()
         let oof = body["automaticRepliesSetting"] as? [String: Any]
         XCTAssertEqual(oof?["status"] as? String, "scheduled")
         XCTAssertEqual((oof?["scheduledStartDateTime"] as? [String: String])?["timeZone"], "UTC")
         XCTAssertEqual(oof?["internalReplyMessage"] as? String, "m")
-        XCTAssertEqual(oof?["externalReplyMessage"] as? String, "m")
+        XCTAssertEqual(oof?["externalReplyMessage"] as? String, "ext")
         XCTAssertEqual(oof?["externalAudience"] as? String, "contactsOnly")
     }
 
@@ -95,17 +99,22 @@ final class OutOfOfficeTests: XCTestCase {
     // MARK: duration mapping
 
     func testUntilOffMeansAlwaysOn() {
-        let s = OutOfOfficeSetting.scheduled(message: " m ", start: Date(), duration: .untilOff)
+        let s = OutOfOfficeSetting.scheduled(
+            message: " m ", start: Date(), duration: .untilOff, external: .none)
         XCTAssertTrue(s.enabled)
         XCTAssertNil(s.start)
         XCTAssertEqual(s.message, "m")
+        XCTAssertEqual(s.external, .none)
     }
 
     func testTimedDurationSchedulesWindow() throws {
         let start = Date()
-        let s = OutOfOfficeSetting.scheduled(message: "m", start: start, duration: .oneHour)
+        let s = OutOfOfficeSetting.scheduled(
+            message: "m", start: start, duration: .oneHour,
+            external: .contactsOnly(message: "ext"))
         XCTAssertEqual(s.start, start)
         XCTAssertEqual(try XCTUnwrap(s.end?.timeIntervalSince(start)), 3600, accuracy: 1)
+        XCTAssertEqual(s.external, .contactsOnly(message: "ext"))
     }
 
     // MARK: summary

@@ -253,10 +253,10 @@ final class CatchUpTests: XCTestCase {
         XCTAssertEqual(store.config.apiKey, "zk")
     }
 
-    func testKeyWritesToKeyStoreNeverDefaults() {
+    func testKeyWritesToKeyStoreNeverDefaults() throws {
         let (store, keys) = store()
         store.adopt(CatchUpConfig(enabled: true, apiKey: "test-key-DO-NOT-USE"))
-        XCTAssertEqual(keys.load(), "test-key-DO-NOT-USE")
+        XCTAssertEqual(try keys.load(), "test-key-DO-NOT-USE")
         XCTAssertNil(defaults.string(forKey: "catchup.apiKey"))
     }
 
@@ -271,7 +271,7 @@ final class CatchUpTests: XCTestCase {
         XCTAssertEqual(store.state, .failed(CatchUpError.missingKey.message))
     }
 
-    func testLegacyDefaultsKeyMigratesToKeyStore() {
+    func testLegacyDefaultsKeyMigratesToKeyStore() throws {
         defaults.set("legacy-k", forKey: "catchup.apiKey")
         let keys = CatchUpMemoryKeyStore()
         let store = CatchUpStore(defaults: defaults, keyStore: keys)
@@ -280,7 +280,7 @@ final class CatchUpTests: XCTestCase {
         XCTAssertEqual(defaults.string(forKey: "catchup.apiKey"), "legacy-k")
         store.ensureKeyLoaded()
         XCTAssertEqual(store.config.apiKey, "legacy-k")
-        XCTAssertEqual(keys.load(), "legacy-k")
+        XCTAssertEqual(try keys.load(), "legacy-k")
         XCTAssertNil(defaults.string(forKey: "catchup.apiKey"))
     }
 
@@ -464,13 +464,18 @@ final class CatchUpTests: XCTestCase {
 /// Touch-counting key store: proves the lazy contract (zero
 /// keychain touches on init; reads only on key-needing runs).
 private final class CountingKeyStore: CatchUpKeyStore, @unchecked Sendable {
-    var key: String?
-    var loads = 0
-    var saves = 0
+    private let lock = NSLock()
+    private var _key: String?
+    private var _loads = 0
+    private var _saves = 0
 
-    init(key: String? = nil) { self.key = key }
+    var key: String? { lock.withLock { _key } }
+    var loads: Int { lock.withLock { _loads } }
+    var saves: Int { lock.withLock { _saves } }
 
-    func load() -> String? { loads += 1; return key }
-    func save(_ key: String) { saves += 1; self.key = key.isEmpty ? nil : key }
-    func clear() { key = nil }
+    init(key: String? = nil) { self._key = key }
+
+    func load() throws -> String? { lock.withLock { _loads += 1; return _key } }
+    func save(_ key: String) throws { lock.withLock { _saves += 1; _key = key.isEmpty ? nil : key } }
+    func clear() throws { lock.withLock { _key = nil } }
 }

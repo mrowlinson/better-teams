@@ -14,6 +14,13 @@ import Foundation
 /// preferences daemon. Thread-safe by lock (stores read it from detached
 /// tasks), but deliberately NOT `Sendable`: `UserDefaults` inheritance
 /// makes that conformance unavailable, and re-declaring it risks races.
+///
+/// Aliasing is closed on both sides: every stored value is an immutable
+/// shallow snapshot (copy-on-store), every returned collection is copied
+/// again (copy-on-return), non-plist values are rejected, and the
+/// remaining mutating `UserDefaults` entry points (KVC `setValue`,
+/// volatile/persistent domains, suites, `synchronize`) are overridden so
+/// they cannot bypass the lock or reach the real suite.
 public final class MemoryDefaults: UserDefaults {
     private let lock = NSLock()
     private var values: [String: Any] = [:]
@@ -33,37 +40,90 @@ public final class MemoryDefaults: UserDefaults {
         defaults == nil || defaults is MemoryDefaults
     }
 
+    // MARK: - Snapshot helper
+
+    /// Immutable shallow snapshot of a plist value; nil when non-plist
+    /// (the write is then rejected). Scalars are value types (already
+    /// copied on store); `URL` folds to its string form like the typed
+    /// setter; collections go through `.copy()` so a caller-held
+    /// `NSMutableArray`/`NSMutableDictionary` cannot alias the store.
+    private static func frozenCopy(_ value: Any) -> Any? {
+        if let url = value as? URL { return url.absoluteString }
+        switch value {
+        case is String, is NSNumber, is Date, is Data:
+            return value
+        case let v as NSArray:
+            return v.copy()
+        case let v as NSDictionary:
+            guard v.allKeys.allSatisfy({ $0 is String }) else { return nil }
+            return v.copy()
+        default:
+            return nil
+        }
+    }
+
     // MARK: - Core accessors
 
     public override func object(forKey defaultName: String) -> Any? {
         lock.lock()
         defer { lock.unlock() }
-        return values[defaultName] ?? registered[defaultName]
+        guard let v = values[defaultName] ?? registered[defaultName] else { return nil }
+        // Copy-on-return: a stored collection never escapes by reference.
+        return Self.frozenCopy(v) ?? v
     }
 
     public override func set(_ value: Any?, forKey defaultName: String) {
         lock.lock()
-        if let value { values[defaultName] = value } else { values.removeValue(forKey: defaultName) }
-        lock.unlock()
+        defer { lock.unlock() }
+        // Copy-on-store: the store never keeps a caller-owned reference.
+        guard let value else { values.removeValue(forKey: defaultName); return }
+        guard let frozen = Self.frozenCopy(value) else { return } // reject non-plist
+        values[defaultName] = frozen
     }
 
     public override func removeObject(forKey defaultName: String) {
         lock.lock()
+        defer { lock.unlock() }
         values.removeValue(forKey: defaultName)
-        lock.unlock()
     }
 
     public override func register(defaults registrationDictionary: [String: Any]) {
         lock.lock()
-        registered.merge(registrationDictionary) { _, new in new }
-        lock.unlock()
+        defer { lock.unlock() }
+        for (k, v) in registrationDictionary {
+            if let frozen = Self.frozenCopy(v) { registered[k] = frozen }
+        }
     }
 
     public override func dictionaryRepresentation() -> [String: Any] {
         lock.lock()
         defer { lock.unlock() }
-        return registered.merging(values) { _, new in new }
+        var out: [String: Any] = [:]
+        for (k, v) in registered.merging(values, uniquingKeysWith: { _, new in new }) {
+            out[k] = Self.frozenCopy(v) ?? v
+        }
+        return out
     }
+
+    // MARK: - Bypass blockers (all other mutating entry points)
+
+    /// KVC writes route through the locked `set` (nil removes).
+    public override func setValue(_ value: Any?, forKey key: String) {
+        set(value, forKey: key)
+    }
+
+    /// Volatile/persistent domains and suites are blocked: demo state
+    /// lives only in `values`/`registered`, never in a real domain.
+    public override func setVolatileDomain(_ domain: [String: Any], forName domainName: String) {}
+    public override func removeVolatileDomain(forName domainName: String) {}
+    public override func setPersistentDomain(_ domain: [String: Any], forName domainName: String) {}
+    public override func removePersistentDomain(forName domainName: String) {}
+    public override func addSuite(named suiteName: String) {}
+    public override func removeSuite(named suiteName: String) {}
+
+    /// Nothing to flush (in-memory); report success.
+    @discardableResult
+    public override func synchronize() -> Bool { true }
 
     // MARK: - Typed setters (route through set(_:forKey:))
 

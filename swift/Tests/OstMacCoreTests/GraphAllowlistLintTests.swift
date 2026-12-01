@@ -30,6 +30,7 @@ final class GraphAllowlistLintTests: XCTestCase {
         "swift/Sources/OstMacCore/ApprovalGraph.swift": "approvals beta base + host check",
         "swift/Sources/OstMacCore/TeamsAuthClient.swift": "generic Graph helpers",
         "swift/Sources/OstMacCore/TokenRefresh.swift": "token scope string",
+        "swift/Sources/OstMacCore/ImageFullRes.swift": "drive/AMS host check for full-res routing (classifies URLs, sends no requests)",
     ]
 
     private static let statuses: Set<String> = ["works", "blocked", "unproven", "tui-only"]

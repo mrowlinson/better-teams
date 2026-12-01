@@ -60,6 +60,11 @@
 import Foundation
 import Security
 import Combine
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 // MARK: - Pure helpers
 
@@ -140,15 +145,35 @@ public enum CatchUp {
     /// "Sender: one-line content" per message, oldest first, tail-capped
     /// at maxTranscriptChars on a line boundary when possible.
     public static func transcript(from messages: [ChatMessage]) -> String {
-        let lines = messages.map { "\($0.sender): \(singleLine($0.content))" }
-        var text = lines.joined(separator: "\n")
-        if text.count > maxTranscriptChars {
-            text = String(text.suffix(maxTranscriptChars))
-            if let nl = text.firstIndex(of: "\n") {
-                text = String(text[text.index(after: nl)...])
-            }
+        cappedTranscript(from: messages).text
+    }
+
+    /// Shared builder: normalized lines + tail cap. Text and truncation
+    /// travel together so cache keys never measure different text than
+    /// the prompt carries (one builder, no separate approximation).
+    /// Blank-content messages carry no signal and are dropped.
+    public static func cappedTranscript(from messages: [ChatMessage]) -> CappedTranscript {
+        let lines = messages.compactMap { m -> String? in
+            let body = singleLine(m.content)
+            guard !body.isEmpty else { return nil }
+            return "\(m.sender): \(body)"
         }
-        return text
+        let (text, truncated) = capTail(lines.joined(separator: "\n"))
+        return CappedTranscript(text: text, truncated: truncated)
+    }
+
+    /// Tail-cap at `limit` on a line boundary. A cut landing exactly at
+    /// a line start keeps the whole tail: no complete first line is
+    /// ever dropped at its boundary, only a split partial head line.
+    public static func capTail(
+        _ text: String, limit: Int = maxTranscriptChars
+    ) -> (text: String, truncated: Bool) {
+        guard text.count > limit else { return (text, false) }
+        let tail = String(text.suffix(limit))
+        let cut = text.index(text.endIndex, offsetBy: -limit)
+        if text[..<cut].hasSuffix("\n") { return (tail, true) }
+        guard let nl = tail.firstIndex(of: "\n") else { return (tail, true) }
+        return (String(tail[tail.index(after: nl)...]), true)
     }
 
     /// TL;DR + key points + action items instruction over the transcript.
@@ -174,7 +199,8 @@ public enum CatchUp {
     }
 
     private static func singleLine(_ s: String) -> String {
-        s.replacingOccurrences(of: "\n", with: " ")
+        s.replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "\n", with: " ")
             .trimmingCharacters(in: .whitespaces)
     }
 }
@@ -294,6 +320,7 @@ public enum CatchUpError: Error, Sendable, Equatable {
     case onDeviceUnsupported
     case onDeviceUnavailable(String)
     case onDeviceFailed(String)
+    case keyStore(String)
 
     /// Pure HTTP-status mapping (test seam): 403 gets its own clean
     /// message; every other non-2xx stays a generic server failure.
@@ -318,6 +345,7 @@ public enum CatchUpError: Error, Sendable, Equatable {
         case .onDeviceUnsupported: "Catch Up needs an Apple silicon Mac with Apple Intelligence. This Mac can't run it."
         case let .onDeviceUnavailable(guidance): guidance
         case let .onDeviceFailed(detail): "On-device summary failed: \(detail)"
+        case let .keyStore(detail): "Couldn't use the keychain key (\(detail)). Unlock the keychain and retry."
         }
     }
 
@@ -336,9 +364,11 @@ public enum CatchUpError: Error, Sendable, Equatable {
 /// --show-catchup shot hook inject `CatchUpMemoryKeyStore` so they
 /// never touch the real keychain.
 public protocol CatchUpKeyStore: Sendable {
-    func load() -> String?
-    func save(_ key: String)
-    func clear()
+    /// Absent key is nil (no error); unreadable is a typed throw —
+    /// never collapse a denied read into "no key".
+    func load() throws -> String?
+    func save(_ key: String) throws
+    func clear() throws
 }
 
 /// macOS keychain item: service "dev.ostmac.OstMac.catchup", account
@@ -351,7 +381,7 @@ public struct CatchUpSystemKeychain: CatchUpKeyStore {
 
     public init() {}
 
-    public func load() -> String? {
+    public func load() throws -> String? {
         let q: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: Self.service,
@@ -360,16 +390,22 @@ public struct CatchUpSystemKeychain: CatchUpKeyStore {
             kSecMatchLimit as String: kSecMatchLimitOne,
         ]
         var item: CFTypeRef?
-        guard SecItemCopyMatching(q as CFDictionary, &item) == errSecSuccess,
-              let data = item as? Data,
+        let status = SecItemCopyMatching(q as CFDictionary, &item)
+        guard status == errSecSuccess else {
+            // Absent is nil; anything else (locked, auth denied,
+            // interaction not allowed) is a typed error, never "no key".
+            if status == errSecItemNotFound { return nil }
+            throw KeyStoreError.accessDenied(status)
+        }
+        guard let data = item as? Data,
               let key = String(data: data, encoding: .utf8),
               !key.isEmpty
-        else { return nil }
+        else { throw KeyStoreError.decodeFailed }
         return key
     }
 
-    public func save(_ key: String) {
-        guard !key.isEmpty else { clear(); return }
+    public func save(_ key: String) throws {
+        guard !key.isEmpty else { try clear(); return }
         let data = Data(key.utf8)
         let q: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
@@ -377,21 +413,35 @@ public struct CatchUpSystemKeychain: CatchUpKeyStore {
             kSecAttrAccount as String: Self.account,
         ]
         if SecItemCopyMatching(q as CFDictionary, nil) == errSecSuccess {
-            _ = SecItemUpdate(q as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+            let status = SecItemUpdate(q as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+            guard status == errSecSuccess else { throw KeyStoreError.saveFailed(status) }
         } else {
             var add = q
             add[kSecValueData as String] = data
-            _ = SecItemAdd(add as CFDictionary, nil)
+            let status = SecItemAdd(add as CFDictionary, nil)
+            if status == errSecDuplicateItem {
+                // Lost the creation race: another writer added the
+                // item between the check and the add. Update instead.
+                let retry = SecItemUpdate(q as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+                guard retry == errSecSuccess else { throw KeyStoreError.duplicateItem }
+            } else if status != errSecSuccess {
+                throw KeyStoreError.saveFailed(status)
+            }
         }
     }
 
-    public func clear() {
+    public func clear() throws {
         let q: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: Self.service,
             kSecAttrAccount as String: Self.account,
         ]
-        _ = SecItemDelete(q as CFDictionary)
+        let status = SecItemDelete(q as CFDictionary)
+        // Deleting an already-absent item is success; a failed delete
+        // must not report a signed-out-looking success.
+        guard status == errSecSuccess || status == errSecItemNotFound else {
+            throw KeyStoreError.deleteFailed(status)
+        }
     }
 }
 
@@ -403,9 +453,9 @@ public final class CatchUpMemoryKeyStore: CatchUpKeyStore, @unchecked Sendable {
         self.key = key
     }
 
-    public func load() -> String? { key }
-    public func save(_ key: String) { self.key = key.isEmpty ? nil : key }
-    public func clear() { key = nil }
+    public func load() throws -> String? { key }
+    public func save(_ key: String) throws { self.key = key.isEmpty ? nil : key }
+    public func clear() throws { key = nil }
 }
 
 // MARK: - Transport
@@ -585,19 +635,19 @@ public enum CatchUpCLI {
 
     /// True when a nonzero-exit blob looks like expired/missing CLI
     /// auth rather than a generic failure. Only called on failure
-    /// output, never on a successful summary.
+    /// output, never on a successful summary. Markers are full
+    /// phrases: a bare "auth" also matches "author"/"authentic" in
+    /// unrelated failure text and must never decide this.
     public static func isAuthFailure(stderr: String, stdout: String) -> Bool {
         let blob = (stderr + "\n" + stdout).lowercased()
-        return blob.contains("unauthorized")
-            || blob.contains("unauthenticated")
-            || blob.contains("auth")
-            || blob.contains("login")
-            || blob.contains("expired")
-            || blob.contains("invalid key")
-            || blob.contains("invalid api key")
-            || blob.contains("forbidden")
-            || blob.contains(" 401")
-            || blob.contains(" 403")
+        let markers = [
+            "unauthenticated", "unauthorized", "not authenticated",
+            "authentication failed", "authentication required",
+            "authentication expired", "invalid api key", "invalid key",
+            "auth login", "token expired", "session expired",
+            " 401", " 403", ":401", ":403", "(401", "(403",
+        ]
+        return markers.contains(where: { blob.contains($0) })
     }
 
     /// Extract the summary text from `opencode run --format json`
@@ -737,44 +787,121 @@ public protocol CatchUpCLIRunner: Sendable {
 /// Live runner: resolves `opencode` on PATH (+ brew locations GUI
 /// apps miss), runs `opencode run --format json --model <m> <prompt>`
 /// with a timeout, captures stdout/stderr.
+///
+/// Each pipe drains on its OWN blocking-pool worker from first byte
+/// to EOF while the supervisor only polls liveness: waiting for exit
+/// before the first read deadlocks once a pipe buffer fills, and
+/// sequential availableData polls deadlock too (an empty pipe blocks
+/// while the child fills the other one). The deadline is monotonic;
+/// cancellation and the timeout both terminate (TERM, grace, SIGKILL)
+/// and reap the child. stdin is closed: the child can never block on
+/// our input.
 public struct ProcessCatchUpCLIRunner: CatchUpCLIRunner {
-    public init() {}
+    /// Test seam: explicit executable (live resolves `opencode`).
+    public var executableURL: URL?
 
-    public var isAvailable: Bool { Self.resolveExecutable() != nil }
+    public init(executableURL: URL? = nil) {
+        self.executableURL = executableURL
+    }
+
+    public var isAvailable: Bool {
+        (executableURL ?? Self.resolveExecutable()) != nil
+    }
+
+    /// Per-stream capture cap (pumps keep reading past it, discarding,
+    /// so a chatty child still drains and exits).
+    public static let maxCaptureBytes = 512 * 1024
 
     public func run(model: String, prompt: String, timeoutSeconds: Double) async throws -> CatchUpCLIResult {
-        guard let executableURL = Self.resolveExecutable() else {
+        guard let executable = executableURL ?? Self.resolveExecutable() else {
             throw CatchUpError.cliMissing
         }
         let process = Process()
-        process.executableURL = executableURL
+        process.executableURL = executable
         process.arguments = CatchUpCLI.arguments(model: model, prompt: prompt)
         let outPipe = Pipe()
         let errPipe = Pipe()
         process.standardOutput = outPipe
         process.standardError = errPipe
+        process.standardInput = FileHandle.nullDevice
         do {
             try process.run()
         } catch {
-            throw CatchUpError.cliMissing
+            throw Self.launchError(error)
         }
-        let deadline = Date().addingTimeInterval(timeoutSeconds)
-        while process.isRunning {
-            if Date() > deadline {
+        // Concurrent pumps: blocking chunk reads to EOF on pool
+        // workers. The supervisor below never touches the pipes.
+        let outPump = Task.blocking(priority: .utility) {
+            Self.pump(outPipe.fileHandleForReading, cap: Self.maxCaptureBytes)
+        }
+        let errPump = Task.blocking(priority: .utility) {
+            Self.pump(errPipe.fileHandleForReading, cap: Self.maxCaptureBytes)
+        }
+        do {
+            // Monotonic deadline (wall-clock jumps must not stretch or
+            // cut the timeout).
+            let start = ProcessInfo.processInfo.systemUptime
+            let deadline = start + Swift.max(0, timeoutSeconds)
+            try await withTaskCancellationHandler {
+                while process.isRunning {
+                    if ProcessInfo.processInfo.systemUptime > deadline {
+                        await Self.terminate(process)
+                        throw CatchUpError.cliTimeout
+                    }
+                    try await Task.sleep(nanoseconds: 50_000_000)
+                }
+            } onCancel: {
                 process.terminate()
-                // Brief grace, then force.
-                try? await Task.sleep(nanoseconds: 200_000_000)
-                if process.isRunning { process.interrupt() }
-                throw CatchUpError.cliTimeout
             }
+            return CatchUpCLIResult(
+                stdout: String(data: await outPump.value, encoding: .utf8) ?? "",
+                stderr: String(data: await errPump.value, encoding: .utf8) ?? "",
+                exitCode: process.terminationStatus)
+        } catch {
+            // Reap on every exit path (timeout already terminated;
+            // cancellation terminated in onCancel). Never throws. The
+            // pumps end at EOF on their own once the child is dead.
+            await Self.terminate(process)
+            throw error
+        }
+    }
+
+    /// Blocking chunk drain to EOF, capped (past the cap the bytes are
+    /// discarded but reading continues so the child never blocks).
+    /// Runs on a blocking-pool worker, never the calling thread.
+    static func pump(_ handle: FileHandle, cap: Int) -> Data {
+        var out = Data()
+        while true {
+            guard let chunk = try? handle.read(upToCount: 64 * 1024),
+                  !chunk.isEmpty
+            else { break }
+            let room = Swift.max(0, cap - out.count)
+            if room > 0 { out.append(chunk.prefix(room)) }
+        }
+        return out
+    }
+
+    /// Distinguish a vanished binary from every other launch failure:
+    /// only ENOENT is "missing"; the rest keep their detail.
+    static func launchError(_ error: Error) -> CatchUpError {
+        if (error as NSError).code == ENOENT { return .cliMissing }
+        return .server("opencode CLI failed to launch: \(error.localizedDescription)")
+    }
+
+    /// TERM, short grace, SIGKILL, bounded reap. Safe to call on an
+    /// exited process and safe to call twice.
+    static func terminate(_ process: Process) async {
+        guard process.isRunning else { return }
+        process.terminate()
+        for _ in 0 ..< 4 where process.isRunning {
             try? await Task.sleep(nanoseconds: 50_000_000)
         }
-        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-        return CatchUpCLIResult(
-            stdout: String(data: outData, encoding: .utf8) ?? "",
-            stderr: String(data: errData, encoding: .utf8) ?? "",
-            exitCode: process.terminationStatus)
+        if process.isRunning {
+            kill(process.processIdentifier, SIGKILL)
+        }
+        for _ in 0 ..< 20 where process.isRunning {
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
     }
 
     static func resolveExecutable() -> URL? {
@@ -838,6 +965,10 @@ public struct OpenCodeCLICatchUpTransport: CatchUpTransport {
         let res: CatchUpCLIResult
         do {
             res = try await runner.run(model: model, prompt: prompt, timeoutSeconds: timeoutSeconds)
+        } catch is CancellationError {
+            // User cancellation is not a transport failure: propagate
+            // so callers see cancellation, not a "failed" state.
+            throw CancellationError()
         } catch let e as CatchUpError {
             throw e
         } catch {
@@ -954,13 +1085,22 @@ public final class CatchUpStore: ObservableObject {
     private let keys: any CatchUpKeyStore
     /// Memory-only on-device summary cache (cloud/CLI bypass it).
     private var summaryCache = ThreadSummaryCache()
-    /// True once the key state is known (lazy load ran, or a key was
-    /// set explicitly). Guards save() from wiping the stored key
-    /// with a pre-load empty apiKey.
+    /// True once the key state is known (a load VERIFIED the keychain
+    /// contents — present or absent — or a key was set explicitly).
+    /// A denied read leaves this false so save() cannot wipe the
+    /// stored key with a pre-load empty apiKey.
     private var keyLoaded = false
     /// Suppresses the key write for the assignment that adopts a
     /// just-loaded key (no write-back of the identical value).
     private var skipKeyWrite = false
+    /// Last apiKey value verified to be in the key store ("" =
+    /// verified absent). save() persists only when apiKey differs,
+    /// so unrelated config edits never rewrite the secret.
+    private var lastPersistedKey = ""
+    /// Last typed key-store failure (locked keychain, failed write…),
+    /// cleared by the next successful key-store round-trip. Drives the
+    /// summarize failure instead of a misleading "missing key".
+    @Published public private(set) var keyError: KeyStoreError?
 
     /// Main-actor init (Swift 6): View inits are main-actor, so views
     /// can still take a default; the stored state is main-actor-isolated.
@@ -1019,7 +1159,8 @@ public final class CatchUpStore: ObservableObject {
     /// gets the deterministic bullet pass; each (conversation, period) keeps its
     /// last text, which stays on screen while that period refreshes.
     public func summarize(messages rawMessages: [ChatMessage], chatID: String? = nil,
-                          period: CatchUpPeriod? = nil, filter: CatchUpFilterContext? = nil) async {
+                          period: CatchUpPeriod? = nil, filter: CatchUpFilterContext? = nil,
+                          accountID: String? = nil) async {
         let periodKey = period.map { "\(chatID ?? "")|\($0.rawValue)" }
         if let periodKey {
             previousText = periodTexts[periodKey]
@@ -1034,7 +1175,9 @@ public final class CatchUpStore: ObservableObject {
         generation += 1
         let gen = generation
         partial = nil
-        defer { partial = nil }
+        // Owner-gated cleanup: a superseded run must not clear the
+        // newer run's streaming partial.
+        defer { if gen == generation { partial = nil } }
         guard config.enabled else {
             lastError = .off
             state = .failed(CatchUpError.off.message)
@@ -1049,14 +1192,37 @@ public final class CatchUpStore: ObservableObject {
             state = .failed(CatchUpError.providerDisabled.message)
             return
         }
+        // A period bound is meaningless without its context (now,
+        // feedback, owner): a bare period used to skip bounds entirely.
+        guard period == nil || filter != nil else {
+            lastError = nil
+            state = .failed("Catch-up needs its period context to summarize this period.")
+            return
+        }
         // Lazy key read: only a key-needing (direct HTTPS) provider
         // touches the key store; the CLI and on-device providers
         // never do.
         if CatchUp.usesAPIKey(provider: config.provider) {
             ensureKeyLoaded()
         }
-        let hasKey = !config.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        if CatchUp.usesAPIKey(provider: config.provider), !hasKey {
+        // Freeze provider/config/input for this run: a provider switch
+        // mid-await must not reroute this run or land a remote answer
+        // in the on-device cache.
+        let provider = config.provider
+        let baseURL = config.baseURL
+        let apiKey = config.apiKey
+        let model = config.model
+        let hasKey = !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        // A denied/unreadable key store is not "missing key": say so —
+        // but only when no usable in-memory key exists (an explicit
+        // key still runs; its persist retry happens on the next save).
+        // Reads the frozen snapshot like every other gate on this path.
+        if CatchUp.usesAPIKey(provider: provider), let ke = keyError, !hasKey {
+            lastError = .keyStore(String(describing: ke))
+            state = .failed(lastError?.message ?? CatchUpError.missingKey.message)
+            return
+        }
+        if CatchUp.usesAPIKey(provider: provider), !hasKey {
             lastError = .missingKey
             state = .failed(CatchUpError.missingKey.message)
             return
@@ -1073,10 +1239,10 @@ public final class CatchUpStore: ObservableObject {
             guard !messages.isEmpty else {
                 lastError = nil
                 state = .loaded("SUMMARY: Nothing in the last \(period.title.lowercased()) needs your attention.")
-                if let periodKey { periodTexts[periodKey] = nil }
+                if gen == generation, let periodKey { rememberPeriodText(periodKey, nil) }
                 return
             }
-            cacheChatID = "\(chatID ?? "")|\(period.rawValue)|\(filter.feedback.dismissals.count)"
+            cacheChatID = "\(chatID ?? "")|\(period.rawValue)|\(Self.feedbackFingerprint(filter.feedback))"
         }
         let transcript = CatchUp.transcript(from: messages)
         guard !transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -1086,20 +1252,22 @@ public final class CatchUpStore: ObservableObject {
         }
         // On-device cache: an unchanged thread replays without a new
         // model session. Cloud/CLI providers always run fresh.
-        if config.provider == .onDevice,
-           let hit = summaryCache.lookup(chatID: cacheChatID, messages: messages)
+        if provider == .onDevice,
+           let hit = summaryCache.lookup(accountID: accountID, chatID: cacheChatID, messages: messages)
         {
             lastError = nil
             state = .loaded(hit)
-            if let periodKey { periodTexts[periodKey] = hit }
+            if let periodKey { rememberPeriodText(periodKey, hit) }
             return
         }
         state = .loading
         do {
             // Exclusive routing: CLI-selected => CLI ONLY, on-device
             // => local model ONLY (never HTTP, never a cloud fallback).
+            // All routing reads the frozen provider: a switch mid-await
+            // neither reroutes this run nor poisons the other cache.
             let text: String
-            if config.provider == .onDevice {
+            if provider == .onDevice {
                 // 4096-token window: chunked map-reduce, streamed.
                 let engine = OnDeviceCatchUpEngine(transport: onDeviceTransport)
                 let raw = try await engine.summarize(messages: messages) { [weak self] snapshot in
@@ -1111,26 +1279,26 @@ public final class CatchUpStore: ObservableObject {
                     text = raw
                 }
             } else {
-                let active: any CatchUpTransport = config.provider == .openCodeCLI ? cliTransport : transport
+                let active: any CatchUpTransport = provider == .openCodeCLI ? cliTransport : transport
                 text = try await active.complete(
-                    baseURL: config.baseURL, apiKey: config.apiKey,
-                    model: config.model, prompt: CatchUp.prompt(transcript: transcript))
+                    baseURL: baseURL, apiKey: apiKey,
+                    model: model, prompt: CatchUp.prompt(transcript: transcript))
             }
             guard gen == generation else {
-                // Superseded: keep the text for its period, show nothing.
-                if let periodKey, !text.isEmpty { periodTexts[periodKey] = text }
+                // Superseded: keep nothing. The newer run owns the
+                // state, the partial and every cache.
                 return
             }
             if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 lastError = .empty
                 state = .failed(CatchUpError.empty.message)
             } else {
-                if config.provider == .onDevice {
-                    summaryCache.store(chatID: cacheChatID, messages: messages, text: text)
+                if provider == .onDevice {
+                    summaryCache.store(accountID: accountID, chatID: cacheChatID, messages: messages, text: text)
                 }
                 lastError = nil
                 state = .loaded(text)
-                if let periodKey { periodTexts[periodKey] = text }
+                if let periodKey { rememberPeriodText(periodKey, text) }
             }
         } catch let e as CatchUpError {
             guard gen == generation else { return }
@@ -1143,8 +1311,12 @@ public final class CatchUpStore: ObservableObject {
         }
     }
 
-    /// Back to idle (sheet reopen, chat switch).
+    /// Back to idle (sheet reopen, chat switch). Bumps the generation
+    /// so an in-flight run can no longer publish, and drops the
+    /// on-device summary cache with it.
     public func reset() {
+        generation += 1
+        summaryCache.reset()
         state = .idle
         lastError = nil
         stateChatID = nil
@@ -1153,7 +1325,47 @@ public final class CatchUpStore: ObservableObject {
         previousText = nil
     }
 
+    /// Account or privacy change: everything this store remembers is
+    /// bound to the previous identity. Drops the per-period texts as
+    /// well as the model cache and cancels in-flight work.
+    public func invalidateForAccountChange() {
+        periodTexts = [:]
+        periodOrder = []
+        reset()
+    }
+
+    /// Cap on remembered per-period texts (I3: bound cached period texts).
+    public static let maxPeriodTexts = 40
+
+    /// Dismissal-sensitive fingerprint for the on-device cache key: a
+    /// changed dismissal set refines differently, so it must miss.
+    static func feedbackFingerprint(_ feedback: CatchUpFeedback) -> Int {
+        var hasher = Hasher()
+        hasher.combine(feedback.dismissals.count)
+        for d in feedback.dismissals {
+            hasher.combine(d.text)
+            hasher.combine(d.chatID)
+        }
+        return hasher.finalize()
+    }
+
     private var generation = 0
+    /// Insertion order of `periodTexts` keys (oldest first) for the cap.
+    private var periodOrder: [String] = []
+
+    /// Owner-checked, capacity-bound write to the per-period texts.
+    private func rememberPeriodText(_ key: String, _ text: String?) {
+        if let text {
+            if periodTexts[key] == nil { periodOrder.append(key) }
+            periodTexts[key] = text
+            while periodOrder.count > Self.maxPeriodTexts {
+                periodTexts[periodOrder.removeFirst()] = nil
+            }
+        } else {
+            periodTexts[key] = nil
+            periodOrder.removeAll { $0 == key }
+        }
+    }
 
     /// Streamed snapshot → `partial`, only for the run still in flight
     /// and never shorter than what is shown (hops can reorder).
@@ -1184,18 +1396,85 @@ public final class CatchUpStore: ObservableObject {
     /// on the first run with a key-needing provider (via
     /// summarize) or when Settings opens — never at init/launch.
     /// A no-op when a key is already set. Includes the one-time
-    /// legacy-defaults migration (persist via save, scrubbed).
+    /// legacy-defaults migration (persist-then-verify, then scrub).
+    /// A denied read records keyError and leaves keyLoaded false:
+    /// later unrelated saves still cannot wipe the stored key.
     public func ensureKeyLoaded() {
         guard !keyLoaded else { return }
-        keyLoaded = true
         guard config.apiKey.isEmpty else { return }
-        if let k = keys.load(), !k.isEmpty {
-            skipKeyWrite = true
-            config.apiKey = k
-            skipKeyWrite = false
-        } else if let legacy = defaults.string(forKey: Keys.legacyKey), !legacy.isEmpty {
-            config.apiKey = legacy
+        do {
+            if let k = try keys.load(), !k.isEmpty {
+                adoptLoadedKey(k)
+                keyLoaded = true
+                // The keychain is authoritative once verified: any
+                // pre-keychain residue is stale, scrub it.
+                scrubLegacyKey()
+            } else if let legacy = defaults.string(forKey: Keys.legacyKey), !legacy.isEmpty {
+                // Verify-then-scrub: the legacy copy dies only after
+                // the key store holds the same value (read-back
+                // verified). An interrupted migration (key store
+                // already holds it) verifies without rewriting.
+                try persistKey(legacy)
+                adoptLoadedKey(legacy)
+                defaults.removeObject(forKey: Keys.legacyKey)
+                keyLoaded = true
+            } else {
+                // Verified absent (also when the legacy copy is
+                // already gone): "" is known-empty, not unknown.
+                lastPersistedKey = ""
+                keyError = nil
+                keyLoaded = true
+            }
+        } catch let e as KeyStoreError {
+            keyError = e
+        } catch {
+            keyError = .saveFailed(-1)
+        }
+    }
+
+    /// Adopt a key just verified against the key store (no write-back
+    /// of the identical value; the persisted tracker follows it).
+    private func adoptLoadedKey(_ key: String) {
+        skipKeyWrite = true
+        config.apiKey = key
+        skipKeyWrite = false
+        lastPersistedKey = key
+        keyError = nil
+    }
+
+    /// Best-effort legacy scrub (the pre-keychain defaults copy).
+    /// Only called with the key store contents verified, so removing
+    /// the residue cannot lose the key; presence of a differing
+    /// legacy value means the keychain already superseded it.
+    private func scrubLegacyKey() {
+        if defaults.string(forKey: Keys.legacyKey) != nil {
             defaults.removeObject(forKey: Keys.legacyKey)
+        }
+    }
+
+    /// Persist one migrated secret value, verified by read-back. The
+    /// legacy copy dies only on a verified write; a duplicate-item race
+    /// resolves via the read-back (the slot already holds the value →
+    /// verified, not a failure). Throws typed errors; records nothing
+    /// on failure so the next save retries.
+    private func persistKey(_ key: String) throws {
+        do {
+            try keys.save(key)
+        } catch KeyStoreError.duplicateItem {
+            // Lost a creation race — fall through to the read-back:
+            // if the slot holds our value the write effectively won.
+        }
+        if key.isEmpty {
+            // Clearing verifies as absent (a surviving value means
+            // the clear did not take).
+            let back = try keys.load()
+            guard back == nil || back?.isEmpty == true else {
+                throw KeyStoreError.unverified
+            }
+        } else {
+            guard let back = try keys.load(), back == key else {
+                throw KeyStoreError.unverified
+            }
         }
     }
 
@@ -1211,10 +1490,24 @@ public final class CatchUpStore: ObservableObject {
         // loaded", not "no key" — writing it would wipe the stored
         // key, so the write waits until the key state is known. An
         // explicitly set (non-empty) key always persists, and marks
-        // the state known so a later clear propagates.
+        // the state known so a later clear propagates. Only secret
+        // CHANGES persist: unrelated config edits never rewrite the
+        // key, and a failed write records keyError for a later retry.
+        // No read-back here: the S9 execution gate forbids key-store
+        // reads until a run is approved, so an explicit set writes and
+        // trusts (errors still recorded); the verified read-back lives
+        // on the migration path, which must prove the write.
         if !config.apiKey.isEmpty { keyLoaded = true }
-        if !skipKeyWrite, keyLoaded {
-            keys.save(config.apiKey)
+        if !skipKeyWrite, keyLoaded, config.apiKey != lastPersistedKey {
+            do {
+                try keys.save(config.apiKey)
+                lastPersistedKey = config.apiKey
+                keyError = nil
+            } catch let e as KeyStoreError {
+                keyError = e
+            } catch {
+                keyError = .saveFailed(-1)
+            }
         }
     }
 }

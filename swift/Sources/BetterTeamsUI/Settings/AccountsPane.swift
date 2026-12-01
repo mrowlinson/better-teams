@@ -105,7 +105,8 @@ struct AccountsPane: View {
         alert.addButton(withTitle: "Cancel")
         alert.buttons.first?.hasDestructiveAction = true
         guard alert.runModal() == .alertFirstButtonReturn else { return }
-        _ = accounts.removeAccount(id)
+        // review-acc1 A2: removal's core calls suspend on a worker.
+        Task { _ = await accounts.removeAccount(id) }
         selection = nil
     }
 

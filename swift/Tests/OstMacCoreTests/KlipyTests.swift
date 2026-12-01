@@ -126,29 +126,29 @@ final class KlipyTests: XCTestCase {
 
     // MARK: - key store (memory; never the real keychain)
 
-    func testMemoryKeyStoreRoundTrip() {
+    func testMemoryKeyStoreRoundTrip() throws {
         let store = KlipyMemoryKeyStore()
-        XCTAssertNil(store.load())
-        store.save("K")
-        XCTAssertEqual(store.load(), "K")
-        store.save("") // empty save clears
-        XCTAssertNil(store.load())
-        store.save("K2")
-        store.clear()
-        XCTAssertNil(store.load())
+        XCTAssertNil(try store.load())
+        try store.save("K")
+        XCTAssertEqual(try store.load(), "K")
+        try store.save("") // empty save clears
+        XCTAssertNil(try store.load())
+        try store.save("K2")
+        try store.clear()
+        XCTAssertNil(try store.load())
     }
 
-    func testStoredKeyTrimsAndDefaultsEmpty() {
-        XCTAssertEqual(KlipyClient.storedKey(store: KlipyMemoryKeyStore()), "")
-        XCTAssertEqual(KlipyClient.storedKey(store: KlipyMemoryKeyStore(key: "  K \n")), "K")
+    func testStoredKeyTrimsAndDefaultsEmpty() throws {
+        XCTAssertEqual(try KlipyClient.storedKey(store: KlipyMemoryKeyStore()), "")
+        XCTAssertEqual(try KlipyClient.storedKey(store: KlipyMemoryKeyStore(key: "  K \n")), "K")
     }
 
-    func testSaveKeyTrimsAndClears() {
+    func testSaveKeyTrimsAndClears() throws {
         let store = KlipyMemoryKeyStore()
-        KlipyClient.saveKey("  K ", store: store)
-        XCTAssertEqual(store.load(), "K")
-        KlipyClient.saveKey("   ", store: store)
-        XCTAssertNil(store.load())
+        try KlipyClient.saveKey("  K ", store: store)
+        XCTAssertEqual(try store.load(), "K")
+        try KlipyClient.saveKey("   ", store: store)
+        XCTAssertNil(try store.load())
     }
 
     // MARK: - live (opt-in via KLIPY_KEY env; skipped without it)

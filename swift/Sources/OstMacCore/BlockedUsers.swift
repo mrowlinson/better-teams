@@ -15,19 +15,40 @@
 import Combine
 import Foundation
 
-/// One blocked user: the 1:1 thread blocked + the mate name at block time.
+/// One blocked user: the 1:1 thread blocked + the mate name AND mate id
+/// at block time. The mate id (user id / MRI) is the stable identity:
+/// it matches the same person in a new thread, where the name alone
+/// would also silence a namesake.
 public struct BlockedUser: Codable, Sendable, Equatable, Identifiable {
     /// Stable identity: the blocked 1:1 thread id.
     public var id: String { chatID }
     public let chatID: String
     /// Mate display name at block time (may be blank for unnamed threads).
     public var name: String
+    /// Mate user id / MRI at block time (nil for legacy blocks recorded
+    /// before ids were stored, or blocks recorded without one).
+    public var mateID: String?
     public let blockedAt: Date
 
-    public init(chatID: String, name: String, blockedAt: Date = Date()) {
+    public init(chatID: String, name: String, blockedAt: Date = Date(), mateID: String? = nil) {
         self.chatID = chatID
         self.name = name
         self.blockedAt = blockedAt
+        self.mateID = mateID
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case chatID, name, blockedAt, mateID
+    }
+
+    /// Legacy payloads (chatID/name/blockedAt only) still decode: the
+    /// mate id reads as nil and matching falls back to the name rule.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        chatID = try c.decode(String.self, forKey: .chatID)
+        name = try c.decode(String.self, forKey: .name)
+        blockedAt = try c.decode(Date.self, forKey: .blockedAt)
+        mateID = try c.decodeIfPresent(String.self, forKey: .mateID)
     }
 
     /// Settings row label: the mate name, else the raw thread id.
@@ -39,20 +60,44 @@ public struct BlockedUser: Codable, Sendable, Equatable, Identifiable {
 
 /// Pure block matching + list filtering (the store is the stateful shell).
 public enum BlockedUsers {
-    /// True when the sender is blocked: exact thread-id hit, or a
-    /// same-name sender in a 1:1 thread (case-insensitive, trimmed).
-    /// Group threads match by thread id only.
+    /// True when the sender is blocked. Stable ids match first: the
+    /// exact thread id, or the event's sender id against a stored mate
+    /// id (same mate, new thread — even under a changed display name).
+    /// The name rule is legacy-only: it covers entries recorded without
+    /// an id, and events whose sender id is unknown (old cores omit it).
+    /// When the sender id IS known, the id verdict stands and the name
+    /// must not re-block a namesake. Group threads match by thread id
+    /// only (unknown threads count as group: fail closed, id-only).
     public static func matches(
         users: [BlockedUser], chatID: String,
-        senderName: String?, isGroup: Bool
+        senderName: String? = nil, senderID: String? = nil, isGroup: Bool
     ) -> Bool {
         if users.contains(where: { $0.chatID == chatID }) { return true }
         guard !isGroup else { return false }
+        let trimmedSID = senderID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let knownSender: String? = trimmedSID.isEmpty ? nil : trimmedSID
+        if let knownSender {
+            let key = knownSender.lowercased()
+            let idHit = users.contains {
+                guard let mate = $0.mateID?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !mate.isEmpty
+                else { return false }
+                return mate.lowercased() == key
+            }
+            if idHit { return true }
+        }
         guard let sender = senderName?.trimmingCharacters(in: .whitespacesAndNewlines),
               !sender.isEmpty
         else { return false }
         return users.contains {
-            $0.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            // An entry with a stored id already had its say above: with
+            // a known sender the id verdict stands (namesakes stay out).
+            if knownSender != nil,
+               let mate = $0.mateID?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !mate.isEmpty {
+                return false
+            }
+            return $0.name.trimmingCharacters(in: .whitespacesAndNewlines)
                 .caseInsensitiveCompare(sender) == .orderedSame
         }
     }
@@ -115,9 +160,12 @@ public final class BlockedStore: ObservableObject {
     /// Settings order (display name, case-insensitive).
     public var sortedUsers: [BlockedUser] { BlockedUsers.sorted(users) }
 
-    /// True when the sender is blocked (see ``BlockedUsers/matches``).
-    public func isBlocked(chatID: String, senderName: String? = nil, isGroup: Bool = false) -> Bool {
-        BlockedUsers.matches(users: users, chatID: chatID, senderName: senderName, isGroup: isGroup)
+    /// True when the sender is blocked (see ``BlockedUsers/matches``:
+    /// stable ids first, the name rule legacy-only).
+    public func isBlocked(chatID: String, senderName: String? = nil, senderID: String? = nil,
+                          isGroup: Bool = false) -> Bool {
+        BlockedUsers.matches(users: users, chatID: chatID, senderName: senderName, senderID: senderID,
+                             isGroup: isGroup)
     }
 
     /// Drop blocked threads from a chat list.
@@ -125,16 +173,24 @@ public final class BlockedStore: ObservableObject {
         BlockedUsers.filtered(chats: chats, users: users)
     }
 
-    /// Block one 1:1 thread (re-blocking refreshes the stored name).
-    /// Blank thread ids are a no-op.
-    public func block(chatID: String, name: String) {
+    /// Block one 1:1 thread (re-blocking refreshes the stored name;
+    /// a passed mate id is stored, and never cleared by a later block
+    /// that omits it). Blank thread ids are a no-op.
+    public func block(chatID: String, name: String, mateID: String? = nil) {
         let id = chatID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !id.isEmpty else { return }
         let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanMate: String? = {
+            guard let mate = mateID?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !mate.isEmpty
+            else { return nil }
+            return mate
+        }()
         if let i = users.firstIndex(where: { $0.chatID == id }) {
             users[i].name = clean
+            if let cleanMate { users[i].mateID = cleanMate }
         } else {
-            users.append(BlockedUser(chatID: id, name: clean))
+            users.append(BlockedUser(chatID: id, name: clean, mateID: cleanMate))
         }
         save()
     }

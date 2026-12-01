@@ -137,8 +137,41 @@ public final class CalendarWeekStore: ObservableObject {
     @Published public internal(set) var overlayCalendars: [CalendarFeed] = []
     @Published public var overlayIDs: Set<String> = []
     @Published public internal(set) var overlayMeetings: [String: [MeetingItem]] = [:]
-    @Published public internal(set) var overlayError: String?
-    @Published public internal(set) var overlayLoading = false
+    /// Per-operation overlay state (C9): the calendars list, week-grid
+    /// and month-grid reads each own their loading flag and last error,
+    /// so one completion can never clear or set another's indicator.
+    @Published public internal(set) var calendarsLoading = false
+    @Published public internal(set) var overlayWeekLoading = false
+    @Published public internal(set) var overlayMonthLoading = false
+    @Published public internal(set) var calendarsError: String?
+    @Published public internal(set) var overlayWeekError: String?
+    @Published public internal(set) var overlayMonthError: String?
+    /// Union of the per-operation states (single UI label reads this).
+    public var overlayLoading: Bool { calendarsLoading || overlayWeekLoading || overlayMonthLoading }
+    public var overlayError: String? { overlayWeekError ?? overlayMonthError ?? calendarsError }
+    /// Account whose mailbox is on screen (host-set; nil = unknown). A
+    /// change invalidates every in-flight overlay/free-busy read (C9).
+    public var accountID: String? {
+        didSet {
+            if accountID != oldValue {
+                calendarsGeneration &+= 1
+                overlayWeekGeneration &+= 1
+                overlayMonthGeneration &+= 1
+                freeBusyGeneration &+= 1
+                // Dropped completions return before touching state, so
+                // reset the in-flight indicators + stale errors here;
+                // the host refreshes behind.
+                calendarsLoading = false
+                overlayWeekLoading = false
+                overlayMonthLoading = false
+                freeBusyLoading = false
+                calendarsError = nil
+                overlayWeekError = nil
+                overlayMonthError = nil
+                freeBusyError = nil
+            }
+        }
+    }
     /// The channel a new meeting was last posted to (sheet confirmation).
     @Published public internal(set) var lastAnnouncedChannel: ChannelTarget?
 
@@ -185,6 +218,17 @@ public final class CalendarWeekStore: ObservableObject {
     let prefetchesAdjacentWeeks: Bool
     /// Bumped per month show (stale-drop for fast month paging).
     var monthGeneration: UInt64 = 0
+    /// Per-operation request identity (C9): bumped by every calendars /
+    /// week-overlay / month-overlay / free-busy fetch. A completion
+    /// applies only while its generation is still the newest, so an
+    /// older call can never publish over (or clear) a newer one.
+    var calendarsGeneration: UInt64 = 0
+    var overlayWeekGeneration: UInt64 = 0
+    var overlayMonthGeneration: UInt64 = 0
+    var freeBusyGeneration: UInt64 = 0
+    /// Categories fetch in flight (C9: blocks refetch storms while the
+    /// first read runs; `categoriesLoaded` sets only on success).
+    var categoriesLoading = false
     /// Demo Meet now ids.
     var meetNowCount = 0
     /// Categories read once per session.

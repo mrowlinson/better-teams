@@ -45,26 +45,36 @@ public enum InlineDocs {
     /// self-closing forms are handled; id-less/empty ids are dropped.
     /// Tag/attr names are case-insensitive; values tolerate any quoting
     /// (same `attributes(of:)` parser the image miner uses).
+    /// Refs for one render pass over a raw blob (timeline path).
     public static func refs(fromRaw raw: String?) -> [String] {
         guard let raw, !raw.isEmpty else { return [] }
-        refsLock.lock()
-        if let hit = refsCache[raw] {
-            refsLock.unlock()
-            return hit
-        }
-        refsLock.unlock()
-        let out = refsUncached(fromRaw: raw)
-        refsLock.lock()
-        refsComputes += 1
-        if refsCache.count >= maxRefsCacheEntries { refsCache.removeAll() }
-        refsCache[raw] = out
-        refsLock.unlock()
-        return out
+        return cachedRefs(key: "h:" + String(hash(raw), radix: 16), raw: raw)
+    }
+
+    /// Refs for one message (bubble path). Keyed by message id so the
+    /// raw HTML is never retained as a key; id-less messages fall back
+    /// to the content hash. The stored raw hash invalidates the entry
+    /// when an edit changes the body under the same id.
+    public static func refs(for message: ChatMessage) -> [String] {
+        let raw = message.raw ?? ""
+        guard !raw.isEmpty else { return [] }
+        let key = message.id.isEmpty ? "h:" + String(hash(raw), radix: 16) : "id:" + message.id
+        return cachedRefs(key: key, raw: raw)
     }
 
     static let maxRefsCacheEntries = 1000
+    /// F4: total cached-scan budget (~1MB of keys + ref ids). Past it
+    /// the oldest entries shed first (no more removeAll cliff).
+    static let maxRefsCacheBytes = 1024 * 1024
     private static let refsLock = NSLock()
-    private static var refsCache: [String: [String]] = [:]
+    private struct RefsEntry {
+        var refs: [String]
+        var bytes: Int
+        var rawHash: UInt64
+    }
+    private static var refsCache: [String: RefsEntry] = [:]
+    private static var refsOrder: [String] = []
+    private static var refsBytes = 0
 
     /// Actual scans, excluding cache hits (perf-guard tests only).
     static var refsComputes = 0
@@ -74,7 +84,58 @@ public enum InlineDocs {
         refsLock.lock()
         defer { refsLock.unlock() }
         refsCache.removeAll()
+        refsOrder.removeAll()
+        refsBytes = 0
         refsComputes = 0
+    }
+
+    /// F4: cache accounting (tests).
+    static func refsCacheStats() -> (count: Int, bytes: Int) {
+        refsLock.lock()
+        defer { refsLock.unlock() }
+        return (refsCache.count, refsBytes)
+    }
+
+    /// FNV-1a 64 of a raw blob (stable across launches, unlike Hasher).
+    static func hash(_ s: String) -> UInt64 {
+        var h: UInt64 = 0xcbf2_9ce4_8422_2325
+        for b in s.utf8 {
+            h ^= UInt64(b)
+            h = h &* 0x0000_0100_0000_01b3
+        }
+        return h
+    }
+
+    private static func cachedRefs(key: String, raw: String) -> [String] {
+        let h = hash(raw)
+        refsLock.lock()
+        if let hit = refsCache[key], hit.rawHash == h {
+            refsOrder.removeAll { $0 == key }
+            refsOrder.append(key)
+            let refs = hit.refs
+            refsLock.unlock()
+            return refs
+        }
+        refsLock.unlock()
+        let out = refsUncached(fromRaw: raw)
+        refsLock.lock()
+        refsComputes += 1
+        if let old = refsCache[key] { refsBytes -= old.bytes }
+        let bytes = key.utf8.count + out.reduce(0, { $0 + $1.utf8.count }) + 32
+        refsCache[key] = RefsEntry(refs: out, bytes: bytes, rawHash: h)
+        refsBytes += bytes
+        refsOrder.removeAll { $0 == key }
+        refsOrder.append(key)
+        while refsBytes > maxRefsCacheBytes || refsCache.count > maxRefsCacheEntries {
+            guard let victim = refsOrder.first else { break }
+            refsOrder.removeFirst()
+            // The just-written key is newest (last); never evict it —
+            // one hostile blob alone may exceed the budget.
+            if victim == key { continue }
+            if let old = refsCache.removeValue(forKey: victim) { refsBytes -= old.bytes }
+        }
+        refsLock.unlock()
+        return out
     }
 
     static func refsUncached(fromRaw raw: String) -> [String] {
@@ -135,17 +196,27 @@ public enum InlineDocs {
     }
 
     /// Rows for one bubble: mine the refs, resolve against loaded files.
+    /// Delegates to the prebuilt-index form (one index per call).
     public static func docs(for message: ChatMessage, files: [SharedFile]) -> [InlineDoc] {
-        let refs = refs(fromRaw: message.raw)
+        docs(for: message, filesByAttachmentID: index(files: files))
+    }
+
+    /// Rows for one bubble over a prebuilt index (om-perf-swift-render):
+    /// hosts that already index once per list render call this instead
+    /// of `docs(for:files:)` and skip the per-bubble reindex.
+    public static func docs(
+        for message: ChatMessage, filesByAttachmentID index: [String: SharedFile]
+    ) -> [InlineDoc] {
+        let refs = refs(for: message)
         guard !refs.isEmpty else { return [] }
-        return resolve(refs: refs, filesByAttachmentID: index(files: files))
+        return resolve(refs: refs, filesByAttachmentID: index)
     }
 
     /// True when any message carries doc refs: the host preloads the
     /// shared list (metadata only, never bytes) so rows can resolve.
     /// Chats without refs never trigger a load (no prefetch).
     public static func shouldPreload(messages: [ChatMessage]) -> Bool {
-        messages.contains { !refs(fromRaw: $0.raw).isEmpty }
+        messages.contains { !refs(for: $0).isEmpty }
     }
 
     /// Parsed http(s) Open target (SharePoint page), or nil for rows

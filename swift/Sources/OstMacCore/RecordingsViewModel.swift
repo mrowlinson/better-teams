@@ -92,7 +92,15 @@ public final class RecordingsViewModel: ObservableObject {
     private let openURLFn: OpenURLFn
     /// Last full list (search restores it without refetching).
     private var listed: [RecordingItem] = []
-    private var generation = 0
+    /// Split generations (one shared counter let a search strand
+    /// playback in `.loading`, or playback invalidate a search without
+    /// clearing `isSearching`). List, search, and play each own one;
+    /// save is fire-and-forget per item and never shares them.
+    private var listGen = 0
+    private var searchGen = 0
+    private var playGen = 0
+    /// Item end/failure observers for the live player (removed with it).
+    private var itemObservers: [NSObjectProtocol] = []
     /// Owning account (d1-accounts, A6): the account whose list `listed`
     /// / `items` show. Set by `resetForAccount`; `load` captures it (with
     /// the generation and cache) and publishes only when all three still
@@ -137,7 +145,9 @@ public final class RecordingsViewModel: ObservableObject {
     /// account (see below); without this a late A response populates B.
     public func resetForAccount(accountID: String) {
         owningAccountID = accountID
-        generation += 1
+        listGen += 1
+        searchGen += 1
+        playGen += 1
         listed = []
         items = []
         isSearchResults = false
@@ -159,11 +169,11 @@ public final class RecordingsViewModel: ObservableObject {
         // saving them into B's snapshot) after a switch is the bug.
         let fetcher = listFetcher
         let account = owningAccountID
-        let gen = generation
+        let gen = listGen
         let cache = snapshots
         do {
             let response = try await Task.blocking { try fetcher() }.value
-            guard gen == generation, account == owningAccountID, cache === snapshots else { return }
+            guard gen == listGen, account == owningAccountID, cache === snapshots else { return }
             listed = response.recordings
             cache?.save(response.recordings.map(\.withoutDownloadURL), key: Self.snapshotKey)
             if !isSearchResults {
@@ -171,7 +181,7 @@ public final class RecordingsViewModel: ObservableObject {
             }
             state = listed.isEmpty && !isSearchResults ? .empty : .loaded
         } catch {
-            guard gen == generation, account == owningAccountID else { return }
+            guard gen == listGen, account == owningAccountID else { return }
             state = .error(Self.message(for: error))
         }
     }
@@ -186,8 +196,8 @@ public final class RecordingsViewModel: ObservableObject {
     /// failure keeps the current rows with the error beside the field.
     public func search(query: String) async {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        generation += 1
-        let gen = generation
+        searchGen += 1
+        let gen = searchGen
         guard !q.isEmpty else {
             items = listed
             isSearchResults = false
@@ -208,7 +218,7 @@ public final class RecordingsViewModel: ObservableObject {
                 return .failure(error)
             }
         }.value
-        guard gen == generation else { return } // superseded
+        guard gen == searchGen else { return } // superseded
         isSearching = false
         switch result {
         case .success(let rows):
@@ -223,7 +233,7 @@ public final class RecordingsViewModel: ObservableObject {
 
     /// Drop the search, restore the list (no refetch).
     public func clearSearch() {
-        generation += 1
+        searchGen += 1
         items = listed
         isSearchResults = false
         isSearching = false
@@ -232,9 +242,12 @@ public final class RecordingsViewModel: ObservableObject {
         state = listed.isEmpty ? .empty : .loaded
     }
 
-    /// Select a row (shows the player card; no autoplay).
+    /// Select a row (shows the player card; no autoplay). A changed
+    /// selection invalidates a pending play for the old row (the play
+    /// callback also validates the selection before publishing).
     public func select(_ item: RecordingItem) {
         if selectedID != item.id {
+            playGen += 1
             stopPlayer()
         }
         selectedID = item.id
@@ -246,8 +259,10 @@ public final class RecordingsViewModel: ObservableObject {
         play(first)
     }
 
-    /// Close the player card.
+    /// Close the player card. Invalidates a pending play first: without
+    /// this a resolving play would start after the close.
     public func closePlayer() {
+        playGen += 1
         stopPlayer()
         selectedID = nil
     }
@@ -267,19 +282,23 @@ public final class RecordingsViewModel: ObservableObject {
         stopPlayer()
         playback = .loading
         playTitle = item.displayName
-        generation += 1
-        let gen = generation
+        playGen += 1
+        let gen = playGen
+        let wantID = item.id
         Task {
             let fetcher = downloadFetcher
             do {
                 let url = try await Task.blocking {
                     try Self.resolveURL(for: item, download: fetcher)
                 }.value
-                guard gen == generation else { return } // superseded
+                // Superseded (re-select, close, newer play), or the
+                // selection moved on: never start a stale player.
+                guard gen == playGen, selectedID == wantID else { return }
                 let p = playerFactory(url)
                 player = p
                 playURL = url
                 observePlayhead(p)
+                observeItem(p)
                 if autoplay {
                     p.play()
                     playback = .playing
@@ -287,7 +306,7 @@ public final class RecordingsViewModel: ObservableObject {
                     playback = .paused
                 }
             } catch {
-                guard gen == generation else { return }
+                guard gen == playGen, selectedID == wantID else { return }
                 playback = .failed(Self.message(for: error))
             }
         }
@@ -359,10 +378,62 @@ public final class RecordingsViewModel: ObservableObject {
         }
     }
 
+    /// Observe the live item's end + failure. `resolveURL` only checks
+    /// that a stream URL is well-formed — a valid-looking expired URL
+    /// fails later, at the item. Failure surfaces `.failed`; a natural
+    /// end rewinds and pauses (the transport can replay it).
+    private func observeItem(_ p: AVPlayer) {
+        removeItemObservers()
+        let center = NotificationCenter.default
+        let item = p.currentItem
+        itemObservers = [
+            center.addObserver(
+                forName: .AVPlayerItemFailedToPlayToEndTime,
+                object: item, queue: nil
+            ) { [weak self] note in
+                Task { @MainActor [weak self] in
+                    self?.itemFailed(player: p, note: note)
+                }
+            },
+            center.addObserver(
+                forName: .AVPlayerItemDidPlayToEndTime,
+                object: item, queue: nil
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.itemEnded(player: p)
+                }
+            },
+        ]
+    }
+
+    private func removeItemObservers() {
+        guard !itemObservers.isEmpty else { return }
+        let center = NotificationCenter.default
+        for o in itemObservers { center.removeObserver(o) }
+        itemObservers = []
+    }
+
+    /// Late item failure for the live player only (player identity:
+    /// a replaced or closed player never publishes).
+    private func itemFailed(player p: AVPlayer, note: Notification) {
+        guard player === p else { return }
+        let detail = (note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error)
+            .map(Self.message(for:))
+        playback = .failed(detail ?? "Playback failed.")
+    }
+
+    /// Natural end of the live player only: rewind, show paused.
+    private func itemEnded(player p: AVPlayer) {
+        guard player === p, playback == .playing else { return }
+        p.seek(to: .zero)
+        playback = .paused
+    }
+
     private func stopPlayer() {
         player?.pause()
         if let o = timeObserver { player?.removeTimeObserver(o) }
         timeObserver = nil
+        removeItemObservers()
         playheadMs = nil
         player = nil
         // D13: remove the private play-cache file after use — but only

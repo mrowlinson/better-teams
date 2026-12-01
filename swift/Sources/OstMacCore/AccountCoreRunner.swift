@@ -15,11 +15,34 @@
 //     flip-flop, and records the active profile so flip-backs land on
 //     the CURRENT active even when a switch interleaves mid-op.
 //
-// Locking: one NSLock, held across flip+op+unflip. Ops run off-main
-// (the stores call inside Task.blocking); switches block MainActor
-// only while an op is in flight (one blocking read, ~a second worst
-// case). The gate never hops to MainActor, so no deadlock.
+// Locking: one condition mutex, held only for state checks and claim
+// handoff (microseconds) — never across a flip, an op, or any client
+// closure. Ops and switches run off-main (Task.blocking or a test
+// thread); MainActor entry points suspend on a worker instead of
+// parking on this mutex, so a slow network op can never stall the UI.
+// The gate never hops to MainActor, so no deadlock.
 import Foundation
+
+/// Gate refusal/failure reasons (review-acc1 A1/A2: fail closed — an
+/// unbound or unconfirmed profile never silently runs on another).
+public enum AccountGateError: Error, Equatable, Sendable {
+    /// Explicit target while the gate was never seeded/restored.
+    case unknownProfile
+    /// Profile unconfirmed (failed flip-back/restore/validation): every
+    /// gated op throws until a `setActive` succeeds.
+    case desynchronized(String?)
+    /// A runner that cannot flip got an explicit account (fail closed
+    /// instead of running on whatever profile happens to be active).
+    case explicitTargetUnsupported(String)
+    /// A flip answered ok:false, a blank profile, or a different
+    /// profile than requested (the core state is unconfirmed).
+    case unexpectedProfile(expected: String, got: String)
+    /// Same-thread reentry under a different explicit target (one
+    /// global cannot nest two profiles — refuse, don't deadlock).
+    case nestedProfileConflict
+    /// `setActive` from the thread already holding a claim.
+    case busy
+}
 
 /// Runs one blocking core op under an account profile. Sync —
 /// callers invoke it inside their off-main detached closures.
@@ -27,13 +50,80 @@ public protocol AccountCoreRunner: Sendable {
     func run<T>(_ op: () throws -> T, accountID: String?) throws -> T
 }
 
-/// Default runner: the op runs direct (active profile, zero flips).
-/// Main-window stores keep this forever.
+/// Default runner: active profile only, zero flips. An explicit
+/// non-blank account id THROWS (review-acc1 A1): this runner cannot
+/// bind a profile, so running through would silently use whatever the
+/// global happens to be on. Main-window stores use GateAccountRunner;
+/// account-window graphs inject the App's flip-flop runner.
 public struct DirectAccountCoreRunner: AccountCoreRunner {
     public init() {}
 
     public func run<T>(_ op: () throws -> T, accountID: String?) throws -> T {
-        try op()
+        let target = (accountID ?? "").trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        guard target.isEmpty else {
+            throw AccountGateError.explicitTargetUnsupported(target)
+        }
+        return try op()
+    }
+}
+
+/// Gate-bound runner (review-acc1 A1): every op runs inside the
+/// profile gate under its initiation-time account, so a concurrent
+/// window flip-flop cannot move it onto another profile.
+public struct GateAccountRunner: AccountCoreRunner {
+    public let gate: AccountProfileGate
+    public let flip: @Sendable (String) throws -> ProfileResponse
+
+    public init(
+        gate: AccountProfileGate,
+        flip: @escaping @Sendable (String) throws -> ProfileResponse
+    ) {
+        self.gate = gate
+        self.flip = flip
+    }
+
+    public func run<T>(_ op: () throws -> T, accountID: String?) throws -> T {
+        try gate.run(under: accountID, op, flip: flip)
+    }
+}
+
+/// One verified post bound to an explicit account (review-acc1 A1):
+/// the whole send runs inside the profile gate under the
+/// initiation-time account, so a side window's flip-flop mid-send
+/// cannot move it onto another profile — and a desynchronized gate
+/// refuses instead of cross-sending.
+public extension AccountProfileGate {
+    @discardableResult
+    func sendVerified(
+        chatID: String, text: String, accountID: String?,
+        flip: @escaping @Sendable (String) throws -> ProfileResponse
+    ) throws -> SendPipeline.PostReceipt {
+        try run(
+            under: accountID,
+            { try SendPipeline.postVerified(chatID: chatID, text: text) },
+            flip: flip)
+    }
+}
+
+/// Thread-safe boolean box (review-acc1 A3: the shutdown-halted flag
+/// is read on worker threads, written on MainActor).
+public final class SendableFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Bool
+
+    public init(_ value: Bool = false) {
+        self.value = value
+    }
+
+    public var isSet: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return value
+    }
+
+    public func set(_ newValue: Bool = true) {
+        lock.lock(); defer { lock.unlock() }
+        value = newValue
     }
 }
 
@@ -59,101 +149,249 @@ public final class RecordingAccountCoreRunner: AccountCoreRunner, @unchecked Sen
 
 /// Serializes profile flips + inactive-profile ops. `flip` is the raw
 /// `RustCore.profileSet` (injected so tests run flip-free).
-/// @unchecked: every read/write of the two vars holds `lock`.
+/// @unchecked: every read/write of state holds `cond`, and only for
+/// the check/claim handoff — flips, ops and every client closure run
+/// unlocked, so a reentrant closure can never deadlock the mutex and
+/// MainActor callers (via off-main hops) can never park on a network
+/// op. One claim at a time: an op holds the claim across its
+/// flip→op→flip-back, a switch holds it across its flip; whoever
+/// arrives second waits on the condition (off-main only).
 public final class AccountProfileGate: @unchecked Sendable {
-    private let lock = NSLock()
+    private let cond = NSCondition()
     private var active: String?
+    /// Non-nil = profile unconfirmed: every gated op throws until a
+    /// `setActive` succeeds (review-acc1 A2). Carries the last failure.
+    private var desyncMessage: String?
     private var lastFlipErrorValue: String?
+    private var claimThread: Thread?
+    private var claimTarget: String?
 
     public init() {}
 
     /// Seed the recorded active profile (App init, from the restored
     /// AccountStore — the one truth the gate can't read itself).
     public func seed(_ accountID: String) {
-        lock.lock(); defer { lock.unlock() }
+        cond.lock(); defer { cond.unlock() }
         active = accountID
     }
 
     /// Recorded active profile (nil until seeded).
     public var activeID: String? {
-        lock.lock(); defer { lock.unlock() }
+        cond.lock(); defer { cond.unlock() }
         return active
+    }
+
+    /// True while the profile is unconfirmed (refuse ops/feed reads).
+    public var isDesynchronized: Bool {
+        cond.lock(); defer { cond.unlock() }
+        return desyncMessage != nil
     }
 
     /// Last flip failure (Diagnostics; cleared on the next success).
     public var lastFlipError: String? {
-        lock.lock(); defer { lock.unlock() }
+        cond.lock(); defer { cond.unlock() }
         return lastFlipErrorValue
     }
 
+    /// Normalized profile id (blank-safe comparison + validation).
+    private func norm(_ id: String) -> String {
+        id.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// A flip answer counts only when the core reports ok AND the
+    /// returned profile matches the requested one (review-acc1 A2 —
+    /// including injected flip implementations in tests).
+    private func validate(_ resp: ProfileResponse, expected: String) throws {
+        let got = norm(resp.profile)
+        guard resp.ok, !got.isEmpty, got == expected else {
+            throw AccountGateError.unexpectedProfile(
+                expected: expected, got: resp.profile)
+        }
+    }
+
+    /// Release the claim and wake one waiter. Must hold `cond`.
+    private func releaseLocked() {
+        claimThread = nil
+        claimTarget = nil
+        cond.signal()
+    }
+
     /// Account-switch write: flip the core global + record it. A failed
-    /// flip records nothing (the core is still on the old profile, so
-    /// the record stays true). Returns the flip response (AccountStore
-    /// profileSet shape).
+    /// flip (or a bogus answer) marks the gate desynchronized — the
+    /// record is unconfirmed, so every gated op throws until a later
+    /// `setActive` succeeds. Returns the flip response (AccountStore
+    /// profileSet shape). Blocks the CALLING thread while another
+    /// claim is in flight: call off-main (Task.blocking), never parked
+    /// on MainActor.
     @discardableResult
     public func setActive(
         _ accountID: String, flip: (String) throws -> ProfileResponse
     ) throws -> ProfileResponse {
-        lock.lock(); defer { lock.unlock() }
-        let out: ProfileResponse
+        let target = norm(accountID)
+        cond.lock()
+        guard claimThread != Thread.current else {
+            cond.unlock()
+            throw AccountGateError.busy
+        }
+        while claimThread != nil { cond.wait() }
+        claimThread = Thread.current
+        cond.unlock()
         do {
-            out = try flip(accountID)
+            let out = try flip(target)
+            try validate(out, expected: target)
+            cond.lock()
+            active = target
+            desyncMessage = nil
+            lastFlipErrorValue = nil
+            releaseLocked()
+            cond.unlock()
+            return out
         } catch {
+            cond.lock()
+            desyncMessage = String(describing: error)
             lastFlipErrorValue = String(describing: error)
+            releaseLocked()
+            cond.unlock()
             throw error
         }
-        active = accountID
-        lastFlipErrorValue = nil
+    }
+
+    /// Run one op under `accountID`, then run `afterRestore` (still
+    /// inside the claim, after a verified flip-back — the feed
+    /// restart slot, review-acc1 A3). Nil/blank runs on the current
+    /// active; an explicit target flips there first. A switch cannot
+    /// land mid-op (it waits for the claim), so the flip-back target
+    /// captured at claim time is still current at release.
+    ///
+    /// Refusals (nothing ran on the core): desynchronized gate,
+    /// explicit target while unseeded, same-thread reentry under a
+    /// different target. A failed flip-TO aborts before the op (the
+    /// record stands). When the op SUCCEEDS but the flip-back fails
+    /// twice, the op's result is discarded and a desynchronized error
+    /// throws instead — the caller must surface it, never silently
+    /// retry the op (retrying an already successful write is not
+    /// recovery). When the op itself fails, its error throws after a
+    /// best-effort flip-back (a failed flip-back additionally
+    /// desynchronizes the gate).
+    public func run<T>(
+        under accountID: String?, _ op: () throws -> T,
+        flip: (String) throws -> ProfileResponse,
+        afterRestore: (() -> Void)? = nil
+    ) throws -> T {
+        let target = norm(accountID ?? "")
+        cond.lock()
+        if claimThread == Thread.current {
+            // Same-thread reentry (the outer claim already binds the
+            // core): ride it when the target agrees, refuse when it
+            // names a different profile — one global cannot nest two.
+            if let d = desyncMessage {
+                cond.unlock()
+                throw AccountGateError.desynchronized(d)
+            }
+            let anchor = claimTarget ?? active
+            if !target.isEmpty, target != anchor {
+                cond.unlock()
+                throw AccountGateError.nestedProfileConflict
+            }
+            cond.unlock()
+            return try op()
+        }
+        while claimThread != nil { cond.wait() }
+        if let d = desyncMessage {
+            cond.unlock()
+            throw AccountGateError.desynchronized(d)
+        }
+        if !target.isEmpty, active == nil {
+            cond.unlock()
+            throw AccountGateError.unknownProfile
+        }
+        claimThread = Thread.current
+        claimTarget = target.isEmpty ? nil : target
+        let back = active
+        cond.unlock()
+        if let back, !target.isEmpty, target != back {
+            do {
+                let out = try flip(target)
+                try validate(out, expected: target)
+            } catch {
+                cond.lock()
+                lastFlipErrorValue = String(describing: error)
+                releaseLocked()
+                cond.unlock()
+                throw error
+            }
+        }
+        // The op runs in its own phase so a flip-back failure below
+        // can never be re-caught here (a restoration throw must not
+        // trigger a second flip-back).
+        let out: T
+        do {
+            out = try op()
+        } catch let opError {
+            if let back, !target.isEmpty, target != back {
+                // Best effort: the op already failed, so ITS error is
+                // the one that throws — but a failed flip-back still
+                // desynchronizes the gate (the core may be anywhere).
+                do {
+                    try flipBack(to: back, flip: flip)
+                } catch {
+                    cond.lock()
+                    desyncMessage = String(describing: error)
+                    lastFlipErrorValue = String(describing: error)
+                    releaseLocked()
+                    cond.unlock()
+                    throw opError
+                }
+            }
+            cond.lock()
+            releaseLocked()
+            cond.unlock()
+            throw opError
+        }
+        // Op succeeded: a failed flip-back DISCARDS the result and
+        // throws a restoration error instead — the caller must surface
+        // it, never silently retry the op (retrying an already
+        // successful write is not recovery).
+        if let back, !target.isEmpty, target != back {
+            do {
+                try flipBack(to: back, flip: flip)
+            } catch {
+                cond.lock()
+                releaseLocked()
+                cond.unlock()
+                throw AccountGateError.desynchronized(
+                    String(describing: error))
+            }
+        }
+        afterRestore?()
+        cond.lock()
+        releaseLocked()
+        cond.unlock()
         return out
     }
 
-    /// Run one op under `accountID`: direct when it is nil/blank, the
-    /// recorded active, or the gate is unseeded (fail-open = today's
-    /// behavior); otherwise flip there, run, flip back. The flip-back
-    /// target is read under the same lock, so a switch that lands
-    /// mid-op still restores the CURRENT active. A failed flip-back
-    /// retries once, then records the desync (the op's own result or
-    /// error still returns — the caller owns it).
-    public func run<T>(
-        under accountID: String?, _ op: () throws -> T,
-        flip: (String) throws -> ProfileResponse
-    ) throws -> T {
-        lock.lock(); defer { lock.unlock() }
-        let target = (accountID ?? "").trimmingCharacters(
-            in: .whitespacesAndNewlines)
-        guard !target.isEmpty, let back = active, target != back else {
-            return try op()
-        }
-        do {
-            _ = try flip(target)
-        } catch {
-            lastFlipErrorValue = String(describing: error)
-            throw error
-        }
-        do {
-            let out = try op()
-            flipBack(to: back, flip: flip)
-            return out
-        } catch {
-            flipBack(to: back, flip: flip)
-            throw error
-        }
-    }
-
-    /// Flip-back with one retry. Must hold `lock`.
+    /// Flip-back with one retry (unlocked — `flip` is a client
+    /// closure). Throws on double failure AND marks the gate
+    /// desynchronized: the core profile is unconfirmed.
     private func flipBack(
         to back: String, flip: (String) throws -> ProfileResponse
-    ) {
-        do {
-            _ = try flip(back)
-            lastFlipErrorValue = nil
-        } catch {
+    ) throws {
+        var last: Error?
+        for _ in 0 ..< 2 {
             do {
-                _ = try flip(back)
-                lastFlipErrorValue = nil
+                let out = try flip(back)
+                try validate(out, expected: back)
+                return
             } catch {
-                lastFlipErrorValue = String(describing: error)
+                last = error
             }
         }
+        let err = last ?? AccountGateError.unexpectedProfile(
+            expected: back, got: "")
+        cond.lock()
+        desyncMessage = String(describing: err)
+        lastFlipErrorValue = String(describing: err)
+        cond.unlock()
+        throw err
     }
 }

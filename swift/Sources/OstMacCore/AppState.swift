@@ -213,6 +213,12 @@ public final class AppState: ObservableObject {
     /// gap-g2: last flip-flop gap-close (coalesces resyncs across
     /// rapid window ops — trailing gaps still close, ≤2s stale).
     private var lastWindowResync = Date.distantPast
+    /// A gap-close arrived inside the throttle (review-acc1 A3): one
+    /// trailing resync is scheduled instead of dropped.
+    private var pendingWindowResync = false
+    /// Feed-halt latch (review-acc1 A3): set on shutdown so a window
+    /// op finishing afterwards never restarts the feed. Worker-safe.
+    private let feedHalted = SendableFlag()
     /// True between an account switch/add and its quiet reload landing
     /// (keeps the gate open across the `.unknown` repoint beat).
     @Published public var switchingAccount = false
@@ -266,6 +272,10 @@ public final class AppState: ObservableObject {
     @Published public var feedState: RealtimeFeed.State = .stopped
     @Published public var feedEvents = 0
     @Published public var feedResyncs = 0
+    /// Live events dropped while the profile gate desynchronizes
+    /// (review-acc1 A2: refuse feed reads until restoration is
+    /// confirmed — the next restore's quiet reload covers the gap).
+    @Published public var feedDesyncDropped = 0
     @Published public var feedPolls = 0
     @Published public var feedTyping = 0
     @Published public var feedRoster = 0
@@ -409,17 +419,25 @@ public final class AppState: ObservableObject {
                 })
         // A11: the Shared files bundle is chosen with the mode —
         // demo instances carry only failing-closed offline fetchers.
-        // (Initialized here, before the D2 account bind below uses it;
-        // merge fallout: main ec7c3c77 used `shared` before this line.
-        // `demo` is the init parameter: the `isDemo` property is not
-        // initialized yet at this point either.)
+        // (`demo` is the init local; `isDemo` is not set yet here, and
+        // this must land before the first `shared` use below.)
         shared = demo ? SharedFilesStore.demo() : SharedFilesStore()
+        // review-acc1 A1: the main conversation is bound to the gate
+        // under its initiation-time account (stamped here, re-stamped
+        // on every switch) — a side window's flip-flop can no longer
+        // move a main-window op onto another profile. (Accounts + gate
+        // seed moved earlier by A4; the restored store is the truth.)
+        conv.coreRunner = GateAccountRunner(gate: profileGate) {
+            try RustCore.profileSet($0)
+        }
+        conv.accountID = accounts.activeID ?? AccountProfile.defaultID
         if !demo {
             // D2: bind the scheduled outbox + Shared tab to the
             // restored account (switches rebind in resetStoresForAccount).
             // (Accounts seeding moved earlier by A4; not repeated here.)
+            // `shared.accountID` is bound after full init below (S11):
+            // touching it here trips "used before initialized".
             scheduled.rebind(accountID: accounts.activeID)
-            shared.accountID = accounts.activeID
         }
         // e2-attention: attention stores. `let`s without defaults must
         // land before any self use.
@@ -732,6 +750,9 @@ public final class AppState: ObservableObject {
             calWeek = CalendarWeekStore(prefetchAdjacentWeeks: true)
             shifts = ShiftsStore(members: { try RustCore.teamMembers(teamID: $0) })
         }
+        // Sharing-link cache scope (review-sec4 S11): the unified store
+        // keys cached links by account too (`shared` is bound above).
+        unifiedFiles.accountID = searchIndexAccountID
         if seedHistoryDemo {
             history.seedDemo() // canned recents (in-memory, offline)
         }
@@ -763,6 +784,18 @@ public final class AppState: ObservableObject {
                 Task { @MainActor [weak self] in
                     guard let self, let chat = self.shared.chatID else { return }
                     _ = self.filePopouts.refresh(chatID: chat, files: files)
+                }
+            }
+            .store(in: &cancellables)
+        // gap-g8 companion: confirmed deletions (only these mean
+        // "deleted" — a refresh miss is just "not on this page").
+        shared.$confirmedDeletedKeys
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] keys in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    _ = self.filePopouts.confirmDeleted(keys: keys)
                 }
             }
             .store(in: &cancellables)
@@ -871,7 +904,7 @@ public final class AppState: ObservableObject {
             guard let id = note.userInfo?["chatID"] as? String else { return }
             let acct = note.userInfo?["accountID"] as? String
             Task { @MainActor [weak self] in
-                self?.openFromNotification(chatID: id, accountID: acct)
+                await self?.openFromNotification(chatID: id, accountID: acct)
             }
         })
         centerTokens.append(NotificationCenter.default.addObserver(
@@ -1371,21 +1404,36 @@ public final class AppState: ObservableObject {
     /// the cadence says so (visible windows only; never over a load).
     private func pollOpenChat() {
         guard !isDemo, openChatID != nil || !popouts.stores.isEmpty else { return }
-        let busy = conv.loading || conv.refreshing
-        guard openChatPoller.shouldPoll(
-            chatOpen: true, visible: Self.surfacesVisible(), busy: busy) else { return }
-        if openChatID != nil { conv.refresh(limit: 20, quiet: true) }
+        let visible = Self.surfacesVisible()
+        guard visible else { return }
+        // Main window first on its own busy gate: a loading main
+        // timeline no longer cancels every pop-out's poll with it.
+        if openChatID != nil,
+           openChatPoller.shouldPoll(
+               chatOpen: true, visible: visible, busy: conv.loading || conv.refreshing)
+        {
+            conv.refresh(limit: 20, quiet: true)
+        }
         // Popped-out chats are open chats too: same quiet, diffed poll;
         // their arrivals keep the chat list row current.
         // A5: visible windows only — a closed (cached, unpopped) window
         // belongs to no screen and may belong to another account; polling
         // it would issue reads and persist into the wrong account.
-        for store in popouts.visibleStores() where !store.loading && !store.refreshing {
+        for store in popouts.visibleStores() {
             if store.onNewRows == nil {
                 store.onNewRows = { [weak self] chatID, rows in
-                    Task { @MainActor [weak self] in self?.noteOpenChatRows(chatID: chatID, rows: rows) }
+                    Task { @MainActor [weak self] in
+                        self?.openChatPoller.noteActivity(chatID: chatID)
+                        self?.noteOpenChatRows(chatID: chatID, rows: rows)
+                    }
                 }
             }
+            // Each visible pop-out polls on its own cadence + busy gate:
+            // one loading window never starves the rest.
+            guard openChatPoller.shouldPoll(
+                chatID: store.chatID ?? "", visible: visible,
+                busy: store.loading || store.refreshing)
+            else { continue }
             store.refresh(limit: 20, quiet: true)
         }
     }
@@ -1412,7 +1460,8 @@ public final class AppState: ObservableObject {
                 return self?.catchUpTagNames ?? []
             }
             catchUpDigest.backfill = { [weak self] chatID, since in
-                await self?.catchUpBackfill(chatID: chatID, since: since) ?? []
+                await self?.catchUpBackfill(chatID: chatID, since: since)
+                    ?? CatchUpBackfillResult(messages: [], complete: false)
             }
         }
         catchUp.$config
@@ -1494,16 +1543,17 @@ public final class AppState: ObservableObject {
     /// Older history for a longer Catch Up period: read-only message
     /// pages (never a read receipt), at most 4 pages of 50, stopping
     /// once a page reaches back past `since`. Utility priority.
-    private func catchUpBackfill(chatID: String, since: Date) async -> [ChatMessage] {
+    private func catchUpBackfill(chatID: String, since: Date) async -> CatchUpBackfillResult {
         // A6: a pre-switch backfill landing post-switch must not feed
         // the new account's digest with the old account's history.
         let account = accountSessionID
         let gen = accountGeneration
         let runner = conv.coreRunner
         let acct = conv.accountID
-        let pages = await Task.blocking(priority: .utility) { () -> [ChatMessage] in
+        let page = await Task.blocking(priority: .utility) { () -> CatchUpBackfillResult in
             var out: [ChatMessage] = []
             var token: String?
+            var complete = false
             for page in 0 ..< 4 {
                 let resp: MessagesResponse
                 do {
@@ -1513,6 +1563,7 @@ public final class AppState: ObservableObject {
                         resp = try runner.run({ try RustCore.messagesPage(chatID: chatID, pageToken: t, limit: 50) },
                                               accountID: acct)
                     } else {
+                        complete = true
                         break
                     }
                 } catch {
@@ -1520,13 +1571,25 @@ public final class AppState: ObservableObject {
                 }
                 out.append(contentsOf: resp.messages)
                 token = resp.page_token
-                if let oldest = resp.messages.compactMap(CatchUpBound.date).min(), oldest < since { break }
-                if token == nil { break }
+                if let oldest = resp.messages.compactMap(CatchUpBound.date).min(), oldest < since {
+                    complete = true
+                    break
+                }
+                if token == nil {
+                    complete = true
+                    break
+                }
             }
-            return out
+            return CatchUpBackfillResult(messages: out, complete: complete)
         }.value
-        guard account == accountSessionID, gen == accountGeneration else { return [] }
-        return ConversationStore.stampOwnership(pages, ownName: conv.ownDisplayName)
+        // Switched mid-backfill: feed nothing (and claim nothing
+        // complete, so the new account pages its own history).
+        guard account == accountSessionID, gen == accountGeneration else {
+            return CatchUpBackfillResult(messages: [], complete: false)
+        }
+        return CatchUpBackfillResult(
+            messages: ConversationStore.stampOwnership(page.messages, ownName: conv.ownDisplayName),
+            complete: page.complete)
     }
 
     /// What the digest reads when it starts empty: conversations with
@@ -1604,6 +1667,9 @@ public final class AppState: ObservableObject {
         sessionGeneration &+= 1
         openChatID = nil
         ownerMRI = nil
+        // review-acc1 A1: re-stamp the main conversation's explicit
+        // account (its gated runner binds every op to this id).
+        conv.accountID = id
         // D1/D2: the scheduled outbox becomes this account's durable
         // queue (legacy ownerless items quarantine); Shared-tab
         // completions for the old account never paint the new views.
@@ -1636,7 +1702,7 @@ public final class AppState: ObservableObject {
         shared.resetForAccount()
         messageSearch.clear() // gap-g6g7: stale hits never cross accounts
         copilot.newChat() // A4: the Copilot thread belongs to one account
-        catchUp.reset() // A4: summary session state is per-account
+        catchUp.invalidateForAccountChange() // A4/ai1: session + per-period texts are per-account
         catchUpDigest.resetForAccount() // A4: threads/entries are per-account
         catchUpFeedback.resetForAccount( // A4: dismissals reference chats
             key: CatchUpFeedbackStore.key(for: id))
@@ -1644,6 +1710,10 @@ public final class AppState: ObservableObject {
         // (I9 replaced the Loaded bool with the per-user stamp below.)
         catchUpTagNames = []
         switchSearchIndex(to: id) // gap-g6g7: per-account offline index
+        // review-sec4 S11: re-scope the unified sharing-link cache too
+        // (`shared` is re-scoped above; a change drops cached links and
+        // in-flight link tasks complete silently).
+        unifiedFiles.accountID = id
         if !isDemo { conv.historyCache = .disk(for: id) } // histload
         // A5: close pop-outs, flush each store to the OUTGOING cache,
         // then repoint at the new account (never repoint populated
@@ -1715,20 +1785,23 @@ public final class AppState: ObservableObject {
 
     /// Switch accounts (switcher menu). No-op in demo, for the active
     /// id, and for unknown ids. Returns false when no switch happened.
+    /// Async: the core flip suspends on a worker instead of parking
+    /// MainActor (review-acc1 A2).
     @discardableResult
-    public func switchAccount(to id: String) -> Bool {
+    public func switchAccount(to id: String) async -> Bool {
         guard !isDemo else { return false }
         guard id != accounts.activeID else { return true }
         guard accounts.accounts.contains(where: { $0.id == id }) else { return false }
-        return accounts.switchTo(id)
+        return await accounts.switchTo(id)
     }
 
     /// Remove one account (Settings). The store runs drain → core
     /// sign-out → cache wipe; active removal falls through to the next
     /// account (or empties, which re-reads status → gate closes).
-    public func removeAccount(_ id: String) {
+    /// Async: core calls suspend on a worker (review-acc1 A2).
+    public func removeAccount(_ id: String) async {
         guard !isDemo else { return }
-        accounts.removeAccount(id)
+        await accounts.removeAccount(id)
     }
 
     /// Finish an add-account sheet sign-in: resolve identity on the new
@@ -1748,7 +1821,7 @@ public final class AppState: ObservableObject {
                 name = "Account \(accounts.accounts.count + 1)"
             }
             feed.stop()
-            guard accounts.completeAdd(
+            guard await accounts.completeAdd(
                 profile: profile, displayName: name,
                 upn: me?.mail, userID: me?.id)
             else { return }
@@ -1799,7 +1872,7 @@ public final class AppState: ObservableObject {
             transcripts.refresh()
             unifiedFiles.refresh()
             meetings.refresh()
-            calWeek.refresh()
+            refreshCalendar()
             if shifts.selectedTeamID == nil {
                 seedShifts()
             } else {
@@ -1826,9 +1899,24 @@ public final class AppState: ObservableObject {
             // BEFORE the status read (gate + whoami follow it).
             // gap-g2: routed through the gate (records + serializes;
             // no window op can exist yet, but the record must be true).
+            // review-acc1 A2: the restore is CHECKED — a failed flip
+            // desynchronizes the gate (refuse everything), so startup
+            // never repoints auth at an unconfirmed profile or reads
+            // status on it. The flip suspends on a worker (never parks
+            // MainActor on the gate).
             if let active = accounts.activeID {
-                _ = try? profileGate.setActive(active) {
-                    try RustCore.profileSet($0)
+                let gate = profileGate
+                do {
+                    _ = try await Task.blocking {
+                        try gate.setActive(active) {
+                            try RustCore.profileSet($0)
+                        }
+                    }.value
+                } catch {
+                    Log.launch.error(
+                        "profile restore failed: \(String(describing: error), privacy: .public)")
+                    signedIn = false
+                    return
                 }
                 auth.repoint(profile: active)
             }
@@ -2046,8 +2134,16 @@ public final class AppState: ObservableObject {
             presence.refreshOwnSoon() // own dot; non-critical on failure
             setupNotifier() // om-rules: banners for filtered live events
             resolveOwnerMRI() // async; name backup covers the gap
-            feed.subscribe { [weak self] msg in
-                Task { @MainActor [weak self] in self?.handleRealtime(msg) }
+            // review-acc1 A3: stamp the collect-time profile BEFORE
+            // the MainActor hop — a switch landing during the hop must
+            // not reattribute this event. The wire value is never
+            // trusted (the poller stamps what it polled). `gate` is
+            // captured here (Sendable) so the hop reads no MainActor
+            // state off-thread.
+            let gate = profileGate
+            feed.subscribe { msg in
+                let stamped = msg.stamped(accountID: gate.activeID)
+                Task { @MainActor [weak self] in self?.handleRealtime(stamped) }
             }
             feed.onResync { [weak self] in
                 Task { @MainActor [weak self] in self?.handleResync() }
@@ -2229,6 +2325,9 @@ public final class AppState: ObservableObject {
     public func shutdown() {
         guard !shutDown else { return }
         shutDown = true
+        // review-acc1 A3: latch before stopping — a window op
+        // finishing afterwards must not restart the feed.
+        feedHalted.set()
         stopLaunchMachinery()
         removeLaunchObservers()
     }
@@ -2278,11 +2377,17 @@ public final class AppState: ObservableObject {
                 failed: false, error: nil)
             return
         }
+        // review-acc1 A1: bind the send to the initiation-time account —
+        // a window flip-flop mid-send cannot move it (refuses on desync).
+        let gate = profileGate
+        let acct = accounts.activeID
         Task {
             do {
                 let (id, content) = (targetID, body)
                 _ = try await Task.blocking {
-                    try SendPipeline.postVerified(chatID: id, text: content) // §106
+                    try gate.sendVerified( // §106
+                        chatID: id, text: content, accountID: acct,
+                        flip: { try RustCore.profileSet($0) })
                 }.value
                 self.lastQuickSend = QuickSendRecord(
                     targetID: targetID, targetName: targetName, text: body,
@@ -2551,39 +2656,13 @@ public final class AppState: ObservableObject {
 
     // MARK: - Account windows (gap-g2)
 
-    /// Flip-flop runner: one blocking core op under an inactive
-    /// account's profile. Pauses the live feed first (no trouter poll
-    /// may START mid-flip — a wrong-profile poll would misattribute
-    /// events), then gated flip → op → flip-back → resume. The
-    /// resume's backlog drain is silent, so `onResumed` closes the
-    /// gap (refetch open chat + list). Skips the pause entirely when
-    /// the feed is already stopped (signed out).
-    private struct AccountWindowRunner: AccountCoreRunner {
-        let gate: AccountProfileGate
-        let feed: RealtimeFeed
-        let onResumed: @Sendable () -> Void
-
-        func run<T>(_ op: () throws -> T, accountID: String?) throws -> T {
-            let wasLive = feed.currentState != .stopped
-            if wasLive { feed.stop() }
-            defer {
-                if wasLive {
-                    feed.start()
-                    onResumed()
-                }
-            }
-            return try gate.run(under: accountID, op) {
-                try RustCore.profileSet($0)
-            }
-        }
-    }
-
     /// Build one window graph: per-profile list reads + stamped conv
     /// with the flip-flop runner. Demo runs the memory blocked store
     /// (never the real defaults — main-window reset parity).
     private func makeAccountGraph(for record: AccountRecord) -> AccountWindowGraph {
         let runner = AccountWindowRunner(
-            gate: profileGate, feed: feed
+            gate: profileGate, feed: feed, halted: feedHalted,
+            flip: { try RustCore.profileSet($0) }
         ) { [weak self] in
             Task { @MainActor [weak self] in self?.noteWindowOpResumed() }
         }
@@ -2643,10 +2722,27 @@ public final class AppState: ObservableObject {
 
     /// Flip-flop gap-close (coalesced): the pause's silent drain may
     /// have swallowed live events, so re-fetch the open chat + list.
-    /// Leading-edge 2s throttle across rapid window ops.
+    /// Leading-edge 2s throttle across rapid window ops, with a
+    /// trailing reconciliation when a second gap falls inside the
+    /// throttle (review-acc1 A3 — a throttled gap is deferred, never
+    /// dropped). Refuses while signed out (fail closed).
     private func noteWindowOpResumed() {
+        guard isDemo || signedIn == true else { return }
         let now = Date()
-        guard now.timeIntervalSince(lastWindowResync) > 2 else { return }
+        guard now.timeIntervalSince(lastWindowResync) > 2 else {
+            guard !pendingWindowResync else { return }
+            pendingWindowResync = true
+            let delay = max(
+                0, 2 - now.timeIntervalSince(lastWindowResync))
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                guard let self else { return }
+                self.pendingWindowResync = false
+                self.lastWindowResync = Date()
+                self.handleResync()
+            }
+            return
+        }
         lastWindowResync = now
         handleResync()
     }
@@ -2722,8 +2818,15 @@ public final class AppState: ObservableObject {
         // §106: the 1:1 open in the main timeline takes the reconciled
         // bubble path (Sending… settles); otherwise one idempotent,
         // verified post (never a second copy on a lost answer).
+        // review-acc1 A1: create + post both run inside the gate under
+        // the initiation-time account (no window flip-flop can move
+        // either onto another profile; desync refuses loudly).
+        let gate = profileGate
+        let acct = accounts.activeID
         let created: String? = try? await Task.blocking {
-            try RustCore.chatCreateOneToOne(user: ref).chat.chatId
+            try gate.run(under: acct, {
+                try RustCore.chatCreateOneToOne(user: ref).chat.chatId
+            }, flip: { try RustCore.profileSet($0) })
         }.value
         guard let chat = created else { return nil }
         if conv.chatID == chat {
@@ -2731,7 +2834,9 @@ public final class AppState: ObservableObject {
         } else {
             do {
                 _ = try await Task.blocking {
-                    try SendPipeline.postVerified(chatID: chat, text: body)
+                    try gate.sendVerified(
+                        chatID: chat, text: body, accountID: acct,
+                        flip: { try RustCore.profileSet($0) })
                 }.value
             } catch {
                 return nil
@@ -2979,6 +3084,9 @@ public final class AppState: ObservableObject {
     private func handleCall(_ ev: CallEvent) {
         call.ingest(ev)
         if ev.kind == "end" || ev.kind == "rejected" {
+            // V2: a stale terminal for another call must not end the
+            // current meeting (ingest already ignored the phase move).
+            if let cur = call.call?.id, !ev.callID.isEmpty, ev.callID != cur { return }
             meetingChat.endMeeting()
             meeting.noteMeetingEnded()
         }
@@ -3095,6 +3203,14 @@ public final class AppState: ObservableObject {
 
     private func handleRealtime(_ msg: RealtimeMessage) {
         feedEvents += 1
+        // review-acc1 A2: refuse live feed reads while the profile is
+        // unconfirmed (the event's collection-time stamp may name a
+        // profile the core is no longer on). The restore path's quiet
+        // reload covers the gap.
+        guard !profileGate.isDesynchronized else {
+            feedDesyncDropped += 1
+            return
+        }
         refreshFeedStatus()
         // DEMOLEAK: a new Teams activity item → re-read the feed (the
         // item itself is not a chat message).
@@ -3109,10 +3225,12 @@ public final class AppState: ObservableObject {
         }
         // om-leave-block: blocked senders skip everything (list, typing,
         // unread, mentions, banners) — counted as a skip in Diagnostics.
-        // Unknown threads default to 1:1, so a new thread from a blocked
-        // mate still matches by name.
-        let threadGroup = chats.chat(id: msg.chatID)?.is_group ?? false
-        if blocked.isBlocked(chatID: msg.chatID, senderName: msg.sender, isGroup: threadGroup) {
+        // Unknown threads fail closed (read as group: id match only), so
+        // a new thread from a namesake never matches by bare name — only
+        // the exact thread or a stored mate id blocks it.
+        let threadGroup = chats.chat(id: msg.chatID)?.is_group ?? true
+        if blocked.isBlocked(chatID: msg.chatID, senderName: msg.sender, senderID: msg.senderID,
+                             isGroup: threadGroup) {
             notifSkipped += 1
             notifLastReason = "blocked-user"
             return
@@ -3393,28 +3511,22 @@ public final class AppState: ObservableObject {
         Notifier.shared.setup()
         Notifier.shared.onOpenChat = { [weak self] chatID, accountID in
             guard let strongSelf = self else { return }
-            await MainActor.run {
-                strongSelf.openFromNotification(chatID: chatID, accountID: accountID)
-            }
+            await strongSelf.openFromNotification(chatID: chatID, accountID: accountID)
         }
-        // gap-g1: a foreign-account reply switches first (on-main),
-        // then sends on the delegate queue (blocking, ex-main) — the
-        // profile flip is synchronous, so the send lands on the right
-        // account. A failed switch fails the reply (loud system note),
-        // never sends from the wrong account.
-        Notifier.shared.onReply = { [weak self] chatID, text, accountID in
-            guard let self else {
-                return .failure(CoreCallError.failed("reply handler gone"))
-            }
-            let ready = await MainActor.run {
-                self.prepareReplyAccount(accountID)
-            }
-            guard ready else {
-                return .failure(CoreCallError.failed(
-                    "couldn't switch to the message's account"))
-            }
+        // review-acc1 A1: replies send inside the profile gate under
+        // the reply's own account (no UI switch, no active-profile
+        // fallback — a failed bind fails loud, never cross-sends). The
+        // blocking send runs on the executor's threads, never MainActor.
+        // `gate` is captured here (Sendable) so the closure reads no
+        // MainActor state off-thread.
+        let gate = profileGate
+        Notifier.shared.onReply = { chatID, text, accountID in
             do {
-                try SendPipeline.postVerified(chatID: chatID, text: text) // §106
+                _ = try await BlockingExecutor.run {
+                    try gate.sendVerified( // §106
+                        chatID: chatID, text: text, accountID: accountID,
+                        flip: { try RustCore.profileSet($0) })
+                }
                 return .success(())
             } catch {
                 return .failure(error)
@@ -3484,11 +3596,11 @@ public final class AppState: ObservableObject {
     /// its account first, then jumps (jump falls back to direct open
     /// while the post-switch list loads). Unknown foreign accounts are
     /// stale banners — dropped, never opened in the wrong account.
-    private func openFromNotification(chatID id: String, accountID: String?) {
+    private func openFromNotification(chatID id: String, accountID: String?) async {
         if let acct = accountID, acct != accounts.activeID {
             // The switch must succeed: opening in the wrong account
             // is worse than not opening. Stale banners fail loud.
-            guard prepareReplyAccount(acct) else {
+            guard await switchAccount(to: acct) else {
                 Notifier.shared.postSystem(
                     title: "OstMac: couldn't open conversation",
                     body: "Couldn't switch to the message's account.")
@@ -3499,48 +3611,30 @@ public final class AppState: ObservableObject {
         jump(chatID: id, chatName: name)
     }
 
-    /// False unless a reply may send on `accountID`: foreign accounts
-    /// switch first (sync profile flip); demo, unknown accounts, and
-    /// failed flips refuse (the caller fails loud, never cross-sends).
-    private func prepareReplyAccount(_ accountID: String?) -> Bool {
-        guard let acct = accountID, acct != accounts.activeID else { return true }
-        guard !isDemo, accounts.accounts.contains(where: { $0.id == acct }) else { return false }
-        return accounts.switchTo(acct)
-    }
-
     /// Inline reply from a notification: optimistic bubble when the chat
-    /// is open, direct core send otherwise (no chat switch). gap-g1: a
-    /// foreign-account reply switches to its account first, then sends
-    /// (the flip is synchronous, so the detached send lands right); a
-    /// refused switch posts a loud failure instead of cross-sending.
+    /// is open, direct core send otherwise (no chat switch).
+    /// review-acc1 A1: a foreign-account reply sends inside the profile
+    /// gate under its own account (no UI switch, no active-profile
+    /// fallback); a refused bind posts a loud failure instead of
+    /// cross-sending.
     private func sendFromNotification(chatID id: String, text: String, accountID: String? = nil) {
-        if let acct = accountID, acct != accounts.activeID {
-            guard prepareReplyAccount(acct) else {
-                Notifier.shared.postSystem(
-                    title: "OstMac: reply failed",
-                    body: "Reply failed: couldn't switch to the message's account.")
-                return
-            }
-            Task.blocking {
-                do {
-                    try SendPipeline.postVerified(chatID: id, text: text) // §106
-                } catch {
-                    Task { @MainActor in
-                        Notifier.shared.postSystem(
-                            title: "OstMac: reply failed",
-                            body: "Reply failed: \(error).")
-                    }
-                }
-            }
-            return
-        }
-        if openChatID == id {
+        // review-acc1 A1: bind to the initiation-time account (the
+        // reply's own when given, else the current active) — a foreign
+        // reply sends inside the gate under its own account (no UI
+        // switch, no active-profile fallback). A refused bind fails
+        // loud instead of cross-sending (system note, MainActor-hopped
+        // like the A9 lane's main-side failure posts).
+        let gate = profileGate
+        let acct = accountID ?? accounts.activeID
+        if acct == accounts.activeID, openChatID == id {
             conv.send(text: text)
             return
         }
         Task.blocking {
             do {
-                try SendPipeline.postVerified(chatID: id, text: text) // §106
+                try gate.sendVerified( // §106
+                    chatID: id, text: text, accountID: acct,
+                    flip: { try RustCore.profileSet($0) })
             } catch {
                 Task { @MainActor in
                     Notifier.shared.postSystem(
@@ -3556,9 +3650,11 @@ public final class AppState: ObservableObject {
     /// a refused switch drops the action instead of marking the wrong
     /// account's store read. Returns false when dropped.
     @discardableResult
-    public func markReadFromNotification(chatID: String, accountID: String?) -> Bool {
+    public func markReadFromNotification(chatID: String, accountID: String?) async -> Bool {
         if let acct = accountID, acct != accounts.activeID {
-            guard prepareReplyAccount(acct) else { return false }
+            // review-acc1 A2: the switch suspends on a worker (never
+            // parks MainActor); a refused switch drops the action.
+            guard await switchAccount(to: acct) else { return false }
         }
         unread.markRead(chatID: chatID)
         mentions.markRead(chatID: chatID)
@@ -3786,12 +3882,24 @@ public final class AppState: ObservableObject {
     /// outcomes: a crash between claim and dispatch settles as sent,
     /// never double-posts; a genuine failure parks the item for the
     /// user (`.needsAttention`, never silently lost via `try?`).
+    /// review-acc1 A1: the dispatch runs inside the gate under the
+    /// fire-time account (serialized vs flips; refuses on desync).
+    /// Stored items carry no profile (D2 owns that gap).
     private func deliverScheduled(_ item: ScheduledItem) async {
+        let gate = profileGate
+        let acct = accounts.activeID
         let request = OutgoingSend(
             chatID: item.chatID, text: item.text, route: .plain,
             clientMessageID: item.clientMessageID)
-        let outcome = await Task.blocking {
-            SendPipeline.run(request, transport: .live, verifyFirst: true)
+        let outcome: SendOutcome = await Task.blocking {
+            do {
+                return try gate.run(
+                    under: acct,
+                    { SendPipeline.run(request, transport: .live, verifyFirst: true) },
+                    flip: { try RustCore.profileSet($0) })
+            } catch {
+                return .failed(String(describing: error))
+            }
         }.value
         switch outcome {
         case .sent:
@@ -3799,11 +3907,21 @@ public final class AppState: ObservableObject {
         case .failed(let err):
             scheduled.noteFailure(id: item.id, message: err)
         case .unknown(let err):
-            // Merge fallout (main ec7c3c77 red: D2 added .unknown
-            // without updating this switch): an unknown outcome may
-            // have landed — park it, never ack, never blind re-post.
-            scheduled.noteFailure(id: item.id, message: err)
+            // D4 convention (ConversationStore/MeetingChatStore): the
+            // verify read failed too — the send may have landed. Park
+            // like a failure (never presented as sent); the retry
+            // re-verifies first on the same client id, never re-posts
+            // blindly.
+            scheduled.noteFailure(id: item.id, message: "send status unknown: \(err)")
         }
+    }
+
+    /// Bind the calendar store to the active account before any refresh
+    /// (C9): the overlay/free-busy request identity includes the account,
+    /// so a switch invalidates the previous mailbox's in-flight reads.
+    private func refreshCalendar() {
+        calWeek.accountID = accounts.activeAccount?.id
+        calWeek.refresh()
     }
 
     /// Seed the Shifts team picker from the loaded teams and open the
@@ -3813,6 +3931,9 @@ public final class AppState: ObservableObject {
     /// `.error` with Retry; genuine zero-teams lands `.empty` with
     /// join/retry guidance.
     private func seedShifts() {
+        // Bind rights to the active account first (C10): a switch drops
+        // the previous account's rights + owned state, failing closed.
+        shifts.accountID = accounts.activeAccount?.id
         let items = teams.teams.map { ShiftTeam(id: $0.teamId, name: $0.name) }
         guard !items.isEmpty else {
             if case .error(let message) = teams.state {
@@ -3879,7 +4000,7 @@ public final class AppState: ObservableObject {
                 transcripts.refresh()
                 unifiedFiles.refresh()
                 meetings.refresh()
-                calWeek.refresh()
+                refreshCalendar()
                 if shifts.selectedTeamID == nil {
                     seedShifts()
                 } else {

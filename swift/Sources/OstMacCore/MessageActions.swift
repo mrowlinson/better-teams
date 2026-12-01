@@ -53,12 +53,86 @@ public enum MessageActions {
     ) -> CopyPayload {
         let text = copyText(for: message)
         guard !text.isEmpty else { return CopyPayload(text: text, rtf: nil) }
-        let styled = NSAttributedString(MessageRender.attributedBody(
+        let styled = appKitStyled(MessageRender.attributedBody(
             text: text, raw: message.raw, highlighting: ownName))
         let rtf = try? styled.data(
             from: NSRange(location: 0, length: styled.length),
             documentAttributes: [.documentType: NSAttributedString.DocumentType.rtf])
         return CopyPayload(text: text, rtf: rtf)
+    }
+
+    /// Semantic runs → concrete AppKit attributes (review-misc6: the old
+    /// bridge handed custom `BetterTeams.*` attributes straight to the
+    /// RTF writer, which drops unknown attributes — mentions and code
+    /// exported unstyled despite the promised bold/mono. Foundation
+    /// attributes like `.link` bridge on their own and are kept).
+    /// Mapping mirrors MessageRowView.segments' AppKit pass (mention →
+    /// bold, code → monospaced, token → color, emphasis styles), with
+    /// Core-local fonts: these are copy approximations, not the UI
+    /// palette. Runs are converted slice-by-slice so no index mapping
+    /// between the AttributedString and UTF-16 worlds is needed.
+    static func appKitStyled(_ body: AttributedString) -> NSAttributedString {
+        let out = NSMutableAttributedString()
+        let baseSize = NSFont.systemFontSize
+        for run in body.runs {
+            let piece = NSMutableAttributedString(attributedString: NSAttributedString(AttributedString(body[run.range])))
+            let range = NSRange(location: 0, length: piece.length)
+            guard range.length > 0 else { continue }
+            let hasMention = run[MessageTextAttributes.MentionAttribute.self] != nil
+            if hasMention {
+                piece.addAttribute(
+                    .font, value: NSFont.boldSystemFont(ofSize: baseSize), range: range)
+            }
+            if run[MessageTextAttributes.CodeRoleAttribute.self] != nil {
+                // Code wins over mention bold (UI parity: mono, not bold).
+                piece.addAttribute(
+                    .font,
+                    value: NSFont.monospacedSystemFont(ofSize: baseSize, weight: .regular),
+                    range: range)
+            }
+            if let token = run[MessageTextAttributes.CodeTokenAttribute.self],
+               let color = copyColor(for: token)
+            {
+                piece.addAttribute(.foregroundColor, value: color, range: range)
+            }
+            if let emph = run[MessageTextAttributes.EmphAttribute.self] {
+                switch emph {
+                case .bold:
+                    if !hasMention {
+                        piece.addAttribute(
+                            .font, value: NSFont.boldSystemFont(ofSize: baseSize), range: range)
+                    }
+                case .italic:
+                    if !hasMention {
+                        let italic = NSFontManager.shared.convert(
+                            NSFont.systemFont(ofSize: baseSize), toHaveTrait: .italicFontMask)
+                        piece.addAttribute(.font, value: italic, range: range)
+                    }
+                case .underline:
+                    piece.addAttribute(
+                        .underlineStyle, value: NSUnderlineStyle.single.rawValue, range: range)
+                case .strike:
+                    piece.addAttribute(
+                        .strikethroughStyle, value: NSUnderlineStyle.single.rawValue, range: range)
+                }
+            }
+            out.append(piece)
+        }
+        return out
+    }
+
+    /// Copy-time token colors (approximations, not the UI palette).
+    static func copyColor(for token: CodeHighlight.Token) -> NSColor? {
+        switch token {
+        case .keyword: return .systemPurple
+        case .string: return .systemRed
+        case .comment: return .systemGreen
+        case .number: return .systemOrange
+        case .title: return .systemBlue
+        case .type: return .systemTeal
+        case .tag: return .systemPink
+        case .plain: return nil
+        }
     }
 
     /// Copy one bubble through an injected writer: production passes

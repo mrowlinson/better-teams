@@ -30,26 +30,56 @@ public final class RemoteImageModel: ObservableObject {
         self.decodedCache = decodedCache
     }
 
-    /// Load once; no-op while loaded or already loading the same key.
+    /// In-flight load handle (F6/row225 reload stampede fix): mirrors
+    /// `FullResImageModel`'s started-flag pattern — concurrent `load()`
+    /// calls coalesce into the one running fetch instead of each spawning
+    /// a `Task`. MainActor-serialized, so check-and-set is atomic.
+    private var inFlight: Task<Void, Never>?
+    /// Reload generation: `reload()` stamps a new value and cancels the
+    /// tracked task; completions whose stamp is stale publish nothing.
+    private var generation = 0
+
+    /// Load once; no-op while loaded, already loading, or in flight.
     public func load() {
         guard phase == .loading, image == nil else { return }
-        Task { await reload() }
+        guard inFlight == nil else { return }
+        inFlight = Task {
+            await self.finishLoad()
+        }
     }
 
     public func reload() async {
+        inFlight?.cancel()
+        inFlight = nil
+        await runReloadFresh()
+    }
+
+    /// Runs one fetch generation, then releases the in-flight handle so a
+    /// later `load()` may start a new fetch (retry path stays `reload()`).
+    private func finishLoad() async {
+        await runReloadFresh()
+        inFlight = nil
+    }
+
+    private func runReloadFresh() async {
+        generation += 1
+        let stamp = generation
         phase = .loading
         image = nil
         gif = nil
         do {
             let data = try await cache.data(url: url, messageID: messageID, fetcher: fetcher)
+            guard stamp == generation else { return } // superseded: publish nothing
             // Memoized one-source decode (scroll churn + duplicates
             // reuse the stored image instead of re-decoding per appear).
             guard let result = await decodedCache.decoded(
                 data: data, maxPixels: ImageDecode.bubbleMaxPixels)
             else {
+                guard stamp == generation else { return }
                 phase = .failed("not an image")
                 return
             }
+            guard stamp == generation else { return }
             switch result {
             case let .still(img):
                 image = img
@@ -59,6 +89,7 @@ public final class RemoteImageModel: ObservableObject {
             }
             phase = .loaded
         } catch {
+            guard stamp == generation else { return }
             phase = .failed(String(describing: error))
         }
     }

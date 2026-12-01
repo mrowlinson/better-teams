@@ -97,7 +97,12 @@ public final class TranscriptsViewModel: ObservableObject {
     private let openURLFn: OpenURLFn
     /// Last full list (search restores it without refetching).
     private var listed: [TranscriptItem] = []
-    private var generation = 0
+    /// Split generations (RecordingsViewModel parity): one shared
+    /// counter let a search strand content loading, or content
+    /// invalidate a search without clearing `isSearching`.
+    private var listGen = 0
+    private var searchGen = 0
+    private var contentGen = 0
     /// Owning account (d1-accounts, A6): same contract as
     /// `RecordingsViewModel.owningAccountID` — `load` publishes only
     /// when the captured (account, generation, cache) still match.
@@ -140,7 +145,9 @@ public final class TranscriptsViewModel: ObservableObject {
     /// the VM to the new account (RecordingsViewModel parity).
     public func resetForAccount(accountID: String) {
         owningAccountID = accountID
-        generation += 1
+        listGen += 1
+        searchGen += 1
+        contentGen += 1
         listed = []
         items = []
         isSearchResults = false
@@ -158,11 +165,11 @@ public final class TranscriptsViewModel: ObservableObject {
         // verify before ALL publication/persistence (Recordings parity).
         let fetcher = listFetcher
         let account = owningAccountID
-        let gen = generation
+        let gen = listGen
         let cache = snapshots
         do {
             let response = try await Task.blocking { try fetcher() }.value
-            guard gen == generation, account == owningAccountID, cache === snapshots else { return }
+            guard gen == listGen, account == owningAccountID, cache === snapshots else { return }
             listed = response.transcripts
             cache?.save(response.transcripts, key: Self.snapshotKey)
             if !isSearchResults {
@@ -170,7 +177,7 @@ public final class TranscriptsViewModel: ObservableObject {
             }
             state = listed.isEmpty && !isSearchResults ? .empty : .loaded
         } catch {
-            guard gen == generation, account == owningAccountID else { return }
+            guard gen == listGen, account == owningAccountID else { return }
             state = .error(Self.message(for: error))
         }
     }
@@ -185,8 +192,8 @@ public final class TranscriptsViewModel: ObservableObject {
     /// failure keeps the current rows with the error beside the field.
     public func search(query: String) async {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        generation += 1
-        let gen = generation
+        searchGen += 1
+        let gen = searchGen
         guard !q.isEmpty else {
             items = listed
             isSearchResults = false
@@ -207,7 +214,7 @@ public final class TranscriptsViewModel: ObservableObject {
                 return .failure(error)
             }
         }.value
-        guard gen == generation else { return } // superseded
+        guard gen == searchGen else { return } // superseded
         isSearching = false
         switch result {
         case .success(let rows):
@@ -222,7 +229,7 @@ public final class TranscriptsViewModel: ObservableObject {
 
     /// Drop the search, restore the list (no refetch).
     public func clearSearch() {
-        generation += 1
+        searchGen += 1
         items = listed
         isSearchResults = false
         isSearching = false
@@ -233,29 +240,31 @@ public final class TranscriptsViewModel: ObservableObject {
 
     /// Select a row and load its turns (download VTT to temp, parse).
     /// Late completions after a re-select are dropped (no cross-talk
-    /// between rows).
+    /// between rows): the callback validates the content generation
+    /// and that the selection is still this row.
     public func select(_ item: TranscriptItem) {
         selectedID = item.id
         cues = []
         content = .loading
         contentTitle = item.displayName
         actionItems.reset() // source switch resets the extraction
-        generation += 1
-        let gen = generation
+        contentGen += 1
+        let gen = contentGen
+        let wantID = item.id
         Task {
             let fetcher = downloadFetcher
             do {
                 let turns = try await Task.blocking {
                     try Self.downloadTurns(for: item, download: fetcher)
                 }.value
-                guard gen == generation else { return } // superseded
+                guard gen == contentGen, selectedID == wantID else { return } // superseded
                 cues = turns
                 content = .loaded
                 if autoExtractActionItems {
                     await extractActionItems()
                 }
             } catch {
-                guard gen == generation else { return }
+                guard gen == contentGen, selectedID == wantID else { return }
                 content = .failed(Self.message(for: error))
             }
         }
@@ -274,14 +283,14 @@ public final class TranscriptsViewModel: ObservableObject {
         select(first)
     }
 
-    /// Close the turns card.
+    /// Close the turns card (invalidates a pending content load).
     public func closeTranscript() {
         selectedID = nil
         cues = []
         content = .idle
         contentTitle = nil
         actionItems.reset()
-        generation += 1
+        contentGen += 1
     }
 
     /// Open the transcript in the browser (no-op without an https web URL).

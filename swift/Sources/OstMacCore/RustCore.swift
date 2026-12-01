@@ -160,8 +160,11 @@ public enum RustCore {
     }
 
     /// Swift-native (R14 om-later-b4 B4; was `ostmac_teams`).
-    public static func teams() throws -> TeamsResponse {
-        try CoreReads.teams()
+    /// `profile` nil = active profile; hosted reads pass the window's
+    /// account explicitly.
+    public static func teams(profile: String? = nil) throws -> TeamsResponse {
+        if let profile { return try CoreReads.teams(profile: profile) }
+        return try CoreReads.teams()
     }
 
     /// Create one standard channel in a team (nil/blank description is

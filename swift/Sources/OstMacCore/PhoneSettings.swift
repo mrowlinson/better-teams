@@ -673,15 +673,18 @@ public struct ParkedCall: Equatable, Identifiable, Sendable {
 }
 
 /// Pickup-code rules: Teams announces a numeric code; the retriever dials
-/// it. Digits only, 2–8 long.
+/// it. Digits only, 2–8 long. Overlong input is REFUSED, never
+/// truncated-then-matched (review-misc6: `normalize` truncates for the
+/// dial-pad field mask, but retrieval counted the truncated digits, so
+/// a 9-digit code could select another call).
 public enum CallParkCode {
     public static func normalize(_ raw: String) -> String {
         String(raw.filter(\.isNumber).prefix(8))
     }
 
     public static func isRetrievable(_ raw: String) -> Bool {
-        let n = normalize(raw)
-        return n.count >= 2 && n.count <= 8 && n.allSatisfy(\.isNumber)
+        let n = raw.filter(\.isNumber)
+        return n.count >= 2 && n.count <= 8
     }
 }
 
@@ -820,10 +823,12 @@ public final class DemoParkQueueAPI: ParkQueueAPI, @unchecked Sendable {
 
     public func pickup(code: String) throws -> ParkedCall {
         lock.lock(); defer { lock.unlock() }
-        let want = CallParkCode.normalize(code)
-        guard CallParkCode.isRetrievable(want) else {
+        // Validate the RAW code (review-misc6): validating the truncated
+        // form let an overlong value select a different parked call.
+        guard CallParkCode.isRetrievable(code) else {
             throw PhoneAPIError.failed("Enter the numeric pickup code announced when the call was parked.")
         }
+        let want = CallParkCode.normalize(code)
         guard let i = calls.firstIndex(where: { $0.code == want }) else {
             throw PhoneAPIError.failed("No parked call answers to that code.")
         }

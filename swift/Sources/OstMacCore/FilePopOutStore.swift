@@ -2,8 +2,9 @@
 //
 // E1-POPOUT contract mirrored for Shared-tab files: one file = max
 // one preview window; re-pop focuses (pop returns nil); the preview
-// live-updates from the Shared list (rename/move/delete land via
-// `refresh`); close loses no state (the snapshot stays cached —
+// live-updates from the Shared list (rename/move land via
+// `refresh`, confirmed deletes via `confirmDeleted`); close loses no
+// state (the snapshot stays cached —
 // re-pop restores instantly with no refetch).
 //
 // Keys are composite `chatID + separator + fileID` (drive item ids
@@ -11,7 +12,9 @@
 // Snapshots resolve from the live SharedFilesStore at pop time; the
 // host pushes list changes through `refresh(chatID:files:)` (a
 // `$files` subscription), so a rename in the main window updates the
-// popped preview in place.
+// popped preview in place. A refresh miss only means "not on this
+// page", so confirmed deletions arrive separately through
+// `confirmDeleted(keys:)` (a `$confirmedDeletedKeys` subscription).
 //
 //   let pops = FilePopOutStore()
 //   if let v = pops.pop(chatID: id, file: f) { openWindow(value: v) }
@@ -37,11 +40,24 @@ public struct FilePopoutEntry: Equatable, Sendable {
     public let key: String
     public let chatID: String
     public var file: SharedFile
+    /// F4: rough row weight (names + URLs), for the registry byte total.
+    public var byteSize: Int
 
     public init(key: String, chatID: String, file: SharedFile) {
         self.key = key
         self.chatID = chatID
         self.file = file
+        self.byteSize = Self.estimatedBytes(of: file)
+    }
+
+    /// F4: row weight without touching bytes (metadata only, never the
+    /// file contents — previews never prefetch).
+    public static func estimatedBytes(of file: SharedFile) -> Int {
+        file.id.utf8.count + file.name.utf8.count
+            + (file.mime?.utf8.count ?? 0)
+            + (file.web_url?.utf8.count ?? 0)
+            + (file.download_url?.utf8.count ?? 0)
+            + (file.sender?.utf8.count ?? 0) + 128
     }
 }
 
@@ -55,6 +71,11 @@ public final class FilePopOutStore: ObservableObject {
     /// republish mid-render. Published separately via `revision`
     /// (the preview observes the store, reads the entry by key).
     public private(set) var entries: [String: FilePopoutEntry] = [:]
+    /// Insertion order (front = oldest) for the F4 eviction below.
+    private var entryOrder: [String] = []
+    /// F4: most snapshots kept. Closed keys go first; a visible preview
+    /// is never evicted (the cap is soft while every key is popped).
+    public static let maxEntries = 20
     /// Bumps on every snapshot refresh so open previews re-render.
     @Published public private(set) var revision = 0
 
@@ -74,6 +95,7 @@ public final class FilePopOutStore: ObservableObject {
     public func resetForAccount(accountID: String) {
         poppedKeys.removeAll()
         entries.removeAll()
+        entryOrder.removeAll()
         owningAccountID = accountID
     }
 
@@ -108,7 +130,12 @@ public final class FilePopOutStore: ObservableObject {
             entries[k] = FilePopoutEntry(key: k, chatID: chat, file: file)
             revision += 1
         }
+        entryOrder.removeAll { $0 == k }
+        entryOrder.append(k)
+        // Track visibility BEFORE evicting: the new key is visible, so
+        // the cap only ever takes closed snapshots (never itself).
         poppedKeys.insert(k)
+        evictIfNeeded()
         return FilePopoutValue(key: k)
     }
 
@@ -130,10 +157,27 @@ public final class FilePopOutStore: ObservableObject {
         entries[key]
     }
 
+    /// F4: drop oldest closed snapshots past `maxEntries`. Open previews
+    /// keep theirs; `byteSize` is recomputed on every pop/refresh.
+    private func evictIfNeeded() {
+        while entries.count > Self.maxEntries {
+            guard let victim = entryOrder.first(where: { !poppedKeys.contains($0) })
+            else { break } // all visible: keep (soft cap)
+            entries.removeValue(forKey: victim)
+            entryOrder.removeAll { $0 == victim }
+        }
+    }
+
+    /// F4: snapshot count + summed row weights (tests).
+    func usage() -> (count: Int, bytes: Int) {
+        (entries.count, entries.values.reduce(0, { $0 + $1.byteSize }))
+    }
+
     /// Live-update fan-in: upsert every cached snapshot whose chat
-    /// matches from the latest list. Renames/moves land in place;
-    /// files missing from the list keep their last snapshot (close
-    /// loses no state — the preview never blanks under a refresh).
+    /// matches from the latest list. Renames/moves land in place.
+    /// Files missing from the list keep their last snapshot: a miss
+    /// is only "not on this page" (pagination, another folder), never
+    /// proof of deletion — the preview never blanks under a refresh.
     /// True when at least one snapshot changed.
     @discardableResult
     public func refresh(chatID: String, files: [SharedFile]) -> Bool {
@@ -144,6 +188,23 @@ public final class FilePopOutStore: ObservableObject {
                 entries[k] = FilePopoutEntry(key: k, chatID: chatID, file: fresh)
                 changed = true
             }
+        }
+        if changed { revision += 1 }
+        return changed
+    }
+
+    /// Confirmed-deletion fan-in (the companion to `refresh`): drops
+    /// snapshots the store has confirmed deleted (SharedFilesStore
+    /// publishes these as composite keys; the host forwards them).
+    /// Only these keys drop — a refresh miss never does. The window
+    /// key stays popped, so the open preview renders "no longer
+    /// available" instead of a stale file. True when anything dropped.
+    @discardableResult
+    public func confirmDeleted(keys: Set<String>) -> Bool {
+        var changed = false
+        for k in keys where entries[k] != nil {
+            entries.removeValue(forKey: k)
+            changed = true
         }
         if changed { revision += 1 }
         return changed

@@ -84,8 +84,12 @@ public struct ContactProfile: Codable, Sendable, Equatable {
         return nil
     }
 
-    /// First business phone, else mobile.
-    public var workPhone: String? { businessPhones?.lazy.compactMap(\.nonBlank).first }
+    /// First business phone, else mobile (review-misc6: the comment
+    /// promised the mobile fallback but the code returned business
+    /// only — fallback implemented to match the contract).
+    public var workPhone: String? {
+        businessPhones?.lazy.compactMap(\.nonBlank).first ?? mobilePhone?.nonBlank
+    }
 
     /// "City, State, Country" from whichever parts are set.
     public var location: String? {
@@ -375,20 +379,24 @@ public enum ContactReads {
         return (chain, nil)
     }
 
-    /// Production entry point (keychain token, URLSession).
+    /// Production entry point (keychain token, URLSession). One verified
+    /// profile serves Graph, persona (Loki) and presence: no per-call
+    /// ambient re-reads, so the three can never span two profiles.
     public static func card(for ref: ContactRef, org: Bool) throws -> ContactCard {
         guard let key = ref.graphKey else { throw CoreCallError.failed("contact: no id for this person") }
+        let profile = TomlConfig.normalize(CoreLocal.activeProfileID())
         let ctx = try CoreReads.production()
-        let token = try CoreReads.graphToken(profile: CoreLocal.activeProfileID(), code: "contact", ctx: ctx)
+        let token = try CoreReads.graphToken(profile: profile, code: "contact", ctx: ctx)
         // LinkedIn lookup rides the persona card service's own token
         // (best-effort: no token = no LinkedIn tab data).
-        let loki = org ? (try? RustCore.tokenForScope(profile: CoreLocal.activeProfileID(),
-                                                           scopes: ContactExtrasReads.lokiResource))?.token : nil
+        let loki = org ? (try? RustCore.tokenForScope(profile: profile,
+                                                      scopes: ContactExtrasReads.lokiResource))?.token : nil
+        let presenceToken = UnifiedPresence.tokenSource(profile: profile)
         return try card(key: key, org: org, token: token, http: ctx.http, post: ContactExtrasReads.livePoster,
                         lokiToken: loki, presence: { id in
                             // Best-effort like the org sections: the card's dot also reads the app's
                             // presence cache, so a failed read here leaves only the note/OOO unset.
-                            try? SyncBridge.run { try await UnifiedPresence.fetch(ids: [id])[id] }
+                            try? SyncBridge.run { try await UnifiedPresence.fetch(ids: [id], token: presenceToken)[id] }
                         })
     }
 }

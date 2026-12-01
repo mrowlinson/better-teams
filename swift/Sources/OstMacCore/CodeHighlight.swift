@@ -44,6 +44,11 @@ public enum CodeHighlight {
     /// cost bounded — the styled cache still memoizes the rest).
     public static let maxCodeChars = 20_000
 
+    /// Max UTF-8 bytes highlighted per block (review-misc6: chars alone
+    /// do not bound engine cost for multibyte text; pure-ASCII input is
+    /// unaffected — 20k chars is exactly 20k bytes).
+    public static let maxCodeBytes = 20_000
+
     /// Engine version pin (fails safe: nil context → nil).
     public static func engineVersion() -> String? {
         highlightLock.lock()
@@ -73,9 +78,13 @@ public enum CodeHighlight {
     /// Highlight `code` (canonical `language`, or nil → auto-detect).
     /// Returns runs concatenating to `code` exactly; empty code → [].
     /// Oversize/failure → single `.plain` run (callers still go mono).
+    /// The byte cap (review-misc6) bounds engine cost for multibyte
+    /// text: chars alone do not bound UTF-8/UTF-16 evaluation size.
     public static func runs(code: String, language: String?) -> [Run] {
         guard !code.isEmpty else { return [] }
-        guard code.count <= maxCodeChars else { return [Run(text: code, token: .plain)] }
+        guard code.count <= maxCodeChars,
+              code.utf8.count <= maxCodeBytes
+        else { return [Run(text: code, token: .plain)] }
         highlightLock.lock()
         defer { highlightLock.unlock() }
         guard let ctx = sharedContext(),
@@ -83,8 +92,10 @@ public enum CodeHighlight {
         else { return [Run(text: code, token: .plain)] }
         let html: String?
         if let language {
-            let opts = ctx.evaluateScript("({language: \(jsString(language)), ignoreIllegals: true})")
-            html = hljs.invokeMethod("highlight", withArguments: [code, opts as Any])?
+            // Options cross as bridged data (review-misc6: was generated
+            // JS source via evaluateScript — same object, no script).
+            let opts: [String: Any] = ["language": language, "ignoreIllegals": true]
+            html = hljs.invokeMethod("highlight", withArguments: [code, opts])?
                 .objectForKeyedSubscript("value").toString()
         } else {
             html = hljs.invokeMethod("highlightAuto", withArguments: [code])?
@@ -117,20 +128,6 @@ public enum CodeHighlight {
         if ctx?.objectForKeyedSubscript("hljs")?.isUndefined == true { return nil }
         context = ctx
         return ctx
-    }
-
-    /// JS string literal for an identifier (canonical ids are [a-z]+, but
-    /// quote defensively — never interpolate raw into script).
-    private static func jsString(_ s: String) -> String {
-        "\"" + s.map { c -> String in
-            switch c {
-            case "\"": return "\\\""
-            case "\\": return "\\\\"
-            case "\n": return "\\n"
-            case "\r": return "\\r"
-            default: return String(c)
-            }
-        }.joined() + "\""
     }
 
     // MARK: - Span HTML → runs

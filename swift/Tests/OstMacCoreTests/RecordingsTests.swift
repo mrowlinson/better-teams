@@ -293,6 +293,126 @@ final class RecordingsTests: XCTestCase {
         XCTAssertEqual(m.playURL?.path, "/tmp/om-test-b.mp4")
     }
 
+    // MARK: review-misc2 group 3 (split generations, identity, item end)
+
+    func testSearchDoesNotStrandPlayback() async throws {
+        let gate = DispatchSemaphore(value: 0)
+        let m = Self.model(
+            list: {
+                RecordingsResponse(ok: true, recordings: [
+                    RecordingItem(id: "a", name: "a.mp4", drive_id: "d"),
+                ])
+            },
+            search: { q in
+                RecordingsSearchResponse(ok: true, query: q, recordings: [
+                    RecordingItem(id: "a", name: "a.mp4", drive_id: "d"),
+                ])
+            },
+            download: { _, item, _ in
+                gate.wait()
+                return "/tmp/om-test-\(item).mp4"
+            })
+        await m.load()
+        m.play(m.items[0])
+        let loading = await TestWait.until(ceiling: 5) { m.playback == .loading }
+        XCTAssertTrue(loading)
+        // A search resolving mid-play clears its own flag and leaves
+        // the play alone (split generations: no cross-invalidation).
+        await m.search(query: "a")
+        XCTAssertFalse(m.isSearching)
+        XCTAssertTrue(m.isSearchResults)
+        gate.signal()
+        let playing = await TestWait.until(ceiling: 5) { m.playback == .playing }
+        XCTAssertTrue(playing)
+        XCTAssertEqual(m.playURL?.path, "/tmp/om-test-a.mp4")
+    }
+
+    func testClosePlayerInvalidatesPendingPlay() async throws {
+        let gate = DispatchSemaphore(value: 0)
+        let m = Self.model(
+            list: {
+                RecordingsResponse(ok: true, recordings: [
+                    RecordingItem(id: "a", name: "a.mp4", drive_id: "d"),
+                ])
+            },
+            download: { _, item, _ in
+                gate.wait()
+                return "/tmp/om-test-\(item).mp4"
+            })
+        await m.load()
+        m.play(m.items[0])
+        let loading = await TestWait.until(ceiling: 5) { m.playback == .loading }
+        XCTAssertTrue(loading)
+        m.closePlayer()
+        gate.signal()
+        // No player may start after the close (short ceiling: the bug
+        // would publish within a hop; green waits it out).
+        let started = await TestWait.until(ceiling: 2) { m.player != nil }
+        XCTAssertFalse(started)
+        XCTAssertEqual(m.playback, .idle)
+        XCTAssertNil(m.selectedID)
+    }
+
+    func testReselectWithoutPlayDropsPendingPlay() async throws {
+        let gate = DispatchSemaphore(value: 0)
+        let m = Self.model(
+            list: {
+                RecordingsResponse(ok: true, recordings: [
+                    RecordingItem(id: "a", name: "a.mp4", drive_id: "d"),
+                    RecordingItem(id: "b", name: "b.mp4", drive_id: "d"),
+                ])
+            },
+            download: { _, item, _ in
+                if item == "a" { gate.wait() }
+                return "/tmp/om-test-\(item).mp4"
+            })
+        await m.load()
+        m.play(m.items[0])
+        let loading = await TestWait.until(ceiling: 5) { m.playback == .loading }
+        XCTAssertTrue(loading)
+        m.select(m.items[1]) // no play: card for B, A's resolve pending
+        gate.signal()
+        let started = await TestWait.until(ceiling: 2) { m.player != nil }
+        XCTAssertFalse(started, "A's late resolve must not start under B's selection")
+        XCTAssertEqual(m.selectedID, "b")
+        XCTAssertEqual(m.playback, .idle)
+    }
+
+    func testItemFailureSurfacesFailed() async throws {
+        let m = Self.model(list: {
+            try JSONDecoder().decode(
+                RecordingsResponse.self, from: Self.listJSON())
+        })
+        await m.load()
+        m.play(m.items[0]) // carries download_url: streams, no download
+        let playing = await TestWait.until(ceiling: 5) { m.playback == .playing }
+        XCTAssertTrue(playing)
+        XCTAssertNotNil(m.player)
+        // A valid-looking URL that fails late, at the item.
+        NotificationCenter.default.post(
+            name: .AVPlayerItemFailedToPlayToEndTime, object: nil)
+        let failed = await TestWait.until(ceiling: 5) {
+            if case .failed = m.playback { return true }
+            return false
+        }
+        XCTAssertTrue(failed, "late item failure must surface .failed")
+    }
+
+    func testItemEndPausesAndRewinds() async throws {
+        let m = Self.model(list: {
+            try JSONDecoder().decode(
+                RecordingsResponse.self, from: Self.listJSON())
+        })
+        await m.load()
+        m.play(m.items[0])
+        let playing = await TestWait.until(ceiling: 5) { m.playback == .playing }
+        XCTAssertTrue(playing)
+        NotificationCenter.default.post(
+            name: .AVPlayerItemDidPlayToEndTime, object: nil)
+        let paused = await TestWait.until(ceiling: 5) { m.playback == .paused }
+        XCTAssertTrue(paused)
+    }
+
     func testTogglePausesAndResumes() async throws {
         let m = Self.model(list: {
             try JSONDecoder().decode(

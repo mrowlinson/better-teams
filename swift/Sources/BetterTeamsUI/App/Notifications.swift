@@ -41,13 +41,16 @@ final class NotificationRouter {
             guard let id = info["chatID"] as? String else { return }
             // The core verifies the banner's account (switching when
             // foreign); a refused switch drops instead of marking the
-            // wrong account's store.
-            if !app.markReadFromNotification(
-                chatID: id, accountID: info["accountID"] as? String)
-            {
-                Notifier.shared.postSystem(
-                    title: "OstMac: mark as read failed",
-                    body: "Couldn't switch to the message's account.")
+            // wrong account's store. Async: the switch suspends on a
+            // worker (review-acc1 A2).
+            Task {
+                if !(await app.markReadFromNotification(
+                    chatID: id, accountID: info["accountID"] as? String))
+                {
+                    Notifier.shared.postSystem(
+                        title: "OstMac: mark as read failed",
+                        body: "Couldn't switch to the message's account.")
+                }
             }
         }
         observe(.omNotifPresenceUndo) { _ in app.presenceTruth.undoLastAutoChange() }
@@ -75,26 +78,30 @@ final class NotificationRouter {
             }
         }
         observe(.omNotifMeeting) { [weak self] info in
-            guard let self, let wc = self.shell, let id = info["meetingID"] as? String else { return }
+            guard let id = info["meetingID"] as? String else { return }
             // A foreign banner switches first (like open/reply) and
             // re-resolves the meeting there; a refused switch drops
-            // instead of joining the wrong account's meeting.
-            if let acct = info["accountID"] as? String, acct != app.accounts.activeID {
-                guard app.switchAccount(to: acct),
-                      app.meetings.meetings.contains(where: { $0.id == id })
-                else {
-                    Notifier.shared.postSystem(
-                        title: "OstMac: couldn't join meeting",
-                        body: "Couldn't switch to the meeting's account.")
-                    return
+            // instead of joining the wrong account's meeting. Async:
+            // the switch suspends on a worker (review-acc1 A2).
+            Task { [weak self] in
+                guard let self, let wc = self.shell else { return }
+                if let acct = info["accountID"] as? String, acct != app.accounts.activeID {
+                    guard await app.switchAccount(to: acct),
+                          app.meetings.meetings.contains(where: { $0.id == id })
+                    else {
+                        Notifier.shared.postSystem(
+                            title: "OstMac: couldn't join meeting",
+                            body: "Couldn't switch to the meeting's account.")
+                        return
+                    }
                 }
-            }
-            let join = info["join"] as? Bool ?? false
-            if join, let meeting = app.meetings.meetings.first(where: { $0.id == id }) {
-                self.bringForward(wc)
-                CalendarSection.join(meeting, wc.model)
-            } else {
-                self.open(Route(path: ["calendar", id]))
+                let join = info["join"] as? Bool ?? false
+                if join, let meeting = app.meetings.meetings.first(where: { $0.id == id }) {
+                    self.bringForward(wc)
+                    CalendarSection.join(meeting, wc.model)
+                } else {
+                    self.open(Route(path: ["calendar", id]))
+                }
             }
         }
         // Foreground rule: the conversation on screen never banners;

@@ -346,8 +346,11 @@ public struct NotifyRule: Codable, Sendable, Equatable {
         let k = NotifyRule.canonicalKind(kind.trimmingCharacters(in: .whitespacesAndNewlines))
         if k.isEmpty { return "rule has no type" }
         switch k {
-        case NotifyRule.messageTypes where value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty:
-            return "only-these-message-types rule needs a value (e.g. Text, RichText)"
+        // Parsed-emptiness, not blankness: ",,," parses to no types and
+        // is just as unusable as "" (resolve() must never read it as
+        // allow-all).
+        case NotifyRule.messageTypes where NotifyRule.parseTypes(value).isEmpty:
+            return "only-these-message-types rule needs ≥1 type (e.g. Text, RichText)"
         case NotifyRule.noisyChats where value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty:
             return "noisy-chats-mention-only rule needs chat-name text (e.g. Watercooler)"
         case NotifyRule.keywordAllow where value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty:
@@ -368,8 +371,8 @@ public struct NotifyRule: Codable, Sendable, Equatable {
         let k = NotifyRule.canonicalKind(kind.trimmingCharacters(in: .whitespacesAndNewlines))
         if k.isEmpty { return "This rule has no type yet. Pick a Kind above, or type a custom name." }
         switch k {
-        case NotifyRule.messageTypes where value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty:
-            return "“\(NotifyRule.displayName(for: NotifyRule.messageTypes))” needs a value, e.g. Text, RichText."
+        case NotifyRule.messageTypes where NotifyRule.parseTypes(value).isEmpty:
+            return "“\(NotifyRule.displayName(for: NotifyRule.messageTypes))” needs ≥1 type, e.g. Text, RichText."
         case NotifyRule.noisyChats where value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty:
             return "“\(NotifyRule.displayName(for: NotifyRule.noisyChats))” needs chat-name text, e.g. Watercooler."
         case NotifyRule.keywordAllow where value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty:
@@ -388,11 +391,48 @@ public struct NotifyRule: Codable, Sendable, Equatable {
     }
 
     /// "outage, urgent\nsev1" -> ["outage", "urgent", "sev1"].
-    /// Splits on commas or line breaks, trims pieces, drops empties.
+    /// Splits on commas or line breaks, trims pieces, drops empties —
+    /// with two `re:` safeguards so regex patterns survive: a line
+    /// starting with `re:` is one entry whole (no comma split), and
+    /// commas inside `{...}` never split (so `re:a{1,3}` stays one
+    /// pattern even mid-line). A `re:` pattern holding a bare comma
+    /// outside braces belongs on its own line.
     public static func parseKeywords(_ value: String) -> [String] {
-        value.components(separatedBy: CharacterSet(charactersIn: ",\n\r"))
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
+        var out: [String] = []
+        for line in value.components(separatedBy: CharacterSet(charactersIn: "\n\r")) {
+            let t = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !t.isEmpty else { continue }
+            if t.hasPrefix("re:") { out.append(t); continue }
+            out.append(contentsOf: splitCommasBraceAware(t))
+        }
+        return out
+    }
+
+    /// Comma-split honoring `{...}` depth (commas at depth > 0 stay
+    /// in the piece). Stray `}` never drives depth negative.
+    static func splitCommasBraceAware(_ line: String) -> [String] {
+        var out: [String] = []
+        var cur = ""
+        var depth = 0
+        for ch in line {
+            switch ch {
+            case "{":
+                depth += 1
+                cur.append(ch)
+            case "}":
+                depth = max(0, depth - 1)
+                cur.append(ch)
+            case "," where depth == 0:
+                let t = cur.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !t.isEmpty { out.append(t) }
+                cur = ""
+            default:
+                cur.append(ch)
+            }
+        }
+        let t = cur.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !t.isEmpty { out.append(t) }
+        return out
     }
 
     /// "Watercooler, BTAC" -> ["Watercooler", "BTAC"]. Same splitting

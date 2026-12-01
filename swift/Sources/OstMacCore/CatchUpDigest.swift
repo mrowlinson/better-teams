@@ -38,6 +38,20 @@
 import Combine
 import Foundation
 
+/// One older-history page read for a longer period: the messages plus
+/// whether history is now known complete back to `since`. The digest
+/// only advances `coveredSince` on `complete`; a truncated or failed
+/// read retries on the next cycle instead of asserting completeness.
+public struct CatchUpBackfillResult: Sendable {
+    public var messages: [ChatMessage]
+    public var complete: Bool
+
+    public init(messages: [ChatMessage], complete: Bool) {
+        self.messages = messages
+        self.complete = complete
+    }
+}
+
 @MainActor
 public final class CatchUpDigestStore: ObservableObject {
     public struct Entry: Identifiable, Equatable, Sendable {
@@ -100,6 +114,8 @@ public final class CatchUpDigestStore: ObservableObject {
     public var maxBackfillsPerCycle = 3
     public static let maxMessagesPerChat = 400
     public static let maxMentions = 50
+    /// Cap on held conversations (oldest activity evicted first).
+    public static let maxThreads = 100
     static let collapsedKey = "catchup.mentionsCollapsed"
 
     /// Completed summaries (measurement + tests).
@@ -117,13 +133,18 @@ public final class CatchUpDigestStore: ObservableObject {
     public var seed: () -> [(chatID: String, chatName: String, messages: [ChatMessage])] = { [] }
     /// Older history for one conversation back to a date (read-only
     /// page fetches, bounded by the app). Nil = no backfill (demo).
-    public var backfill: ((_ chatID: String, _ since: Date) async -> [ChatMessage])?
+    public var backfill: ((_ chatID: String, _ since: Date) async -> CatchUpBackfillResult)?
     public let feedback: CatchUpFeedbackStore
 
     private struct Summarized {
         var key: ThreadSummaryCache.Key
         var firstID: String?
         var lastID: String?
+        /// Fingerprint of the exact input prefix previously summarized
+        /// (ids + contents through `lastID`): the incremental fold
+        /// reuses the old text only while this prefix is identical.
+        /// Nil = never fold (noise-only or legacy record).
+        var prefixFingerprint: Int?
     }
 
     private struct Thread {
@@ -142,7 +163,15 @@ public final class CatchUpDigestStore: ObservableObject {
     private var order: [String] = []
     /// Conversations needing a summary for the selected period.
     private var dirty: Set<String> = []
+    /// Pending debounce sleep (cancelled on manual refresh, tab switch,
+    /// mode change, pause). Separate from the active cycle below so a
+    /// mode change can actually stop in-flight work.
+    private var debounceTask: Task<Void, Never>?
+    /// The active cycle, if any (cancelled on manual refresh, mode change).
     private var cycleTask: Task<Void, Never>?
+    /// Retires in-flight mutations: bumped on every mode change and
+    /// manual refresh. Post-suspension work applies only to its owner.
+    private var runGen = 0
     private var running = false
     private var observers: [NSObjectProtocol] = []
 
@@ -150,27 +179,11 @@ public final class CatchUpDigestStore: ObservableObject {
     /// entry, mention and summary marker. Threads are keyed by chat ID
     /// alone, so without this the new account's digest keeps the old
     /// account's conversations until the next cycle overwrites them.
+    /// Retires in-flight cycles too (generation bump): a pre-switch
+    /// cycle must not publish into the new account.
     public func resetForAccount() {
-        cycleTask?.cancel()
-        cycleTask = nil
-        running = false
-        threads.removeAll()
-        byPeriod.removeAll()
-        allMentions.removeAll()
-        seeded = false
-        order.removeAll()
-        dirty.removeAll()
-        entries = []
-        mentions = []
-        working = nil
-        workingName = nil
-        streamingText = nil
-        pending = 0
-        paused = nil
-        lastError = nil
+        invalidateForAccountChange()
         tagsError = nil
-        hasRunOnce = false
-        filledPeriods = []
         summariesRun = 0
     }
     private let transport: any CatchUpTransport
@@ -209,6 +222,7 @@ public final class CatchUpDigestStore: ObservableObject {
 
     deinit {
         for o in observers { NotificationCenter.default.removeObserver(o) }
+        debounceTask?.cancel()
         cycleTask?.cancel()
     }
 
@@ -252,6 +266,19 @@ public final class CatchUpDigestStore: ObservableObject {
             t.messages.removeFirst(t.messages.count - Self.maxMessagesPerChat)
         }
         threads[chatID] = t
+        // Bound the thread count (oldest activity evicted first). The
+        // cycle works newest-first, so its head picks are evicted last.
+        while threads.count > Self.maxThreads {
+            guard let oldest = order.first else { break }
+            order.removeFirst()
+            threads.removeValue(forKey: oldest)
+            dirty.remove(oldest)
+        }
+    }
+
+    /// Stored message count for one conversation (measurement seam).
+    func storedMessageCount(chatID: String) -> Int {
+        threads[chatID]?.messages.count ?? 0
     }
 
     /// Tab switch: paints the period's cached summaries at once, then
@@ -266,11 +293,11 @@ public final class CatchUpDigestStore: ObservableObject {
         switch mode() {
         case .off: break
         case .alwaysUpToDate:
-            cycleTask?.cancel()
-            cycleTask = nil
+            debounceTask?.cancel()
+            debounceTask = nil
             schedule(after: fillDelay)
         case .onClick:
-            if hasRunOnce, pending > 0 { Task { await runCycle(userInitiated: true) } }
+            if hasRunOnce, pending > 0 { launch(userInitiated: true) }
         }
     }
 
@@ -280,30 +307,57 @@ public final class CatchUpDigestStore: ObservableObject {
     public func modeChanged(_ m: CatchUpMode) {
         switch m {
         case .off:
-            cycleTask?.cancel()
-            cycleTask = nil
-            threads = [:]
-            byPeriod = [:]
-            allMentions = []
-            order = []
-            dirty = []
-            seeded = false
-            entries = []
-            mentions = []
-            filledPeriods = []
-            working = nil
-            streamingText = nil
-            pending = 0
-            paused = nil
-            lastError = nil
+            invalidateForAccountChange()
         case .onClick:
+            // Retire in-flight work: the semantics changed under it.
+            runGen += 1
+            debounceTask?.cancel()
+            debounceTask = nil
             cycleTask?.cancel()
             cycleTask = nil
+            running = false
             seedIfNeeded()
         case .alwaysUpToDate:
+            runGen += 1
+            debounceTask?.cancel()
+            debounceTask = nil
+            cycleTask?.cancel()
+            cycleTask = nil
+            running = false
             seedIfNeeded()
             schedule(after: .seconds(2))
         }
+    }
+
+    /// Account change or Off: drop every held thread, summary, mention
+    /// and cursor, stop all work, and retire in-flight mutations via
+    /// the generation bump, so the cancelled cycle keeps nothing (no
+    /// stale entries, flags or cursors after reset).
+    public func invalidateForAccountChange() {
+        runGen += 1
+        debounceTask?.cancel()
+        debounceTask = nil
+        cycleTask?.cancel()
+        cycleTask = nil
+        // Synchronous release: the retired cycle's defer skips it (its
+        // generation is stale), so without this no cycle could launch.
+        running = false
+        threads = [:]
+        byPeriod = [:]
+        allMentions = []
+        order = []
+        dirty = []
+        seeded = false
+        entries = []
+        mentions = []
+        filledPeriods = []
+        hasRunOnce = false
+        working = nil
+        workingName = nil
+        streamingText = nil
+        pending = 0
+        paused = nil
+        lastError = nil
     }
 
     func setTagsError(_ message: String?) { tagsError = message }
@@ -313,9 +367,16 @@ public final class CatchUpDigestStore: ObservableObject {
     public func updateNow() {
         guard mode() != .off else { return }
         seedIfNeeded()
+        // Cancel the pending/active cycle and retire its mutations:
+        // the retry must re-run failed input, not no-op on a recorded
+        // cursor or return behind a superseded cycle.
+        runGen += 1
+        debounceTask?.cancel()
+        debounceTask = nil
         cycleTask?.cancel()
         cycleTask = nil
-        Task { await runCycle(userInitiated: true) }
+        running = false
+        launch(userInitiated: true)
     }
 
     // MARK: - Selected-period views
@@ -324,8 +385,39 @@ public final class CatchUpDigestStore: ObservableObject {
         CatchUpBound.messages(t.messages, period: p, now: at)
     }
 
+    /// Revisioned input fingerprint: message ids + contents AND the
+    /// feedback set (a new dismissal refines differently, so it must
+    /// mark the conversation dirty). Cutoff crossings change the
+    /// bounded set, so they invalidate through the same key.
     private func summaryKey(_ chatID: String, _ p: CatchUpPeriod, _ msgs: [ChatMessage]) -> ThreadSummaryCache.Key {
-        ThreadSummaryCache.key(chatID: "\(chatID)|\(p.rawValue)", messages: msgs)
+        let base = ThreadSummaryCache.key(chatID: "\(chatID)|\(p.rawValue)", messages: msgs)
+        var hasher = Hasher()
+        hasher.combine(base.fingerprint)
+        let fb = feedback.value
+        hasher.combine(fb.dismissals.count)
+        for d in fb.dismissals {
+            hasher.combine(d.text)
+            hasher.combine(d.chatID)
+        }
+        return ThreadSummaryCache.Key(accountID: base.accountID, chatID: base.chatID, count: base.count,
+                                      newestID: base.newestID, fingerprint: hasher.finalize())
+    }
+
+    /// Fingerprint of a whole model input (ids + contents).
+    private func inputFingerprint(_ input: [ChatMessage]) -> Int {
+        var hasher = Hasher()
+        for m in input {
+            hasher.combine(m.id)
+            hasher.combine(m.content)
+        }
+        return hasher.finalize()
+    }
+
+    /// Fingerprint of `input`'s prefix through `lastID`, nil when
+    /// `lastID` is gone (the caller must fully re-read).
+    private func prefixFingerprint(_ input: [ChatMessage], through lastID: String) -> Int? {
+        guard let end = input.lastIndex(where: { $0.id == lastID }) else { return nil }
+        return inputFingerprint(Array(input[...end]))
     }
 
     private func isDirty(_ chatID: String, _ p: CatchUpPeriod, _ at: Date) -> Bool {
@@ -347,12 +439,34 @@ public final class CatchUpDigestStore: ObservableObject {
     /// conversation has no message left inside the period drop.
     private func publishSelected() {
         let at = now()
+        prune(at: at)
         var list = byPeriod[period] ?? []
         list.removeAll { e in threads[e.chatID].map { bounded($0, period, at).isEmpty } ?? true }
         byPeriod[period] = list
         if list != entries { entries = list }
         publishMentions(at)
         recountPending()
+    }
+
+    /// Age-out stored input as time advances: messages older than the
+    /// longest period leave their threads, and mentions older than it
+    /// leave the retained set. Without this, old content occupies the
+    /// per-thread cap and re-ages into every later key comparison.
+    /// (Display already filters by cutoff; this bounds the storage.)
+    private func prune(at: Date) {
+        let floor = CatchUpPeriod.longest.cutoff(now: at)
+        for (id, var t) in threads {
+            let kept = t.messages.filter {
+                (CatchUpBound.date($0) ?? .distantPast) >= floor
+            }
+            if kept.count != t.messages.count {
+                t.messages = kept
+                threads[id] = t
+            }
+        }
+        allMentions.removeAll {
+            (TeamsTime.parseISO($0.timestamp.trimmingCharacters(in: .whitespaces)) ?? .distantPast) < floor
+        }
     }
 
     private func publishMentions(_ at: Date) {
@@ -377,16 +491,24 @@ public final class CatchUpDigestStore: ObservableObject {
         for s in picks { ingest(chatID: s.chatID, chatName: s.chatName, messages: s.messages) }
     }
 
+    /// Starts the active cycle unless one is already running.
+    private func launch(userInitiated: Bool) {
+        guard cycleTask == nil, !running else { return }
+        cycleTask = Task { [weak self] in
+            await self?.runCycle(userInitiated: userInitiated)
+        }
+    }
+
     private func schedule(after delay: Duration) {
-        guard cycleTask == nil, !running, pending > 0, mode() == .alwaysUpToDate else { return }
+        guard debounceTask == nil, cycleTask == nil, !running, pending > 0, mode() == .alwaysUpToDate else { return }
         if let p = currentPause() {
             paused = p
             return
         }
-        cycleTask = Task(priority: .utility) { [weak self] in
+        debounceTask = Task(priority: .utility) { [weak self] in
             try? await Task.sleep(for: delay)
             guard !Task.isCancelled else { return }
-            await self?.runCycle(userInitiated: false)
+            await self?.launch(userInitiated: false)
         }
     }
 
@@ -402,8 +524,8 @@ public final class CatchUpDigestStore: ObservableObject {
         guard p != paused else { return }
         paused = p
         if p != nil {
-            cycleTask?.cancel()
-            cycleTask = nil
+            debounceTask?.cancel()
+            debounceTask = nil
         } else {
             schedule(after: .seconds(5))
         }
@@ -412,7 +534,8 @@ public final class CatchUpDigestStore: ObservableObject {
     /// One cycle over the SELECTED period only: up to the cap of changed
     /// conversations, newest activity first. Test seam (internal).
     func runCycle(userInitiated: Bool) async {
-        cycleTask = nil
+        let gen = runGen
+        guard !Task.isCancelled, gen == runGen else { return }
         guard !running, mode() != .off else { return }
         guard userInitiated || mode() == .alwaysUpToDate else { return }
         if !userInitiated, let p = currentPause() {
@@ -421,6 +544,7 @@ public final class CatchUpDigestStore: ObservableObject {
         }
         paused = nil
         running = true
+        defer { if gen == runGen { running = false } }
         let p = period
         publishSelected()
         let cap = userInitiated ? maxChatsPerUserCycle : maxChatsPerCycle
@@ -429,7 +553,8 @@ public final class CatchUpDigestStore: ObservableObject {
         var stop = false
         var backfills = 0
         for chatID in picks {
-            guard !stop, !Task.isCancelled, mode() != .off, period == p, threads[chatID] != nil else { break }
+            guard !stop, !Task.isCancelled, gen == runGen, mode() != .off, period == p,
+                  threads[chatID] != nil else { break }
             let at = now()
             let cutoff = p.cutoff(now: at)
             working = chatID
@@ -442,13 +567,17 @@ public final class CatchUpDigestStore: ObservableObject {
             {
                 backfills += 1
                 // The app's backfill runs its page reads detached at utility.
-                let older = await backfill(chatID, cutoff)
-                let kept = CatchUpBound.messages(older, period: .longest, now: at)
+                let page = await backfill(chatID, cutoff)
+                // Off, superseded or cancelled while paging: keep nothing.
+                guard !Task.isCancelled, gen == runGen, mode() != .off else { break }
+                let kept = CatchUpBound.messages(page.messages, period: .longest, now: at)
                 if !kept.isEmpty {
                     merge(chatID: chatID, chatName: "", messages: kept)
                     flagMentions(in: kept, chatID: chatID, chatName: threads[chatID]?.name ?? "")
                 }
-                threads[chatID]?.coveredSince = cutoff
+                // A truncated or failed read must not assert completeness:
+                // without `complete` the next cycle pages again.
+                if page.complete { threads[chatID]?.coveredSince = cutoff }
             }
             guard let t = threads[chatID] else { continue }
             let window = bounded(t, p, at)
@@ -458,16 +587,20 @@ public final class CatchUpDigestStore: ObservableObject {
             guard !input.isEmpty else {
                 // Only noise in this period: no summary for it.
                 remove(chatID: chatID, from: p)
-                threads[chatID]?.summarized[p] = Summarized(key: key, firstID: nil, lastID: nil)
+                threads[chatID]?.summarized[p] = Summarized(key: key, firstID: nil, lastID: nil,
+                                                            prefixFingerprint: nil)
                 continue
             }
             // Incremental only while every message behind the previous
-            // summary is still inside the period (else old content would
-            // never age out of it).
+            // summary is still inside the period AND byte-identical:
+            // an edit or delete in the summarized prefix forces a full
+            // re-read, never a fold onto stale text.
             let previous: OnDeviceCatchUpEngine.Previous? = {
                 guard let s = t.summarized[p], let first = s.firstID, let last = s.lastID,
                       input.contains(where: { $0.id == first }),
-                      let e = byPeriod[p]?.first(where: { $0.chatID == chatID }) else { return nil }
+                      let e = byPeriod[p]?.first(where: { $0.chatID == chatID }),
+                      let want = s.prefixFingerprint,
+                      prefixFingerprint(input, through: last) == want else { return nil }
                 return .init(text: e.text, afterMessageID: last)
             }()
             let engine = OnDeviceCatchUpEngine(transport: transport)
@@ -480,47 +613,63 @@ public final class CatchUpDigestStore: ObservableObject {
                 let text = try await Task.blocking(priority: .utility) {
                     let raw = try await engine.summarize(messages: input, previous: previous) { [weak self] snapshot in
                         Task { @MainActor [weak self] in
-                            guard let self, self.working == chatID else { return }
+                            guard let self, self.runGen == gen, self.working == chatID else { return }
                             if let s = self.streamingText, snapshot.count < s.count { return }
                             self.streamingText = snapshot
                         }
                     }
                     return CatchUpPipeline.refine(raw, ctx)
                 }.value
-                guard mode() != .off else { break }
+                guard !Task.isCancelled, gen == runGen, mode() != .off else { break }
                 apply(chatID: chatID, name: t.name, text: text, lastActivity: input.last?.timestamp ?? "", period: p)
+                // Success only: a failed attempt must not record the
+                // input as summarized, or a manual retry silently no-ops.
+                threads[chatID]?.summarized[p] = Summarized(key: key, firstID: input.first?.id,
+                                                            lastID: input.last?.id,
+                                                            prefixFingerprint: inputFingerprint(input))
                 summariesRun += 1
                 lastError = nil
             } catch is CancellationError {
                 break
             } catch let e as CatchUpError {
+                guard !Task.isCancelled, gen == runGen, mode() != .off else { break }
                 lastError = e.message
                 // Availability problems stop the cycle (no retry spin);
                 // a per-chat failure waits for that chat's next message.
+                // Either way the input stays unsummarized, so a manual
+                // retry re-runs it instead of silently no-op'ing.
                 switch e {
                 case .onDeviceFailed, .empty: break
                 default: stop = true
                 }
             } catch {
+                guard !Task.isCancelled, gen == runGen, mode() != .off else { break }
                 lastError = String(describing: error)
             }
-            if !stop {
-                threads[chatID]?.summarized[p] = Summarized(key: key, firstID: input.first?.id, lastID: input.last?.id)
-            }
+        }
+        // The launch handle belongs to the owner: a superseding launch
+        // replaced it (and bumped the generation); only clear our own.
+        if gen == runGen { cycleTask = nil }
+        // Stale (superseded or Off): leave every cursor and flag to the
+        // newer generation; just park the UI slot this cycle owned.
+        guard gen == runGen, mode() != .off else {
+            working = nil
+            workingName = nil
+            streamingText = nil
+            return
         }
         working = nil
         workingName = nil
         streamingText = nil
         if !stop, !picks.isEmpty || byPeriod[p] != nil { filledPeriods.insert(p) }
         hasRunOnce = true
-        running = false
         publishSelected()
         guard !stop else { return }
         if period != p {
             // The tab changed mid-cycle: fill the new one now.
             switch mode() {
             case .alwaysUpToDate: schedule(after: fillDelay)
-            case .onClick: if pending > 0 { Task { await runCycle(userInitiated: true) } }
+            case .onClick: if pending > 0 { launch(userInitiated: true) }
             case .off: break
             }
         } else {

@@ -163,7 +163,11 @@ public struct QuickComposerModel: Equatable, Sendable {
 
     public init() {}
 
+    /// Show the composer. Re-summoning an already-visible composer is a
+    /// no-op (review-misc6: it used to clear the visible composer's
+    /// unsent text).
     public mutating func summon() {
+        guard !isVisible else { return }
         isVisible = true
         targetQuery = ""
         message = ""

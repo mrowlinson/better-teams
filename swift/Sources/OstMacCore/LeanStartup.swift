@@ -212,7 +212,13 @@ public enum MenuBarFormat {
         overrides: Set<String>,
         limit: Int = 8
     ) -> [MenuBarUnreadRow] {
-        let names = Dictionary(uniqueKeysWithValues: chats.map { ($0.chatId, $0.name) })
+        // External data: repeated chat ids keep the first name
+        // (deterministic — never a trapping initializer over the list).
+        var names: [String: String] = [:]
+        names.reserveCapacity(chats.count)
+        for c in chats {
+            if names[c.chatId] == nil { names[c.chatId] = c.name }
+        }
         var rows: [MenuBarUnreadRow] = []
         var ids = Set(counts.keys)
         ids.formUnion(overrides)

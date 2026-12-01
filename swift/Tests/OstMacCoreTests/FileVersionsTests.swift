@@ -77,6 +77,80 @@ final class FileVersionsTests: XCTestCase {
         XCTAssertEqual(store.restoredID, "2.0")
     }
 
+    // MARK: review-misc2 group 4 (account/drive/item/version keys,
+    // demo invalidation, reset state)
+
+    func testLateRestoreAfterFileSwitchDropped() async {
+        let gate = DispatchSemaphore(value: 0)
+        let landed = LockedBox(false)
+        let store = FileVersionsStore(
+            list: { _, item in
+                FileVersionsResponse(
+                    ok: true,
+                    versions: [FileVersion(id: item == "A" ? "v1" : "v2")])
+            },
+            restore: { _, _, ver in
+                gate.wait()
+                landed.mutate { $0 = true }
+                return FileVersionRestoreResponse(ok: true, version_id: ver)
+            })
+        store.open(driveID: "D", itemID: "A", filename: "a.pdf")
+        await TestWait.until(interval: 0.02) { store.state == .loaded }
+        store.restore(store.versions[0])
+        await TestWait.until(interval: 0.02) { !store.restoringIDs.isEmpty }
+        // Switch files: the pending restore belongs to A, not B.
+        store.open(driveID: "D", itemID: "B", filename: "b.pdf")
+        await TestWait.until(interval: 0.02) {
+            store.versions.map(\.id) == ["v2"]
+        }
+        gate.signal()
+        // The completion must have landed before asserting: the
+        // fetcher returning no longer implies it (open cleared the set).
+        await TestWait.until(interval: 0.02) { landed.value }
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertNil(store.restoredID, "A's late restore must not land on B")
+        XCTAssertEqual(store.versions.map(\.id), ["v2"])
+    }
+
+    func testShowDemoInvalidatesLiveRead() async {
+        let gate = DispatchSemaphore(value: 0)
+        let store = FileVersionsStore(
+            list: { _, _ in
+                gate.wait()
+                return FileVersionsResponse(
+                    ok: true, versions: [FileVersion(id: "live")])
+            })
+        store.open(driveID: "D", itemID: "A", filename: "a.pdf")
+        await TestWait.until(interval: 0.02) { store.state == .loading }
+        let demo = [FileVersion(id: "demo-1")]
+        store.showDemo(driveID: "D", itemID: "A", filename: "a.pdf", versions: demo)
+        XCTAssertEqual(store.versions.map(\.id), ["demo-1"])
+        gate.signal()
+        // The live completion must not overwrite the demo rows.
+        let flipped = await TestWait.until(ceiling: 3, interval: 0.02) {
+            store.versions.map(\.id) != ["demo-1"]
+        }
+        XCTAssertFalse(flipped)
+        XCTAssertEqual(store.state, .loaded)
+    }
+
+    func testOpenResetsInFlightActions() async {
+        let gate = DispatchSemaphore(value: 0)
+        let store = FileVersionsStore(
+            list: { _, _ in FileVersionsResponse(ok: true, versions: [FileVersion(id: "v1")]) },
+            restore: { _, _, ver in
+                gate.wait()
+                return FileVersionRestoreResponse(ok: true, version_id: ver)
+            })
+        store.open(driveID: "D", itemID: "A", filename: "a.pdf")
+        await TestWait.until(interval: 0.02) { store.state == .loaded }
+        store.restore(store.versions[0])
+        await TestWait.until(interval: 0.02) { !store.restoringIDs.isEmpty }
+        store.open(driveID: "D", itemID: "B", filename: "b.pdf")
+        XCTAssertTrue(store.restoringIDs.isEmpty, "open resets the previous file's actions")
+        gate.signal()
+    }
+
     /// Smoke F8: subtitle renders the stamp in chat-timestamp
     /// style, never raw ISO.
     func testSubtitleFormatsStampChatStyle() {

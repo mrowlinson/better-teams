@@ -907,10 +907,20 @@ public final class FrameHost {
     private func joinedTeams() async -> [TeamsJSTeamInfo] {
         if isDemo { return [] }
         if let c = joinedTeamsCache { return c }
-        let teams = await TeamsAppService.joinedTeams()
-        let list = teams.compactMap(TeamsJSTeamInfo.from)
-        if !teams.isEmpty { joinedTeamsCache = list }
-        return list
+        // Explicit profile: this window's account, never ambient. A
+        // failed read stays uncached (retried next call) and is logged
+        // as a failure; only a successful read — even an empty one —
+        // populates the cache.
+        do {
+            let teams = try await TeamsAppService.joinedTeams(profile: accountKey)
+            let list = teams.compactMap(TeamsJSTeamInfo.from)
+            joinedTeamsCache = list
+            return list
+        } catch {
+            Log.launch.error("joinedTeams: read failed for this window's account; answering none, will retry")
+            Log.launch.debug("joinedTeams: detail \(String(describing: error), privacy: .private)")
+            return []
+        }
     }
 
     /// SharePoint session sign-ins for native pages (APPNATIVE2).

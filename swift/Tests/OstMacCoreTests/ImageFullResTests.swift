@@ -40,6 +40,40 @@ final class ImageFullResTests: XCTestCase {
             "https://example.com/a.png")
     }
 
+    // MARK: - F6/row225: rewrites need host + route, never raw strings
+
+    func testFullResURLIgnoresViewsOutsideRoutes() {
+        // Query-embedded /views/ on an unknown host: untouched.
+        XCTAssertEqual(
+            ImageFullRes.fullResURL(for: "https://example.com/a?r=/views/x"),
+            "https://example.com/a?r=/views/x")
+        // Fragment-embedded /views/: untouched.
+        XCTAssertEqual(
+            ImageFullRes.fullResURL(for: "https://example.com/a#/views/x"),
+            "https://example.com/a#/views/x")
+        // AMS-shaped path on an unknown host: untouched.
+        XCTAssertEqual(
+            ImageFullRes.fullResURL(for: "https://example.com/v1/objects/0/views/imgt1"),
+            "https://example.com/v1/objects/0/views/imgt1")
+        // Suffix-spoofed host: untouched.
+        XCTAssertEqual(
+            ImageFullRes.fullResURL(
+                for: "https://notasm.skype.com.evil.com/v1/objects/0/views/imgt1"),
+            "https://notasm.skype.com.evil.com/v1/objects/0/views/imgt1")
+        // Unknown-host thumbnails tail: no collapse to /content.
+        XCTAssertEqual(
+            ImageFullRes.fullResURL(for: "https://evil.com/items/1/thumbnails/0/large/content"),
+            "https://evil.com/items/1/thumbnails/0/large/content")
+        // Empty item id: nil even on a known host.
+        XCTAssertNil(ImageFullRes.driveItemContentURL(
+            for: "https://graph.microsoft.com/v1.0/drives/b!x/items//thumbnails/0/large/content"))
+        // Uppercase known host still collapses, host case preserved.
+        XCTAssertEqual(
+            ImageFullRes.fullResURL(
+                for: "https://GRAPH.MICROSOFT.COM/v1.0/drives/b!x/items/01AB/thumbnails/0/large/content"),
+            "https://GRAPH.MICROSOFT.COM/v1.0/drives/b!x/items/01AB/content")
+    }
+
     // MARK: - IMGVIEW: every source kind maps thumb → original
 
     func testFullResURLPerSourceKind() {

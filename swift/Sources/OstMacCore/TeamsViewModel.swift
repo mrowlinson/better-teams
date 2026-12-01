@@ -366,6 +366,7 @@ public final class TeamsViewModel: ObservableObject {
     public func join(teamID: String) async {
         let id = teamID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !id.isEmpty else { return }
+        guard !joiningIDs.contains(id) else { return }
         joiningIDs.insert(id)
         let joiner = joiner
         do {
@@ -442,6 +443,7 @@ public final class TeamsViewModel: ObservableObject {
     public func createTeam(name: String, description: String?) async {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        guard !teamCreating else { return }
         teamCreateError = nil
         teamCreating = true
         let teamCreator = teamCreator
@@ -600,8 +602,11 @@ public final class TeamsViewModel: ObservableObject {
     public func permission(_ action: ChannelAction, teamID: String, channelID: String) -> ChannelPermission {
         let settings = memberSettings[teamID]
         let owner: Bool? = ownedTeamIDs.contains(teamID) ? true : (notOwnedTeamIDs.contains(teamID) ? false : nil)
+        let privateOrShared = teams.first(where: { $0.teamId == teamID })?.channels
+            .first(where: { $0.channelId == channelID })?.isPrivateOrShared ?? false
         return ChannelRights.evaluate(
-            action, isGeneral: isGeneral(teamID: teamID, channelID: channelID), isOwner: owner, settings: settings)
+            action, isGeneral: isGeneral(teamID: teamID, channelID: channelID), isOwner: owner, settings: settings,
+            isPrivateOrShared: privateOrShared)
     }
 
     // MARK: - Moderation + privacy (TEAMMOD)
@@ -653,6 +658,12 @@ public final class TeamsViewModel: ObservableObject {
         }
         guard !isGeneral(teamID: teamID, channelID: channelID) else {
             actionError = "The General channel's moderation can't be changed (Teams allows it only on standard channels)."
+            return false
+        }
+        let privateOrShared = teams.first(where: { $0.teamId == teamID })?.channels
+            .first(where: { $0.channelId == channelID })?.isPrivateOrShared ?? false
+        guard !privateOrShared else {
+            actionError = "Moderation can't be changed on private or shared channels (Teams allows it only on standard channels)."
             return false
         }
         let key = Self.moderationKey(teamID: teamID, channelID: channelID)
@@ -898,7 +909,7 @@ public final class TeamsViewModel: ObservableObject {
         let kept = fresh.map { t -> TeamItem in
             guard t.channels.isEmpty, let prev = old[t.teamId], !prev.channels.isEmpty else { return t }
             return TeamItem(teamId: t.teamId, name: t.name, channels: prev.channels,
-                               description: prev.description ?? t.description,
+                               description: t.description ?? prev.description,
                                isArchived: prev.isArchived ?? t.isArchived)
         }
         return ChannelRights.generalFirst(kept, primary: primaryIDs)
@@ -910,6 +921,10 @@ public final class TeamsViewModel: ObservableObject {
     /// it back where it was and sets `actionError`. Returns success.
     @discardableResult
     public func deleteChannel(teamID: String, channelID: String) async -> Bool {
+        guard !isGeneral(teamID: teamID, channelID: channelID) else {
+            actionError = "The General channel's moderation can't be changed (Teams allows it only on standard channels)."
+            return false
+        }
         guard let ti = teams.firstIndex(where: { $0.teamId == teamID }),
               teams[ti].channels.contains(where: { $0.channelId == channelID }) else { return false }
         let row = teams[ti]
@@ -1000,6 +1015,10 @@ public final class TeamsViewModel: ObservableObject {
     }
 
     private func setArchived(teamID: String, channelID: String, archived: Bool) async -> Bool {
+        guard !isGeneral(teamID: teamID, channelID: channelID) else {
+            actionError = "The General channel's moderation can't be changed (Teams allows it only on standard channels)."
+            return false
+        }
         guard let ti = teams.firstIndex(where: { $0.teamId == teamID }),
               let ci = teams[ti].channels.firstIndex(where: { $0.channelId == channelID })
         else { return false }

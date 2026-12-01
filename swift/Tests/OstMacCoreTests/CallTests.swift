@@ -4,6 +4,7 @@ import XCTest
 
 @testable import OstMacCore
 
+@MainActor
 final class CallTests: XCTestCase {
     func testCallInfoDecode() throws {
         let json = """

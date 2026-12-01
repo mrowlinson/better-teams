@@ -46,6 +46,49 @@ final class FakeRecapTransport: MeetingRecapTransport, @unchecked Sendable {
     }
 }
 
+/// review-misc2 group 4: sequenced sources answers (call #1 fails
+/// the artifacts read, #2 gates, #3+ answer immediately) for
+/// retry-dedupe tests.
+private final class SequencedSourcesTransport: MeetingRecapTransport, @unchecked Sendable {
+    private let lock = NSLock()
+    private var calls = 0
+    let gate = DispatchSemaphore(value: 0)
+    let first: MeetingRecapSources
+    let second: MeetingRecapSources
+    let third: MeetingRecapSources
+
+    init(first: MeetingRecapSources, second: MeetingRecapSources, third: MeetingRecapSources) {
+        self.first = first
+        self.second = second
+        self.third = third
+    }
+
+    func sourcesCallCount() -> Int {
+        lock.withLock { calls }
+    }
+
+    func sources(threadID: String) throws -> MeetingRecapSources {
+        lock.lock()
+        calls += 1
+        let n = calls
+        lock.unlock()
+        if n == 2 { gate.wait() }
+        return n == 1 ? first : (n == 2 ? second : third)
+    }
+
+    func recording(_ target: MeetingFileTarget) throws -> RecordingItem {
+        throw CoreCallError.failed("no recording")
+    }
+
+    func transcript(_ target: MeetingFileTarget) throws -> Data? {
+        Data(MeetingRecapTests.transcriptJSON.utf8)
+    }
+
+    func notesText(_ notes: MeetingNotesRef) throws -> String? { nil }
+
+    func intelligentRecap(threadID: String, fileURL: String?) throws -> MeetingAIRecap? { nil }
+}
+
 @MainActor
 final class MeetingRecapTests: XCTestCase {
     static let file = "https://contoso-my.sharepoint.com/personal/tom_becker_contoso_com/Documents/Recordings/Budget%20Review-20260901_100000-Meeting%20Recording.mp4"
@@ -85,6 +128,7 @@ final class MeetingRecapTests: XCTestCase {
      {"speakerDisplayName":"Tom Becker","startOffset":"01:00:00.0000000","endOffset":"01:00:02.0000000","text":"  "}
     ]}
     """
+
 
     func waitFor(_ cond: @escaping @MainActor () -> Bool, timeout: TimeInterval = 5) async -> Bool {
         // `timeout` is a hang ceiling only, raised to TestWait.hangCeiling.
@@ -466,6 +510,92 @@ final class MeetingRecapTests: XCTestCase {
         XCTAssertEqual(m.notes.value?.text, "Agenda")
         XCTAssertEqual(t.calls.filter { $0 == "recording" }.count, 1)
         XCTAssertEqual(t.calls.filter { $0 == "sources" }.count, 2)
+    }
+
+    // MARK: review-misc2 group 4 (per-part retry dedupe, cache-hit
+    // fallbacks, found-without-content)
+
+    func testRetryDedupesPerPart() async {
+        // S1 fails the artifacts read (routes retry to rereadSources);
+        // S2 and S3 name different transcript targets (drive items).
+        let s1 = MeetingRecapParse.merge(
+            MeetingRecapParse.sources(from: Array(Self.messages().prefix(1))),
+            artifacts: [], artifactsError: "HTTP 503 (meeting artifacts)")
+        let s2 = MeetingRecapParse.sources(from: Self.messages())
+        var other = Self.messages()
+        other[0] = .init(
+            id: other[0].id, messagetype: other[0].messagetype,
+            content: other[0].content.replacingOccurrences(of: "01ITEM", with: "01OTHER"),
+            composetime: other[0].composetime)
+        let s3 = MeetingRecapParse.sources(from: other)
+        let t = SequencedSourcesTransport(first: s1, second: s2, third: s3)
+        let m = MeetingRecapViewModel(
+            threadID: "19:meeting_abc@thread.v2", title: "Budget Review",
+            transport: t,
+            download: { _, _, _ in throw CoreCallError.failed("no") })
+        m.load()
+        _ = await waitFor { !m.isLoading }
+        XCTAssertTrue(m.recording.isFailed)
+        // First retry starts a gated sources read (#2); the second
+        // retry's read (#3, other target) lands first.
+        m.retry()
+        _ = await waitFor { t.sourcesCallCount() == 2 }
+        m.retry()
+        _ = await waitFor {
+            m.sources.value?.transcriptTarget?.item_id == "01OTHER"
+        }
+        t.gate.signal() // #2 lands late: stale, must stay dropped
+        let flipped = await TestWait.until(ceiling: 3, interval: 0.02) {
+            m.sources.value?.transcriptTarget?.item_id != "01OTHER"
+        }
+        XCTAssertFalse(flipped, "the first retry's late read must stay dropped")
+        XCTAssertEqual(m.sources.value?.transcriptTarget?.item_id, "01OTHER")
+    }
+
+    func testCacheHitAdoptsNewFallbacks() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("recap4-test-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let out = dir.appendingPathComponent("t.vtt").path
+        let download: MeetingRecapViewModel.FileDownload = { _, _, _ in
+            try TranscriptsDemo.sampleVTT.write(
+                toFile: out, atomically: true, encoding: .utf8)
+            return out
+        }
+        let t = FakeRecapTransport()
+        t.sourcesResult = .success(
+            MeetingRecapParse.sources(from: Array(Self.messages().prefix(1))))
+        let store = MeetingRecapStore(transport: t, download: download)
+        let m1 = store.model(threadID: "19:x", title: "T")
+        m1.load()
+        _ = await waitFor { !m1.isLoading }
+        XCTAssertNil(m1.fileTranscript)
+        XCTAssertEqual(m1.transcript, .absent(MeetingRecapCopy.noTranscript))
+        // The drive list lands after the open: the same cached model
+        // adopts the fallback and re-reads the absent part.
+        let tr = TranscriptItem(
+            id: "t-1", name: "T.vtt", size: 10, mime: nil, web_url: nil,
+            drive_id: "d", created: nil, modified: nil, source: "OneDrive")
+        let m2 = store.model(threadID: "19:x", title: "T", fileTranscript: tr)
+        XCTAssertTrue(m1 === m2, "one model per meeting")
+        XCTAssertEqual(m2.fileTranscript?.id, "t-1")
+        _ = await waitFor { m2.transcript.value?.count == 4 }
+        XCTAssertEqual(m2.transcript.value?.count, 4)
+    }
+
+    func testTranscriptFoundWithoutContentIsAnErrorNeverAbsence() async {
+        let t = FakeRecapTransport()
+        t.sourcesResult = .success(MeetingRecapParse.sources(from: Self.messages()))
+        // The core answered found:true with no content (protocol
+        // error): a failure, never proof of "no transcript".
+        t.transcriptResult = .failure(
+            CoreCallError.failed("transcript: found without content"))
+        let m = model(t)
+        m.load()
+        _ = await waitFor { !m.isLoading }
+        XCTAssertTrue(m.transcript.isFailed)
+        XCTAssertNotEqual(m.transcript, .absent(MeetingRecapCopy.noTranscript))
     }
 
     func testLoopNotesHTMLBecomesReadOnlyText() {

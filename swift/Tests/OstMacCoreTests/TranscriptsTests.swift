@@ -384,6 +384,40 @@ final class TranscriptsTests: XCTestCase {
         XCTAssertEqual(m.cues.count, 4)
     }
 
+    // review-misc2 group 3: content and search own their
+    // generations — neither strands nor invalidates the other.
+    func testSearchDoesNotStrandContent() async throws {
+        let gate = DispatchSemaphore(value: 0)
+        let m = Self.model(
+            list: {
+                TranscriptsResponse(ok: true, transcripts: [
+                    TranscriptItem(id: "a", name: "a.vtt", drive_id: "d"),
+                ])
+            },
+            search: { _ in
+                TranscriptsSearchResponse(ok: true, query: "a", transcripts: [
+                    TranscriptItem(id: "a", name: "a.vtt", drive_id: "d"),
+                ])
+            },
+            download: { _, _, dest in
+                gate.wait()
+                try TranscriptsDemo.sampleVTT.write(
+                    toFile: dest, atomically: true, encoding: .utf8)
+                return dest
+            })
+        await m.load()
+        m.select(m.items[0])
+        let loading = await TestWait.until(ceiling: 5) { m.content == .loading }
+        XCTAssertTrue(loading)
+        await m.search(query: "a")
+        XCTAssertFalse(m.isSearching)
+        XCTAssertTrue(m.isSearchResults)
+        gate.signal()
+        let loaded = await TestWait.until(ceiling: 5) { m.content == .loaded }
+        XCTAssertTrue(loaded)
+        XCTAssertEqual(m.cues.count, 4)
+    }
+
     func testSelectAndShowFirst() async throws {
         let m = Self.model(
             list: {

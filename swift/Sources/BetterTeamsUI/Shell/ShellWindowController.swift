@@ -701,7 +701,7 @@ public final class ShellWindowController: NSWindowController, NSWindowDelegate, 
             bringForward()
             SettingsWindowController.shared.show(pane: "notifications")
         } else if arg.hasPrefix("account:") {
-            app.switchAccount(to: String(arg.dropFirst(8)))
+            Task { await app.switchAccount(to: String(arg.dropFirst(8))) }
         } else if arg.hasPrefix("window:") {
             AccountWindowController.show(model, accountID: String(arg.dropFirst(7)))
         } else if arg == "signOut" {

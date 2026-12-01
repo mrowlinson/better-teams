@@ -27,6 +27,7 @@ struct ChatsPane: View {
     @State private var combo = QuickComposerController.combo()
     @State private var gifKey = ""
     @State private var gifSaved = false
+    @State private var gifSaveError: String?
 
     @MainActor
     static func make(_ m: WindowModel?) -> AnyView {
@@ -206,9 +207,15 @@ struct ChatsPane: View {
                 } else {
                     SecureField("Klipy API key", text: $gifKey)
                     Button("Save Key") {
-                        KlipyClient.saveKey(gifKey)
-                        gifKey = ""
-                        gifSaved = true
+                        do {
+                            try KlipyClient.saveKey(gifKey)
+                            gifKey = ""
+                            gifSaved = true
+                            gifSaveError = nil
+                        } catch {
+                            gifSaved = false
+                            gifSaveError = "Couldn't save the key: \(error)"
+                        }
                     }
                     .disabled(gifKey.isEmpty)
                 }
@@ -217,6 +224,7 @@ struct ChatsPane: View {
                            text: "GIF search needs a Klipy key, kept in your Keychain.")
             } footer: {
                 if gifSaved { Text("Key saved.").font(.caption).foregroundStyle(.secondary) }
+                if let gifSaveError { Text(gifSaveError).font(.caption).foregroundStyle(.secondary) }
             }
             }
             .formStyle(.grouped)

@@ -259,6 +259,23 @@ final class FfiLaterB4Tests: XCTestCase {
         XCTAssertNil(t.teams[0].channels[0].webUrl)
     }
 
+    // review-misc2 group 1: the hosted read names its profile; the
+    // ambient active profile must not decide whose slots are used.
+    func testTeamsUsesExplicitProfile() throws {
+        signIn(profile: "p1")
+        http.routes[Self.graph + "/me/joinedTeams"] = (200, #"{"value":[]}"#)
+        let t = try CoreReads.teams(profile: "p1", ctx: ctx())
+        XCTAssertTrue(t.ok)
+        XCTAssertTrue(t.teams.isEmpty)
+        XCTAssertFalse(http.calls.isEmpty)
+        XCTAssertTrue(
+            http.calls.allSatisfy {
+                $0.headers["Authorization"] == "Bearer FIXTURE-GRAPH"
+            },
+            "every request bears p1's token"
+        )
+    }
+
     func testChannelDetailShape() throws {
         signIn()
         http.routes[Self.graph + "/me/joinedTeams"] = (200, #"{"value":[{"id":"team-1","displayName":"Engineering"}]}"#)

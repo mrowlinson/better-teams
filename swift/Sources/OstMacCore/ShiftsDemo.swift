@@ -97,14 +97,16 @@ public final class ShiftsDemoSession: @unchecked Sendable {
                            start: ShiftsDemo.stamp(10, 0), end: ShiftsDemo.stamp(12, 0),
                            message: "Long weekend"),
     ]
-    /// Draft shifts created this session (land in the week grid).
-    public var extraShifts: [ShiftItem] = []
-    /// Draft time-off created this session.
-    public var extraTimeOff: [TimeOffItem] = []
-    /// Shift overlay by id (updated draft, or nil = deleted).
-    public var shiftOverlay: [String: ShiftItem?] = [:]
-    /// Time-off overlay by id (nil = deleted).
-    public var timeOffOverlay: [String: TimeOffItem?] = [:]
+    /// Draft shifts created this session, keyed by team (review-misc6:
+    /// one session serves every demo team — unkeyed drafts bled across
+    /// teams). Land in that team's week grid.
+    public var extraShifts: [String: [ShiftItem]] = [:]
+    /// Draft time-off created this session, keyed by team (same bleed).
+    public var extraTimeOff: [String: [TimeOffItem]] = [:]
+    /// Shift overlay by team, then id (updated draft, or nil = deleted).
+    public var shiftOverlay: [String: [String: ShiftItem?]] = [:]
+    /// Time-off overlay by team, then id (nil = deleted).
+    public var timeOffOverlay: [String: [String: TimeOffItem?]] = [:]
     /// Share stamps drafts shared (demo publish).
     public var shared = false
 
@@ -115,14 +117,16 @@ public final class ShiftsDemoSession: @unchecked Sendable {
     public func response(teamID: String) -> ShiftWeekResponse {
         lock.lock(); defer { lock.unlock() }
         let base = ShiftsDemo.response(teamID: teamID)
+        let overlay = shiftOverlay[teamID] ?? [:]
         let shifts = base.shifts.compactMap { s -> ShiftItem? in
-            guard let over = shiftOverlay[s.id] else { return self.applyShared(s) }
+            guard let over = overlay[s.id] else { return self.applyShared(s) }
             return over.map { self.applyShared($0) }
-        } + extraShifts.map { applyShared($0) }
+        } + (extraShifts[teamID] ?? []).map { applyShared($0) }
+        let timeOverlay = timeOffOverlay[teamID] ?? [:]
         let offs = base.timesOff.compactMap { t -> TimeOffItem? in
-            guard let over = timeOffOverlay[t.id] else { return self.applyShared(t) }
+            guard let over = timeOverlay[t.id] else { return self.applyShared(t) }
             return over.map { self.applyShared($0) }
-        } + extraTimeOff.map { applyShared($0) }
+        } + (extraTimeOff[teamID] ?? []).map { applyShared($0) }
         return ShiftWeekResponse(ok: true, team_id: teamID, schedule: base.schedule,
                                  shifts: shifts, timesOff: offs, reasons: base.reasons)
     }

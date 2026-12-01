@@ -57,14 +57,15 @@ public enum CatchUpPeriod: String, CaseIterable, Identifiable, Sendable, Codable
 }
 
 public enum CatchUpBound {
-    /// Messages stamped at or after the period's cutoff, in input order.
+    /// Messages stamped inside `[cutoff, now]`, in input order.
     /// Unparseable stamps are dropped: an age that can't be read can't
-    /// be proven to be inside the period.
+    /// be proven to be inside the period. Future stamps never pass: a
+    /// message dated tomorrow must not enter today's summary.
     public static func messages(_ messages: [ChatMessage], period: CatchUpPeriod, now: Date) -> [ChatMessage] {
         let cutoff = period.cutoff(now: now)
         return messages.filter { m in
             guard let d = TeamsTime.parseISO(m.timestamp.trimmingCharacters(in: .whitespaces)) else { return false }
-            return d >= cutoff
+            return d >= cutoff && d <= now
         }
     }
 

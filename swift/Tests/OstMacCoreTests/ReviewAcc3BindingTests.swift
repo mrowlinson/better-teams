@@ -37,6 +37,7 @@ final class ReviewAcc3BindingTests: XCTestCase {
     }
 
     /// The binding matrix: only the live slot's own id acts.
+    @MainActor
     func testBindingMatchesLiveSlotOnly() {
         XCTAssertTrue(CallStore.bindingMatches(
             call: call("c1"), phase: .inviting, expectedID: "c1"))

@@ -420,7 +420,14 @@ public final class ActivityStore: ObservableObject {
             in: .whitespacesAndNewlines).isEmpty else { return }
         let own = (ownName ?? "").trimmingCharacters(
             in: .whitespacesAndNewlines)
-        let byID = Dictionary(uniqueKeysWithValues: messages.map { ($0.id, $0) })
+        // External data: repeated ids keep the first occurrence
+        // (deterministic conflict policy — never a trapping
+        // initializer over server rows).
+        var byID: [String: ChatMessage] = [:]
+        byID.reserveCapacity(messages.count)
+        for m in messages {
+            if byID[m.id] == nil { byID[m.id] = m }
+        }
         for message in messages {
             if message.mentionsOwner(ownName: ownName),
                !Self.isOwnHistoryMessage(message, ownName: own)
@@ -430,7 +437,7 @@ public final class ActivityStore: ObservableObject {
                     messageID: message.id, actor: message.sender,
                     chatName: chatName,
                     snippet: Self.historySnippet(message),
-                    at: Self.stamp(Date())))
+                    at: Self.historyStamp(message)))
                 continue
             }
             if let parentID = message.reply_to,
@@ -442,7 +449,7 @@ public final class ActivityStore: ObservableObject {
                     kind: .reply, chatID: chatID, messageID: message.id,
                     actor: message.sender, chatName: chatName,
                     snippet: Self.historySnippet(message),
-                    at: Self.stamp(Date())))
+                    at: Self.historyStamp(message)))
             }
         }
     }
@@ -636,8 +643,20 @@ public final class ActivityStore: ObservableObject {
         text.count > limit ? String(text.prefix(limit)) + "…" : text
     }
 
+    /// Feed stamp for a date. Pre-epoch (or absurdly far-future)
+    /// dates clamp instead of trapping `UInt64(...)`: server data is
+    /// external, and a trap would take the whole feed down.
     private static func stamp(_ date: Date) -> UInt64 {
-        UInt64(date.timeIntervalSince1970)
+        let interval = date.timeIntervalSince1970
+        guard interval >= 0, interval < Double(UInt64.max) else { return 0 }
+        return UInt64(interval)
+    }
+
+    /// Feed stamp for a history message's own time (never "now"):
+    /// unparseable timestamps fall back to now, like before.
+    private static func historyStamp(_ message: ChatMessage) -> UInt64 {
+        if let d = ChatListFormat.parse(message.timestamp) { return stamp(d) }
+        return stamp(Date())
     }
 
     private func insert(_ item: ActivityItem) {
@@ -646,7 +665,12 @@ public final class ActivityStore: ObservableObject {
 
     private func insertUnlessKnown(_ item: ActivityItem) {
         guard !items.contains(where: { $0.id == item.id }) else { return }
-        items.insert(item, at: 0)
+        // Newest first by stamp (stable: equal stamps keep arrival
+        // recency), so the truncation below always evicts the oldest
+        // rows — a history backfill of old rows can never push out
+        // newer ones.
+        let i = items.firstIndex { $0.at <= item.at } ?? items.count
+        items.insert(item, at: i)
         if items.count > Self.maxItems {
             items = Array(items.prefix(Self.maxItems))
         }

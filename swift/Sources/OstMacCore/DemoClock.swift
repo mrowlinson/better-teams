@@ -7,8 +7,15 @@
 import Foundation
 
 public enum DemoClock {
+    private static let clockLock = NSLock()
+    private static var _pinned: Date?
+
     /// Set once at launch (evidence only), before demo data is built.
-    public nonisolated(unsafe) private(set) static var pinned: Date?
+    /// NSLock-guarded (was nonisolated(unsafe), unsynchronized).
+    public private(set) static var pinned: Date? {
+        get { clockLock.withLock { _pinned } }
+        set { clockLock.withLock { _pinned = newValue } }
+    }
 
     /// The demo "now": the pinned evidence moment, else the wall clock.
     public static var now: Date { pinned ?? Date() }

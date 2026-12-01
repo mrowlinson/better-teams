@@ -31,6 +31,9 @@ public final class ChatFilterPager: ObservableObject {
     public let target: Int
     private let clock: any Clock<Duration>
     private var run = 0
+    /// Deadline sleeper for the current run: cancelled on every
+    /// restart/cancel/finish so a superseded run leaks no sleeper.
+    private var deadlineTask: Task<Void, Never>?
 
     public init(maxPages: Int = 2, timeout: Duration = .seconds(10), target: Int = 20,
                 clock: any Clock<Duration> = ContinuousClock()) {
@@ -46,6 +49,8 @@ public final class ChatFilterPager: ObservableObject {
         run += 1
         let current = run
         pagesFetched = 0
+        deadlineTask?.cancel()
+        deadlineTask = nil
         guard list.hasMore, matches() < target, maxPages > 0 else {
             phase = .finished
             return
@@ -53,7 +58,7 @@ public final class ChatFilterPager: ObservableObject {
         phase = .searching
         let clock = clock
         let timeout = timeout
-        Task { [weak self] in
+        deadlineTask = Task { [weak self] in
             try? await Self.sleep(clock, timeout)
             self?.finish(current)
         }
@@ -63,9 +68,12 @@ public final class ChatFilterPager: ObservableObject {
             {
                 let before = list.loadedPages
                 await list.loadMore()
-                // Failed, superseded (reload/account switch), or another
-                // fetch already in flight: stop rather than spin.
-                guard list.loadedPages > before, self.run == current else { break }
+                // Failed, superseded (reload/account switch), timed out
+                // mid-page, or another fetch in flight: stop, and never
+                // count a page that landed after the run went terminal.
+                guard list.loadedPages > before, self.run == current,
+                      self.phase == .searching
+                else { break }
                 self.pagesFetched += 1
             }
             self?.finish(current)
@@ -76,6 +84,8 @@ public final class ChatFilterPager: ObservableObject {
     /// flight lands in the list but no longer drives this pager.
     public func cancel() {
         run += 1
+        deadlineTask?.cancel()
+        deadlineTask = nil
         pagesFetched = 0
         phase = .idle
     }
@@ -83,6 +93,8 @@ public final class ChatFilterPager: ObservableObject {
     private func finish(_ which: Int) {
         guard which == run, phase == .searching else { return }
         phase = .finished
+        deadlineTask?.cancel()
+        deadlineTask = nil
     }
 
     private nonisolated static func sleep<C: Clock>(_ clock: C, _ d: Duration) async throws

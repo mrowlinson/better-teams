@@ -66,6 +66,9 @@ extension RustCore {
 
     /// Add people (UPN / AAD id) to one group chat. Blocking FFI. A
     /// per-person failure comes back in `results`, not as a throw.
+    /// Every requested user gets an outcome: refs the core omits come
+    /// back as failures (`ok:false, error:"unknown"`), never a silent
+    /// empty list (a false success for the caller).
     public static func addChatMembers(chatID: String, users: [String], history: ChatHistoryShare) throws -> [ChatMemberAddResult] {
         let json = String(decoding: try JSONEncoder().encode(users), as: UTF8.self)
         let data: Data = try chatID.withCString { c in
@@ -79,12 +82,29 @@ extension RustCore {
                 }
             }
         }
-        if let resp = try? JSONDecoder().decode(ChatMembersAddResponse.self, from: data),
-           let results = resp.results {
-            return results
+        // decodeOrThrow enforces the envelope: {ok:false} (blank chat,
+        // bad users_json, bad history mode) throws instead of decoding
+        // into all-optional payloads as success. Reconcile only real
+        // answers: omitted refs fail loudly as unknown, never silent [].
+        let resp = try decodeOrThrow(ChatMembersAddResponse.self, from: data)
+        return reconcileAddResults(resp.results, for: users)
+    }
+
+    /// Every requested ref gets an outcome: refs with no entry in the
+    /// core's results fail loudly (`ok:false, error:"unknown"`) so the
+    /// caller retries them instead of reading a partial answer as a
+    /// full success. Matching is case-insensitive (AAD ids, UPNs and
+    /// emails all compare case-insensitively).
+    static func reconcileAddResults(_ results: [ChatMemberAddResult]?, for users: [String]) -> [ChatMemberAddResult] {
+        let base = results ?? []
+        guard !base.isEmpty else {
+            return users.map { ChatMemberAddResult(user: $0, ok: false, error: "unknown") }
         }
-        _ = try decodeOrThrow(ChatMembersAddResponse.self, from: data)
-        return []
+        var out = base
+        for u in users where !base.contains(where: { $0.user.caseInsensitiveCompare(u) == .orderedSame }) {
+            out.append(ChatMemberAddResult(user: u, ok: false, error: "unknown"))
+        }
+        return out
     }
 
     /// Remove one other person (MRI / UPN / AAD id) from a group chat.
@@ -213,7 +233,10 @@ extension ChatListViewModel {
     @discardableResult
     public func addPeople(chatID: String, people: [TeamMember], history: ChatHistoryShare,
                           roster: ChatRosterStore?) async -> [String] {
-        guard ChatManageRule.canManage(chat(id: chatID)) else { return [] }
+        guard ChatManageRule.canManage(chat(id: chatID)) else {
+            manageError = "Couldn't add people: this chat can't be managed."
+            return []
+        }
         let refs = GroupChat.userRefs(for: people)
         guard !refs.isEmpty else { return [] }
         let service = manage
@@ -225,9 +248,23 @@ extension ChatListViewModel {
             manageError = "Couldn't add people: \(Self.message(for: error))"
             return refs
         }
-        let failed = results.filter { !$0.ok }.map(\.user)
+        // Reconcile against the requested set: a ref the service did
+        // not answer for failed (unknown) — it did not succeed.
+        var failed: [String] = []
+        var unknown = 0
+        for ref in refs {
+            guard let hit = results.first(where: { $0.user.caseInsensitiveCompare(ref) == .orderedSame }) else {
+                failed.append(ref)
+                unknown += 1
+                continue
+            }
+            if !hit.ok { failed.append(ref) }
+        }
         if !failed.isEmpty {
             manageError = "Couldn't add \(failed.count == 1 ? "1 person" : "\(failed.count) people") to the chat."
+            if unknown > 0 {
+                manageError = (manageError ?? "") + " \(unknown == 1 ? "One person" : "\(unknown) people") had no result."
+            }
         }
         if service.isDemo {
             let added = people.filter { p in GroupChat.userRefs(for: [p]).allSatisfy { !failed.contains($0) } }

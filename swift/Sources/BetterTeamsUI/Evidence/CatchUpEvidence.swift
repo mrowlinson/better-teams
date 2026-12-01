@@ -69,7 +69,8 @@ enum CatchUpEvidence {
                     // summary cache and keeps the old text on screen.
                     await app.catchUp.summarize(messages: m.graph.conv.messages + [arrival], chatID: id,
                                                 period: app.catchUpDigest.period,
-                                                filter: app.catchUpDigest.filterContext(chatID: id))
+                                                filter: app.catchUpDigest.filterContext(chatID: id),
+                                                accountID: m.graph.conv.accountID)
                 default:
                     CatchUpRunner.run(m, chatID: id)
                 }

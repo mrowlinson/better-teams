@@ -177,15 +177,36 @@ public final class ChatRosterStore: ObservableObject {
         }
     }
 
-    /// GAPL2 demo: people added in memory (no refetch). Present MRIs stay.
+    /// GAPL2 demo: people added in memory (no refetch). Members upsert
+    /// by MRI (else user id): a re-add replaces the row instead of
+    /// duplicating it. Bumps the generation so a stale in-flight load
+    /// cannot clobber the add.
     public func applyAdded(_ added: [ChatMember]) {
-        let known = Set(members.map { $0.mri.lowercased() })
-        members = Self.sorted(members + added.filter { !known.contains($0.mri.lowercased()) })
+        generation += 1
+        for a in added {
+            if let i = members.firstIndex(where: { Self.sameMember($0, a) }) {
+                members[i] = a
+            } else {
+                members.append(a)
+            }
+        }
+        members = Self.sorted(members)
         onMembersUpdated?()
     }
 
-    /// GAPL2 demo: one person removed in memory.
+    /// Same roster identity: MRI match, else user-id match (blank ids
+    /// never match — two id-less rows are still two rows).
+    static func sameMember(_ a: ChatMember, _ b: ChatMember) -> Bool {
+        if !a.mri.isEmpty, a.mri.caseInsensitiveCompare(b.mri) == .orderedSame { return true }
+        let x = a.userId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let y = b.userId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return !x.isEmpty && x.caseInsensitiveCompare(y) == .orderedSame
+    }
+
+    /// GAPL2 demo: one person removed in memory. Bumps the generation
+    /// so a stale in-flight load cannot resurrect the row.
     public func applyRemoved(mri: String) {
+        generation += 1
         members.removeAll { $0.mri.caseInsensitiveCompare(mri) == .orderedSame }
         onMembersUpdated?()
     }
@@ -239,6 +260,11 @@ public final class ChatRosterStore: ObservableObject {
     /// one Graph call per member for small groups; big groups refresh
     /// the first `presenceCap` ids.
     public func refreshMemberPresence(into presence: PresenceStore) async {
+        // Demo never touches the network: canned presence, any size.
+        if demo {
+            await refreshPresence(into: presence)
+            return
+        }
         if members.count <= Self.presenceCap {
             await refreshPresence(into: presence)
         } else {
@@ -262,9 +288,23 @@ public enum DemoChatRoster {
                    email: "ava@example.com"),
     ]
 
+    /// Demo 1:1 chat → its mate, keyed by the real chat id
+    /// (review-misc6: non-Ava 1:1s listed only Me).
+    static let mates: [String: ChatMember] = [
+        DemoData.tomID: ChatMember(
+            mri: "8:orgid:demo-u-tom", userId: "demo-u-tom", displayName: "Tom Becker",
+            email: "tom@example.com"),
+        DemoData.meganID: ChatMember(
+            mri: "8:orgid:demo-u-megan", userId: "demo-u-megan", displayName: "Megan Harper",
+            email: "megan@example.com"),
+    ]
+
     public static func members(for chatID: String) -> [ChatMember] {
         if chatID == DemoData.avaID {
             return ChatRosterStore.sorted([me, cast[2]])
+        }
+        if let mate = mates[chatID] {
+            return ChatRosterStore.sorted([me, mate])
         }
         if let chat = DemoData.chats.first(where: { $0.chatId == chatID }), !chat.is_group {
             return ChatRosterStore.sorted([me])

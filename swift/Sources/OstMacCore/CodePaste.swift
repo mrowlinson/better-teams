@@ -60,12 +60,17 @@ public enum CodePaste {
     }
 
     /// Live flavors → paste text. Tests inject flavors into `resolve`
-    /// instead; this is the only live-pasteboard read.
+    /// instead; this is the only live-pasteboard read. Plain text is
+    /// read first and styled flavors ONLY when no `.string` exists
+    /// (review-misc6: was eager — RTF/HTML reads even with plain text
+    /// available, same result, wasted work and wider failure surface).
     public static func resolvedPaste(from pb: NSPasteboard = .general) -> String? {
-        resolve(
-            string: pb.string(forType: .string),
-            rtf: pb.data(forType: .rtf),
-            html: pb.string(forType: .html))
+        if let string = pb.string(forType: .string) { return normalize(string) }
+        if let rtf = pb.data(forType: .rtf), let converted = plainFromRTF(rtf) {
+            return normalize(converted)
+        }
+        if let html = pb.string(forType: .html) { return normalize(plainFromHTML(html)) }
+        return nil
     }
 
     /// True when stock paste would insert nothing useful but a styled

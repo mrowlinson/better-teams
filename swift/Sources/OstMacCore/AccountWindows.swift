@@ -141,6 +141,44 @@ public final class AccountWindowGraph: ObservableObject {
     }
 }
 
+/// Flip-flop runner: one blocking core op under an inactive account's
+/// profile. Pauses the live feed first (no trouter poll may START
+/// mid-flip — a wrong-profile poll would misattribute events), then
+/// gated flip → op → flip-back → resume, all inside ONE gate claim
+/// (review-acc1 A3: the restart runs in the gate's afterRestore slot,
+/// before the claim releases, so a second window's flip cannot slip
+/// in between; a shutdown halt or an unverified flip-back keeps the
+/// feed stopped). Skips the pause entirely when the feed is already
+/// stopped (signed out). `onResumed` closes the gap (refetch open
+/// chat + list). Internal so lane tests can drive it with a fake feed.
+struct AccountWindowRunner: AccountCoreRunner {
+    let gate: AccountProfileGate
+    let feed: RealtimeFeed
+    let halted: SendableFlag
+    let flip: @Sendable (String) throws -> ProfileResponse
+    let onResumed: @Sendable () -> Void
+
+    func run<T>(_ op: () throws -> T, accountID: String?) throws -> T {
+        // wasLive is sampled outside the claim (the stop must precede
+        // the flip); the restart below rechecks that the feed is still
+        // stopped, so a stale sample can only skip a restart another
+        // window's afterRestore already performed — never start one
+        // early or miss one owed.
+        let wasLive = feed.currentState != .stopped
+        if wasLive { feed.stop() }
+        return try gate.run(
+            under: accountID, op,
+            flip: flip) {
+                if wasLive, !halted.isSet,
+                   feed.currentState == .stopped
+                {
+                    feed.start()
+                    onResumed()
+                }
+            }
+    }
+}
+
 /// Open account windows + cached graphs. One window per account (re-open
 /// refocuses — the caller skips `openWindow` when `open` returns false).
 @MainActor
@@ -151,6 +189,13 @@ public final class AccountWindowRegistry: ObservableObject {
     /// @Published): resolved during window-body eval, must not
     /// republish mid-render.
     public private(set) var graphs: [String: AccountWindowGraph] = [:]
+    /// F4: closed-account order (front = oldest closed). Past
+    /// `maxCachedGraphs` the stalest closed graph is evicted; open
+    /// windows are never evicted, and graphs holding an undo-delete
+    /// draft are exempt (unsent user content outranks the cap).
+    private var closedOrder: [String] = []
+    /// F4: most cached graphs (open + closed).
+    public static let maxCachedGraphs = 10
 
     public init() {}
 
@@ -170,8 +215,10 @@ public final class AccountWindowRegistry: ObservableObject {
         let id = Self.canonical(accountID)
         guard !id.isEmpty else { return false }
         if graphs[id] == nil { graphs[id] = make() }
+        closedOrder.removeAll { $0 == id }
         guard !openIDs.contains(id) else { return false }
         openIDs.insert(id)
+        evictIfNeeded()
         return true
     }
 
@@ -191,7 +238,16 @@ public final class AccountWindowRegistry: ObservableObject {
     /// unread into the background roll-up first — see
     /// AppState.closeAccountWindow.)
     public func close(accountID: String) {
-        openIDs.remove(Self.canonical(accountID))
+        let id = Self.canonical(accountID)
+        openIDs.remove(id)
+        guard graphs[id] != nil else { return }
+        // F4: spill the graph's queued disk writes first (the closed
+        // graph must be restorable from disk if it is later evicted).
+        graphs[id]?.conv.historyCache?.flush()
+        graphs[id]?.chats.snapshots?.flush()
+        closedOrder.removeAll { $0 == id }
+        closedOrder.append(id)
+        evictIfNeeded()
     }
 
     /// Remove-account: evict the cached graph (visible + cached gone;
@@ -200,7 +256,24 @@ public final class AccountWindowRegistry: ObservableObject {
         let id = Self.canonical(accountID)
         openIDs.remove(id)
         graphs.removeValue(forKey: id)
+        closedOrder.removeAll { $0 == id }
     }
+
+    /// F4: evict stalest closed graphs past the cap. Open windows and
+    /// draft-holding graphs are exempt; when everything cached is
+    /// exempt the cap stays soft.
+    private func evictIfNeeded() {
+        while graphs.count > Self.maxCachedGraphs {
+            guard let victim = closedOrder.first(where: {
+                !openIDs.contains($0) && graphs[$0]?.conv.deletedDraft == nil
+            }) else { break }
+            graphs.removeValue(forKey: victim)
+            closedOrder.removeAll { $0 == victim }
+        }
+    }
+
+    /// F4: cached graph count (tests).
+    func graphCount() -> Int { graphs.count }
 
     /// Feed fan-out: route to the owning account's window graph.
     /// `activeID` resolves nil-stamped (live) events. True when a

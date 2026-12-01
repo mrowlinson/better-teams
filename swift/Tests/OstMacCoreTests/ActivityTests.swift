@@ -182,6 +182,79 @@ final class ActivityTests: XCTestCase {
         XCTAssertTrue(s.visibleItems.isEmpty)
     }
 
+    // MARK: review-misc2 group 5 (ingestion: dupes, real times,
+    // sort-before-truncate, pre-epoch)
+
+    private func historyMention(
+        id: String, timestamp: String, sender: String = "Doe, Jane"
+    ) -> ChatMessage {
+        ChatMessage(
+            id: id, sender: sender, timestamp: timestamp, content: "hi",
+            raw: "<at>Smith, Alex</at> hi")
+    }
+
+    func testNoteHistoryDuplicateIDsDoNotTrap() {
+        let s = store()
+        s.noteHistory(
+            chatID: "19:c@thread.v2",
+            messages: [
+                historyMention(id: "m1", timestamp: "2026-09-25T12:00:00Z"),
+                historyMention(id: "m1", timestamp: "2026-09-25T12:01:00Z"),
+            ],
+            ownName: "Smith, Alex", chatName: "General")
+        // No trap; the repeat ingests once (first occurrence wins).
+        XCTAssertEqual(s.visibleItems.count, 1)
+        XCTAssertEqual(s.visibleItems[0].kind, .mention)
+        XCTAssertEqual(s.visibleItems[0].messageID, "m1")
+    }
+
+    func testNoteHistoryUsesMessageTime() {
+        let s = store()
+        s.noteHistory(
+            chatID: "19:c@thread.v2",
+            messages: [historyMention(
+                id: "m1", timestamp: "2026-09-25T12:00:00Z")],
+            ownName: "Smith, Alex", chatName: "General")
+        let expected = UInt64(
+            ChatListFormat.parse("2026-09-25T12:00:00Z")!
+                .timeIntervalSince1970)
+        XCTAssertEqual(s.visibleItems.count, 1)
+        XCTAssertEqual(s.visibleItems[0].at, expected)
+    }
+
+    func testNoteHistorySortsBeforeTruncating() {
+        let fmt = ISO8601DateFormatter()
+        fmt.formatOptions = [.withInternetDateTime]
+        let base = fmt.date(from: "2026-09-25T12:00:00Z")!
+        // Newest-first input: without a sort-then-truncate the newest
+        // rows would be the ones evicted.
+        let messages = (0..<201).map { i in
+            historyMention(
+                id: "m\(i)",
+                timestamp: fmt.string(
+                    from: base.addingTimeInterval(Double(i) * 60)))
+        }.reversed()
+        let s = store()
+        s.noteHistory(
+            chatID: "19:c@thread.v2", messages: Array(messages),
+            ownName: "Smith, Alex", chatName: "General")
+        XCTAssertEqual(s.storedCount, 200)
+        XCTAssertEqual(s.visibleItems[0].messageID, "m200")
+        XCTAssertTrue(s.visibleItems.contains { $0.messageID == "m200" })
+        XCTAssertFalse(s.visibleItems.contains { $0.messageID == "m0" })
+    }
+
+    func testNoteHistoryClampsPreEpoch() {
+        let s = store()
+        s.noteHistory(
+            chatID: "19:c@thread.v2",
+            messages: [historyMention(
+                id: "m1", timestamp: "1960-01-01T00:00:00Z")],
+            ownName: "Smith, Alex", chatName: "General")
+        XCTAssertEqual(s.visibleItems.count, 1)
+        XCTAssertEqual(s.visibleItems[0].at, 0)
+    }
+
     func testQuoteMinerParityWithHistoryReplyTo() {
         let raw = #"<quote author="Smith, Alex" guid="p1">orig</quote><p>x</p>"#
         XCTAssertEqual(ActivityStore.quoteParentGuid(raw: raw), "p1")

@@ -4,6 +4,7 @@ import XCTest
 
 @testable import OstMacCore
 
+@MainActor
 final class TestCallSettingsTests: XCTestCase {
     func testSignedOutDisablesPlace() {
         let s = TestCallSettings.describe(signedIn: false, busy: false, call: nil)

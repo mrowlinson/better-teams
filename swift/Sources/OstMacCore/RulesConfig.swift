@@ -38,6 +38,11 @@ public struct EffectiveRules: Sendable, Equatable {
     public var notifyTypes: [String]
     public var allowKeywords: [String]
     public var blockKeywords: [String]
+    /// Precompiled forms of the keyword gates (built once in
+    /// resolve(); the filter reads these, never recompiles per
+    /// message). Derived from the sources above.
+    public var allowMatcher: KeywordMatcher
+    public var blockMatcher: KeywordMatcher
     public var muted: Bool
     /// OstMac per-chat mutes (chat ids). Pass-through from the stored
     /// config (not rule-owned): the filter skips these chats entirely.
@@ -62,6 +67,8 @@ public struct EffectiveRules: Sendable, Equatable {
         notifyTypes: [String] = [NotifyRule.allowAllMarker],
         allowKeywords: [String] = [],
         blockKeywords: [String] = [],
+        allowMatcher: KeywordMatcher? = nil,
+        blockMatcher: KeywordMatcher? = nil,
         muted: Bool = false,
         mutedChatIDs: Set<String> = [],
         mentionOnlyChatIDs: Set<String> = [],
@@ -76,6 +83,8 @@ public struct EffectiveRules: Sendable, Equatable {
         self.notifyTypes = notifyTypes
         self.allowKeywords = allowKeywords
         self.blockKeywords = blockKeywords
+        self.allowMatcher = allowMatcher ?? KeywordMatcher(keywords: allowKeywords)
+        self.blockMatcher = blockMatcher ?? KeywordMatcher(keywords: blockKeywords)
         self.muted = muted
         self.mutedChatIDs = mutedChatIDs
         self.mentionOnlyChatIDs = mentionOnlyChatIDs
@@ -304,9 +313,13 @@ public struct RulesConfig: Codable, Sendable, Equatable {
         } else {
             eff.loudSubstring = ""
         }
+        // The "*" allow-all marker is written ONLY when the rule is
+        // absent/disabled. A present enabled rule with an explicitly
+        // emptied list ("" or ",,,") resolves to [] (fail-closed: no
+        // listed type notifies), never to allow-all. normalizeRules()
+        // drops such rules with a warning; this covers the transient.
         if let r = first(NotifyRule.messageTypes), r.enabled {
-            let types = NotifyRule.parseTypes(r.value)
-            eff.notifyTypes = types.isEmpty ? [NotifyRule.allowAllMarker] : types
+            eff.notifyTypes = NotifyRule.parseTypes(r.value)
         } else {
             eff.notifyTypes = [NotifyRule.allowAllMarker]
         }
@@ -326,6 +339,9 @@ public struct RulesConfig: Codable, Sendable, Equatable {
         // (deduped, first occurrence wins); absent/disabled/blank = off.
         eff.allowKeywords = mergeKeywords(rules, kind: NotifyRule.keywordAllow)
         eff.blockKeywords = mergeKeywords(rules, kind: NotifyRule.keywordBlock)
+        // Compile once here (per resolve, not per message).
+        eff.allowMatcher = KeywordMatcher(keywords: eff.allowKeywords)
+        eff.blockMatcher = KeywordMatcher(keywords: eff.blockKeywords)
         return eff
     }
 
@@ -345,21 +361,39 @@ public struct RulesConfig: Codable, Sendable, Equatable {
     }
 
     /// Drop unusable rules (no kind; known kind with a blank value where
-    /// one is required). Returns human-readable lines per drop (the app
-    /// surfaces them; RulesConfig itself never logs). Unknown kinds are
-    /// kept (extensible payload). No re-sync needed: resolve() already
-    /// treats blank values as gate-off, so dropping changes nothing.
+    /// one is required) and unusable `re:` keyword entries (empty or
+    /// uncompilable patterns). Returns human-readable lines per drop
+    /// (the app surfaces them; RulesConfig itself never logs). Unknown
+    /// kinds are kept (extensible payload). A keyword rule left with no
+    /// usable entries is dropped as a whole. No re-sync needed:
+    /// resolve() already treats blank values as gate-off, so dropping
+    /// changes nothing.
     @discardableResult
     public mutating func normalizeRules() -> [String] {
         var warnings: [String] = []
         var kept: [NotifyRule] = []
         kept.reserveCapacity(notifyRules.count)
-        for r in notifyRules {
+        for var r in notifyRules {
             if let problem = r.issue() {
                 warnings.append("bad notifyRules (\(problem), rule \(r.kind.isEmpty ? "(no type)" : r.kind), dropped)")
-            } else {
-                kept.append(r)
+                continue
             }
+            let k = NotifyRule.canonicalKind(r.kind)
+            if k == NotifyRule.keywordAllow || k == NotifyRule.keywordBlock {
+                let words = NotifyRule.parseKeywords(r.value)
+                let bad = KeywordMatch.invalidRegexEntries(in: words)
+                if !bad.isEmpty {
+                    let badSet = Set(bad)
+                    let good = words.filter { !badSet.contains($0) }
+                    if good.isEmpty {
+                        warnings.append("bad notifyRules (\(k) rule keeps no usable keywords [\(bad.joined(separator: ", "))], dropped)")
+                        continue
+                    }
+                    warnings.append("bad notifyRules (invalid regex \(bad.joined(separator: ", ")) in \(k) rule, dropped)")
+                    r.value = good.joined(separator: ", ")
+                }
+            }
+            kept.append(r)
         }
         notifyRules = kept
         return warnings
@@ -380,15 +414,26 @@ public struct RulesConfig: Codable, Sendable, Equatable {
 
     /// Load from path; missing or unreadable file yields `.default`.
     /// Never throws (file problems silently fall back — minimal config,
-    /// no observability).
+    /// no observability). Normalize warnings are discarded here;
+    /// surfaces that show them use loadBestEffortWithWarnings.
     public static func loadBestEffort(from path: String = RulesConfig.defaultPath) -> RulesConfig {
+        loadBestEffortWithWarnings(from: path).config
+    }
+
+    /// Load + the normalize warnings (invalid rules/`re:` entries
+    /// dropped). Same fallback contract as loadBestEffort; the
+    /// warnings channel lets surfaces (RulesStore, Settings) show
+    /// what was dropped instead of swallowing it.
+    public static func loadBestEffortWithWarnings(
+        from path: String = RulesConfig.defaultPath
+    ) -> (config: RulesConfig, warnings: [String]) {
         let url = URL(fileURLWithPath: NSString(string: path).expandingTildeInPath)
         guard let data = try? Data(contentsOf: url),
               var cfg = try? JSONDecoder().decode(RulesConfig.self, from: data)
-        else { return RulesConfig.default }
-        _ = cfg.normalizeRules()
+        else { return (RulesConfig.default, []) }
+        let warnings = cfg.normalizeRules()
         cfg.applyRules()
-        return cfg
+        return (cfg, warnings)
     }
 
     public func save(to path: String = RulesConfig.defaultPath) throws {

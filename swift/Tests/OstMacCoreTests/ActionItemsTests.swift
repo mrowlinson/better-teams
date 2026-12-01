@@ -305,6 +305,95 @@ final class ActionItemsTests: XCTestCase {
         XCTAssertNil(s.lastError)
     }
 
+    // MARK: - review-ai2 (I4): generation, key coverage, normalization
+
+    /// Slow A + fast B on the same source: only the latest run may publish.
+    func testSlowRunCannotOverwriteNewerRun() async {
+        let s = ActionItemsStore(transport: OnDeviceCatchUpTransport(
+            runner: SlowFirstOnDeviceRunner(), availability: { .available }))
+        let a = [ChatMessage(
+            id: "a1", sender: "Ava", timestamp: "t", content: "do ay thing")]
+        let b = [ChatMessage(
+            id: "b1", sender: "Ava", timestamp: "t", content: "do bee thing BEE-MARKER")]
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask { await s.extractFromMessages(a, chatID: "shared") }
+            group.addTask { await s.extractFromMessages(b, chatID: "shared") }
+        }
+        guard case let .loaded(items) = s.state else {
+            return XCTFail("expected loaded, got \(s.state)")
+        }
+        XCTAssertEqual(items.map(\.title), ["Bee item"])
+    }
+
+    /// Same ids + content, different sender: attribution changes the key.
+    func testCacheKeyCoversSender() async {
+        let (s, runner) = store()
+        let ava = [ChatMessage(
+            id: "m1", sender: "Ava", timestamp: "t", content: "ship it")]
+        await s.extractFromMessages(ava, chatID: "chat-a")
+        XCTAssertEqual(runner.calls.count, 1)
+        let tom = [ChatMessage(
+            id: "m1", sender: "Tom", timestamp: "t", content: "ship it")]
+        await s.extractFromMessages(tom, chatID: "chat-a")
+        XCTAssertEqual(runner.calls.count, 2, "sender change must invalidate")
+    }
+
+    /// Same ids + speakers + text, different cue time: the key changes.
+    func testCacheKeyCoversCueTime() async {
+        let (s, runner) = store()
+        await s.extractFromCues(cues(), transcriptID: "tr-1")
+        XCTAssertEqual(runner.calls.count, 1)
+        var shifted = cues()
+        shifted[0] = TranscriptCue(
+            id: 0, speaker: "Ava Lindqvist", startMs: 143_000,
+            endMs: 148_000, text: "Megan, can you ship the picker by Friday?")
+        await s.extractFromCues(shifted, transcriptID: "tr-1")
+        XCTAssertEqual(runner.calls.count, 2, "cue-time change must invalidate")
+    }
+
+    /// Tail cut exactly at a line start keeps the complete first line.
+    func testTailCutAtLineStartKeepsFirstLine() {
+        // Joined length 12005: the 12000-char suffix starts exactly at
+        // the second line (4 + 1 + 12000).
+        let line1 = String(repeating: "1", count: 5996)
+        let line2 = String(repeating: "2", count: 5997)
+        let t = ActionItems.transcript(from: [
+            ChatMessage(id: "m0", sender: "S", timestamp: "t", content: "0"),
+            ChatMessage(id: "m1", sender: "S", timestamp: "t", content: line1),
+            ChatMessage(id: "m2", sender: "S", timestamp: "t", content: line2),
+        ])
+        XCTAssertTrue(t.truncated)
+        let lines = t.text.components(separatedBy: "\n")
+        guard lines.count == 2 else {
+            return XCTFail("expected 2 capped lines, got \(lines.count)")
+        }
+        XCTAssertEqual(lines[0], "S: \(line1)")
+        XCTAssertEqual(lines[1], "S: \(line2)")
+    }
+
+    /// CRLF becomes a space (no stray \r); blank cues drop out.
+    func testTranscriptNormalizesCRLFAndBlankCues() {
+        let t = ActionItems.transcript(from: [
+            TranscriptCue(
+                id: 0, speaker: "Ava", startMs: 43_000,
+                endMs: 48_000, text: "line one\r\nline two"),
+            TranscriptCue(
+                id: 1, speaker: "Tom", startMs: 49_000,
+                endMs: 55_000, text: "   "),
+        ])
+        XCTAssertFalse(t.truncated)
+        XCTAssertFalse(t.text.contains("\r"))
+        XCTAssertEqual(t.text, "Ava [0:43]: line one line two")
+    }
+
+    /// A negative start omits the label instead of printing 0:00.
+    func testNegativeStartOmitsLabel() {
+        let t = ActionItems.transcript(from: [TranscriptCue(
+            id: 0, speaker: "Ava", startMs: -1,
+            endMs: 48_000, text: "undated turn")])
+        XCTAssertEqual(t.text, "Ava: undated turn")
+    }
+
     // MARK: - TranscriptsViewModel wiring
 
     private func vm(
@@ -371,5 +460,18 @@ final class ActionItemsTests: XCTestCase {
         XCTAssertTrue(runner.calls.isEmpty, "no selection spends no session")
         XCTAssertEqual(
             m.actionItems.state, .empty(ActionItems.emptySourceCopy))
+    }
+}
+
+/// Unmarked first prompt slow, marked prompt instant: proves only the
+/// latest run publishes (review-ai2 I4). Runs through the concrete
+/// on-device transport (S9 narrowing: no remote transports here).
+struct SlowFirstOnDeviceRunner: OnDeviceRunner {
+    func generate(prompt: String) async throws -> String {
+        if prompt.contains("BEE-MARKER") {
+            return "- Bee item — Megan Harper [0:01]"
+        }
+        try? await Task.sleep(nanoseconds: 500_000_000)
+        return "- Ay item — Ava Lindqvist [0:02]"
     }
 }

@@ -119,9 +119,17 @@ public enum UnifiedPresence {
     public typealias TokenSource = @Sendable () async throws -> String
 
     public static let liveToken: TokenSource = {
-        switch await TeamsAppService.token(profile: CoreLocal.activeProfileID(), scopes: resource) {
-        case .success(let t): return t.token
-        case .failure(let e): throw e
+        try await tokenSource(profile: CoreLocal.activeProfileID())()
+    }
+
+    /// Token source bound to one verified profile (Graph/persona/
+    /// presence all read under the same profile; no ambient re-read).
+    public static func tokenSource(profile: String) -> TokenSource {
+        {
+            switch await TeamsAppService.token(profile: profile, scopes: resource) {
+            case .success(let t): return t.token
+            case .failure(let e): throw e
+            }
         }
     }
 

@@ -19,6 +19,10 @@ public final class RulesStore: ObservableObject {
     /// rules.json path (default store location; tests inject a temp path).
     public let path: String
 
+    /// Normalize warnings from the load (invalid rules/`re:` entries
+    /// dropped): surfaced in Settings instead of being discarded.
+    @Published public private(set) var ruleWarnings: [String] = []
+
     /// Load best-effort: a missing or unreadable file yields `.default`
     /// (same fallback as RulesConfig.loadBestEffort).
     ///
@@ -27,7 +31,9 @@ public final class RulesStore: ObservableObject {
     public init(path: String = RulesConfig.defaultPath) {
         let expanded = NSString(string: path).expandingTildeInPath
         self.path = expanded
-        _config = Published(initialValue: RulesConfig.loadBestEffort(from: expanded))
+        let loaded = RulesConfig.loadBestEffortWithWarnings(from: expanded)
+        _config = Published(initialValue: loaded.config)
+        _ruleWarnings = Published(initialValue: loaded.warnings)
     }
 
     /// True when the chat is muted in Settings (skipped as "chat-muted").

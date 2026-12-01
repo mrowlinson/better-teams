@@ -58,15 +58,20 @@ extension CalendarWeekStore {
 
     /// Categorize: read the master list once (fallback: Outlook's
     /// defaults plus names in use), keeping what's shown meanwhile.
+    /// `categoriesLoaded` sets only after a successful load (C9): a
+    /// failure leaves it clear so the next call retries.
     public func loadCategories() {
         let seen = meetings + monthMeetings
         if categoryList.isEmpty { categoryList = CalendarCategory.merged(nil, seen: seen) }
-        guard !categoriesLoaded, !localEdits else { return }
-        categoriesLoaded = true
+        guard !categoriesLoaded, !categoriesLoading, !localEdits else { return }
+        categoriesLoading = true
         let runner = runners.categories
         Task {
+            defer { categoriesLoading = false }
             let master = try? await Task.blocking { try runner() }.value
+            guard let master else { return }
             categoryList = CalendarCategory.merged(master, seen: meetings + monthMeetings)
+            categoriesLoaded = true
         }
     }
 
@@ -201,14 +206,26 @@ extension CalendarWeekStore {
 
     // MARK: scheduling assistant
 
-    /// Free/busy for `emails` over `[from, to)`. The previous grid stays
-    /// on screen until the new one lands (no blank flash).
+    /// Free/busy for `emails` over `[from, to)`. Empty input clears the
+    /// grid (no stale rows); otherwise the previous grid stays on screen
+    /// until the new one lands (no blank flash). Each call owns a request
+    /// identity (C9): a slower earlier call landing after a newer one is
+    /// dropped, and an account switch invalidates in-flight reads.
     public func loadFreeBusy(_ emails: [String], from: Date, to: Date) {
         let list = Array(Set(emails.map { $0.lowercased() }.filter { !$0.isEmpty })).sorted()
-        guard !list.isEmpty else { return }
+        freeBusyGeneration &+= 1
+        let gen = freeBusyGeneration
+        let account = accountID
+        guard !list.isEmpty else {
+            freeBusy = []
+            freeBusyError = nil
+            freeBusyLoading = false
+            return
+        }
         freeBusyError = nil
         if localEdits {
             freeBusy = CalendarDemo.freeBusy(list, rows: meetings, from: from, to: to)
+            freeBusyLoading = false
             return
         }
         freeBusyLoading = true
@@ -216,10 +233,13 @@ extension CalendarWeekStore {
         Task {
             do {
                 let got = try await Task.blocking { try runner(list, from, to) }.value
+                guard gen == freeBusyGeneration, account == accountID else { return }
                 freeBusy = got
             } catch {
+                guard gen == freeBusyGeneration, account == accountID else { return }
                 freeBusyError = Self.message(for: error)
             }
+            guard gen == freeBusyGeneration, account == accountID else { return }
             freeBusyLoading = false
         }
     }
@@ -394,24 +414,31 @@ extension CalendarWeekStore {
     /// dropped: its events come from the week read).
     public func loadCalendars(force: Bool = false) {
         guard overlayCalendars.isEmpty || force else { return }
-        guard !overlayLoading else { return }
+        guard !calendarsLoading else { return }
         if localEdits {
             overlayCalendars = CalendarDemo.overlayCalendars()
-            overlayError = nil
+            calendarsError = nil
             return
         }
-        overlayLoading = true
+        calendarsGeneration &+= 1
+        let gen = calendarsGeneration
+        let account = accountID
+        calendarsLoading = true
         let runner = runners.calendars
         Task {
             do {
-                overlayCalendars = try await Task.blocking { try runner() }.value
+                let cals = try await Task.blocking { try runner() }.value
                     .filter { !$0.isDefault }
-                overlayError = nil
-                overlayIDs = overlayIDs.intersection(overlayCalendars.map(\.id))
+                guard gen == calendarsGeneration, account == accountID else { return }
+                overlayCalendars = cals
+                calendarsError = nil
+                overlayIDs = overlayIDs.intersection(cals.map(\.id))
             } catch {
-                overlayError = Self.message(for: error)
+                guard gen == calendarsGeneration, account == accountID else { return }
+                calendarsError = Self.message(for: error)
             }
-            overlayLoading = false
+            guard gen == calendarsGeneration, account == accountID else { return }
+            calendarsLoading = false
         }
     }
 
@@ -429,22 +456,27 @@ extension CalendarWeekStore {
     /// (Re)read every overlaid calendar for the shown week. No-op when
     /// nothing is overlaid. Read-only: overlay rows are never written.
     public func refreshOverlay() {
+        overlayWeekGeneration &+= 1
+        let gen = overlayWeekGeneration
+        let account = accountID
         let ids = overlayIDs.intersection(overlayCalendars.map(\.id))
         guard !ids.isEmpty else {
             overlayMeetings = [:]
+            overlayWeekError = nil
+            overlayWeekLoading = false
             return
         }
         let from = weekStart
         let to = calendar.date(byAdding: .day, value: 7, to: from) ?? from.addingTimeInterval(7 * 86_400)
         if localEdits {
-            overlayError = nil
+            overlayWeekError = nil
             overlayMeetings = Dictionary(uniqueKeysWithValues: ids.map {
                 ($0, CalendarDemo.overlayMeetings(weekStart: key(from), calendar: calendar))
             })
             return
         }
-        overlayLoading = true
-        overlayError = nil
+        overlayWeekLoading = true
+        overlayWeekError = nil
         let runner = runners.calendarRange
         Task {
             var rows: [String: [MeetingItem]] = [:]
@@ -456,9 +488,12 @@ extension CalendarWeekStore {
                     firstError = firstError ?? Self.message(for: error)
                 }
             }
-            overlayMeetings = rows
-            overlayError = firstError
-            overlayLoading = false
+            guard gen == overlayWeekGeneration, account == accountID else { return }
+            // Only rows still selected land: a toggle mid-flight must not
+            // restore deselected calendars (C9).
+            overlayMeetings = rows.filter { overlayIDs.contains($0.key) }
+            overlayWeekError = firstError
+            overlayWeekLoading = false
         }
     }
 
@@ -472,23 +507,28 @@ extension CalendarWeekStore {
     /// (Re)read every overlaid calendar for the shown month. No-op when
     /// nothing is overlaid. Read-only: overlay rows are never written.
     public func refreshMonthOverlay() {
+        overlayMonthGeneration &+= 1
+        let gen = overlayMonthGeneration
+        let account = accountID
         let ids = overlayIDs.intersection(overlayCalendars.map(\.id))
         guard !ids.isEmpty else {
             overlayMonthMeetings = [:]
+            overlayMonthError = nil
+            overlayMonthLoading = false
             return
         }
         let from = monthGridStart
         let to = calendar.date(byAdding: .day, value: monthWeeks * 7, to: from)
             ?? from.addingTimeInterval(Double(monthWeeks * 7) * 86_400)
         if localEdits {
-            overlayError = nil
+            overlayMonthError = nil
             overlayMonthMeetings = Dictionary(uniqueKeysWithValues: ids.map {
                 ($0, CalendarDemo.overlayMeetings(weekStart: key(from), calendar: calendar))
             })
             return
         }
-        overlayLoading = true
-        overlayError = nil
+        overlayMonthLoading = true
+        overlayMonthError = nil
         let runner = runners.calendarRange
         Task {
             var rows: [String: [MeetingItem]] = [:]
@@ -500,9 +540,10 @@ extension CalendarWeekStore {
                     firstError = firstError ?? Self.message(for: error)
                 }
             }
-            overlayMonthMeetings = rows
-            overlayError = firstError
-            overlayLoading = false
+            guard gen == overlayMonthGeneration, account == accountID else { return }
+            overlayMonthMeetings = rows.filter { overlayIDs.contains($0.key) }
+            overlayMonthError = firstError
+            overlayMonthLoading = false
         }
     }
 

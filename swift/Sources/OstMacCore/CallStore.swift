@@ -3,6 +3,7 @@
 import Combine
 import Foundation
 
+@MainActor
 public final class CallStore: ObservableObject {
     @Published public private(set) var call: CallInfo?
     @Published public private(set) var busy = false
@@ -57,7 +58,6 @@ public final class CallStore: ObservableObject {
     private var rungCallID: String?
     private var cancellables = Set<AnyCancellable>()
     private var generation = 0
-    private var mediaGeneration = 0
     private var mediaPolling = false
     /// Slot id the local sets below were recorded against. All three
     /// reset when the slot id changes (track(_:)).
@@ -67,7 +67,28 @@ public final class CallStore: ObservableObject {
     private var retiredIDs: Set<String> = []
     /// Incoming ring ids already counted (rings counts each ring once).
     private var countedRingIDs: Set<String> = []
-    private var timeoutTimer: Timer?
+    /// Main-actor timer, but deinit is nonisolated: unchecked access is
+    /// safe (scheduled/invalidated on the main thread only).
+    private nonisolated(unsafe) var timeoutTimer: Timer?
+    /// Armed timeout identity (V1): re-arming the same call/deadline is
+    /// a no-op — polls must not postpone expiration.
+    private var timeoutCallID: String?
+    private var timeoutDeadline: TimeInterval = 0
+    /// First-observed time of the live ring id (V1): undated rings
+    /// (startedAt == 0) expire relative to this, not never.
+    private var observedRingSince: (id: String, at: TimeInterval)?
+    /// Event-adopted invite id with no slot yet (V2): terminal events
+    /// for other ids must not move the machine.
+    private var pendingInviteID: String?
+    /// Feed-beats-read grace (V2): an invite reduced from an event keeps
+    /// the phase until the slot lands or this passes.
+    private var inviteGraceUntil: TimeInterval = 0
+    /// Serialized command chain (V3): accept/place/end FFIs run one at
+    /// a time in call order instead of racing each other.
+    private var commandTask: Task<Void, Never>?
+    /// Owned media-loop task (V3): cancelling supersedes the loop — no
+    /// off-main generation/flag reads.
+    private var mediaTask: Task<Void, Never>?
     private let demo: Bool
     /// Injected slot read (perf guards count/coalesce; default hits core).
     public var statusFetcher: @Sendable () throws -> CallInfo? = {
@@ -128,6 +149,22 @@ public final class CallStore: ObservableObject {
     public func ingest(_ event: CallEvent) {
         lastAction = "event:\(event.kind)"
         if let ev = CallPhaseMapper.event(for: event) {
+            if ev == .remoteEnd || ev == .rejected {
+                // V2: a stale terminal for another call never moves the
+                // machine (or the meeting — see AppState.handleCall).
+                let current = call?.id ?? pendingInviteID
+                if !event.callID.isEmpty, let cur = current, event.callID != cur {
+                    refresh()
+                    return
+                }
+                pendingInviteID = nil
+            } else if ev == .invitation, call == nil {
+                // The feed beats the read: remember the invite until the
+                // slot lands so reconcile(nil) can tell grace from loss.
+                pendingInviteID = event.callID.isEmpty ? nil : event.callID
+                inviteGraceUntil =
+                    Date().timeIntervalSince1970 + CallRingPolicy.inviteGraceSecs
+            }
             phase = CallPhaseReducer.next(phase, ev)
         }
         refresh()
@@ -144,21 +181,24 @@ public final class CallStore: ObservableObject {
         }
         refreshInflight = true
         let fetch = statusFetcher
-        Task {
+        Task { [weak self] in
             let fetched: CallInfo?
+            var failed = false
             do {
                 fetched = try await Task.blocking { try fetch() }.value
             } catch {
                 fetched = nil
+                failed = true
             }
-            await MainActor.run { [weak self] in
-                guard let self else { return }
-                self.reconcile(fetched)
-                self.refreshInflight = false
-                if self.refreshQueued {
-                    self.refreshQueued = false
-                    self.refresh()
-                }
+            guard let self else { return }
+            // V2: a failed observation preserves state — it never
+            // reconciles nil (that would clear the slot, mute/ring
+            // history and recording indicators).
+            if !failed { self.reconcile(fetched) }
+            self.refreshInflight = false
+            if self.refreshQueued {
+                self.refreshQueued = false
+                self.refresh()
             }
         }
     }
@@ -170,15 +210,34 @@ public final class CallStore: ObservableObject {
         resetMuteIfCallEnded(previous: call, slot: slot)
         track(slot?.id)
         guard let slot else {
+            // V2: authoritative nil (the slot really is empty) — failed
+            // reads never reach here. An event-adopted invite survives
+            // the short feed-beats-read grace; a vanished live slot is
+            // terminal truth, never a silent return to idle.
             cancelTimeout()
-            if call != nil { call = nil }
+            let hadCall = call != nil
+            if hadCall { call = nil }
             adoptRecordingLegs(nil)
-            if phase == .ended { phase = .idle }
-            // Event-adopted inviting with no slot yet (the feed beat the
-            // read): keep the phase; the next refresh adopts the slot.
+            if phase == .ended {
+                phase = .idle
+                pendingInviteID = nil
+            } else if phase == .inviting || phase == .active {
+                if phase == .inviting, !hadCall,
+                    Date().timeIntervalSince1970 < inviteGraceUntil
+                {
+                    // The feed beat the read — keep inviting; the next
+                    // refresh adopts the slot.
+                } else {
+                    phase = .ended
+                    pendingInviteID = nil
+                }
+            } else {
+                pendingInviteID = nil
+            }
             syncMediaPoll()
             return
         }
+        pendingInviteID = nil
         if retiredIDs.contains(slot.id) {
             // Cleared locally: stay idle until a new call id arrives.
             call = nil
@@ -195,8 +254,8 @@ public final class CallStore: ObservableObject {
             // re-raise the banner for this id.
             if slot.state == "ended" || slot.state == "failed" {
                 phase = .ended
-                cancelTimeout()
             }
+            cancelTimeout()
             syncMediaPoll()
             return
         }
@@ -205,8 +264,10 @@ public final class CallStore: ObservableObject {
             countedRingIDs.insert(slot.id)
             rings += 1
         }
-        if mapped == .inviting { armTimeout(for: slot.id) } else { cancelTimeout() }
+        // Adopt the phase before arming: an already-overdue ring expires
+        // inside armTimeout, which requires the inviting phase to act.
         if phase != mapped { phase = mapped }
+        if mapped == .inviting { armTimeout(for: slot) } else { cancelTimeout() }
         syncMediaPoll()
     }
 
@@ -264,15 +325,18 @@ public final class CallStore: ObservableObject {
         dismissedIDs.remove(c.id)
         lastAction = "recall"
         phase = CallPhaseMapper.phase(for: c)
-        if phase == .inviting { armTimeout(for: c.id) }
+        if phase == .inviting { armTimeout(for: c) }
         syncMediaPoll() // banner surface back (restarts a live loop)
     }
 
     /// Retire a ringing banner whose time is up (missed call). Called by
     /// the armed timer and directly by tests with a synthetic clock.
-    public func checkTimeout(now: TimeInterval) {
+    public func checkTimeout(now: TimeInterval, expectedID: String? = nil) {
         guard phase == .inviting, let c = call, !dismissedIDs.contains(c.id) else { return }
-        guard CallRingPolicy.isExpired(startedAt: c.startedAt, now: now) else { return }
+        // V1: the callback carries the armed call id — a stale timer for
+        // a superseded ring can never retire the current one.
+        if let expectedID, expectedID != c.id { return }
+        guard now >= ringDeadline(for: c, now: now) else { return }
         dismissedIDs.insert(c.id)
         phase = CallPhaseReducer.next(phase, .timedOut)
         timeouts += 1
@@ -299,18 +363,42 @@ public final class CallStore: ObservableObject {
         syncMediaPoll()
     }
 
-    private func armTimeout(for id: String) {
+    /// V1: arm once per call/deadline, with the REMAINING duration — a
+    /// poll that re-adopts an unchanged ring must not postpone expiry.
+    /// An already-overdue ring expires now instead of scheduling.
+    private func armTimeout(for slot: CallInfo) {
+        let now = Date().timeIntervalSince1970
+        if slot.startedAt == 0, observedRingSince?.id != slot.id {
+            observedRingSince = (slot.id, now)
+        }
+        let deadline = ringDeadline(for: slot, now: now)
+        if timeoutCallID == slot.id, timeoutDeadline == deadline { return }
+        timeoutCallID = slot.id
+        timeoutDeadline = deadline
+        let remaining = deadline - now
+        if remaining <= 0 {
+            checkTimeout(now: now, expectedID: slot.id)
+            return
+        }
         timeoutTimer?.invalidate()
         timeoutTimer = Timer.scheduledTimer(
-            withTimeInterval: CallRingPolicy.timeoutSecs, repeats: false
-        ) { [weak self] _ in
-            self?.checkTimeout(now: Date().timeIntervalSince1970)
+            withTimeInterval: remaining, repeats: false
+        ) { [weak self, id = slot.id] _ in
+            self?.checkTimeout(now: Date().timeIntervalSince1970, expectedID: id)
         }
+    }
+
+    /// V1: expiry origin for a ring — dated rings use startedAt, undated
+    /// rings the first-observed time.
+    private func ringDeadline(for slot: CallInfo, now: TimeInterval) -> TimeInterval {
+        let observed = observedRingSince?.id == slot.id ? observedRingSince!.at : now
+        return CallRingPolicy.deadline(startedAt: slot.startedAt, observedAt: observed)
     }
 
     private func cancelTimeout() {
         timeoutTimer?.invalidate()
         timeoutTimer = nil
+        timeoutCallID = nil
     }
 
     /// gap-g3: ring follows the phase machine — an incoming inviting
@@ -429,21 +517,22 @@ public final class CallStore: ObservableObject {
         cameraHook?(on)
     }
 
-    /// Select the speaker route (nil = system default). Persisted under
-    /// the shared A/V key; the core reroutes a live call without
-    /// dropping audio on failure.
+    /// Select the speaker route (nil = system default). Adopted and
+    /// persisted under the shared A/V key only once the core confirms —
+    /// a failed reroute must not display or store an unadopted route.
     public func setSpeaker(_ name: String?) {
-        speaker = name
-        if demo { return } // never persists the real route
-        UserDefaults.standard.set(name, forKey: AvPanelModel.speakerKey)
-        Task {
+        if demo {
+            speaker = name
+            return // never persists the real route
+        }
+        Task { [name] in
             do {
                 _ = try await Task.blocking { try RustCore.callSpeaker(name: name) }.value
-                await MainActor.run { self.controlsError = nil }
+                self.speaker = name
+                UserDefaults.standard.set(name, forKey: AvPanelModel.speakerKey)
+                self.controlsError = nil
             } catch {
-                await MainActor.run {
-                    self.controlsError = "Speaker select failed: \(error)"
-                }
+                self.controlsError = "Speaker select failed: \(error)"
             }
         }
     }
@@ -487,32 +576,31 @@ public final class CallStore: ObservableObject {
     /// a media surface is visible. Stopping for a lost surface keeps
     /// the last stats (repopulated ≤1s after return); stopping for a
     /// dead call clears them.
+    /// V3: one owned cancellable task — cancelling supersedes the loop,
+    /// so no state is ever read off-main and only @Sendable FFI work
+    /// leaves the actor.
     private func syncMediaPoll() {
         if demo { return } // demo never touches core (no stats line)
         let want = mediaWanted
-        if want, !mediaPolling {
+        if want, mediaTask == nil {
             mediaPolling = true
-            mediaGeneration += 1
-            let gen = mediaGeneration
             let fetch = mediaFetcher
-            Task.blocking(priority: .utility) { [weak self] in
-                while self?.mediaPolling == true, self?.mediaGeneration == gen {
+            mediaTask = Task { [weak self] in
+                while !Task.isCancelled {
                     try? await Task.sleep(nanoseconds: 1_000_000_000)
-                    guard self?.mediaPolling == true, self?.mediaGeneration == gen else { return }
+                    guard !Task.isCancelled, let self else { break }
                     do {
-                        let m = try fetch()
-                        await MainActor.run { [weak self] in
-                            guard let self, self.mediaGeneration == gen else { return }
-                            self.media = m
-                        }
+                        let m = try await Task.blocking { try fetch() }.value
+                        self.media = m
                     } catch {
                         // Transient; next tick retries.
                     }
                 }
             }
-        } else if !want, mediaPolling {
+        } else if !want, let running = mediaTask {
+            mediaTask = nil
+            running.cancel()
             mediaPolling = false
-            mediaGeneration += 1 // supersede any parked loop
             if !(call?.liveMedia == true && (call?.isActive ?? false)) {
                 media = nil
             }
@@ -528,6 +616,9 @@ public final class CallStore: ObservableObject {
         dismissedIDs.removeAll()
         retiredIDs.removeAll()
         countedRingIDs.removeAll()
+        pendingInviteID = nil
+        inviteGraceUntil = 0
+        observedRingSince = nil
         switch state {
         case "incoming":
             call = CallInfo(
@@ -563,12 +654,12 @@ public final class CallStore: ObservableObject {
         {
             countedRingIDs.insert(c.id)
             rings += 1
-            armTimeout(for: c.id)
+            armTimeout(for: c)
         }
         syncMediaPoll()
     }
 
-    private func run(_ label: String, _ work: @escaping () throws -> CallResult) {
+    private func run(_ label: String, _ work: @Sendable @escaping () throws -> CallResult) {
         let wasIncomingRing = call?.dir == "in" && call?.state == "ringing"
         if demo {
             // Offline echo: flip local state so the banner is exercisable.
@@ -589,37 +680,70 @@ public final class CallStore: ObservableObject {
             }
             track(call?.id)
             phase = CallPhaseMapper.phase(for: call)
-            if phase == .inviting, let c = call { armTimeout(for: c.id) }
+            if phase == .inviting, let c = call { armTimeout(for: c) }
             else { cancelTimeout() }
             syncMediaPoll()
+            if label == "accept-video" { videoAcceptedCallID = call?.id }
             return
+        }
+        // V3: reserve the slot before placing — the phase moves now so a
+        // competing refresh cannot interleave an idle. The grace covers
+        // the slot until the FFI lands or fails.
+        if label.hasPrefix("place") || label.hasPrefix("echo") {
+            if call == nil {
+                pendingInviteID = nil
+                inviteGraceUntil =
+                    Date().timeIntervalSince1970 + CallRingPolicy.inviteGraceSecs
+            }
+            phase = CallPhaseReducer.next(phase, .placed)
         }
         busy = true
         error = nil
         generation += 1
         let gen = generation
-        Task {
-            let result: Result<CallResult, Error>
-            do {
-                result = try .success(await Task.blocking { try work() }.value)
-            } catch {
-                result = .failure(error)
+        // V3: serialize commands — each FFI runs only after the prior
+        // command's completion lands, in call order.
+        let prior = commandTask
+        commandTask = Task { [weak self, work] in
+            await prior?.value
+            await self?.executeCommand(
+                label: label, work: work, gen: gen,
+                wasIncomingRing: wasIncomingRing)
+        }
+    }
+
+    /// One serialized command completion, on the main actor.
+    private func executeCommand(
+        label: String, work: @Sendable @escaping () throws -> CallResult,
+        gen: Int, wasIncomingRing: Bool
+    ) async {
+        let result: Result<CallResult, Error>
+        do {
+            result = try .success(await Task.blocking { try work() }.value)
+        } catch {
+            result = .failure(error)
+        }
+        guard gen == generation else { return } // superseded
+        busy = false
+        switch result {
+        case let .success(r):
+            lastAction = label
+            // V3: count only actual accepts — accepted == false is a
+            // rejection, not an accept.
+            if label.hasPrefix("accept"), r.accepted != false { accepts += 1 }
+            // V3: commit the video-accepted id only on success — a
+            // failed accept must not claim the call.
+            if label == "accept-video", r.accepted != false {
+                videoAcceptedCallID = r.call?.id ?? call?.id
             }
-            guard gen == generation else { return } // superseded
-            busy = false
-            switch result {
-            case let .success(r):
-                lastAction = label
-                if label.hasPrefix("accept") { accepts += 1 }
-                if label == "end", wasIncomingRing { declines += 1 }
-                if let c = r.call {
-                    reconcile(c)
-                } else { refresh() }
-                if let rej = r.rejection, r.accepted == false { error = rej }
-            case let .failure(e):
-                error = String(describing: e)
-                refresh()
-            }
+            if label == "end", wasIncomingRing { declines += 1 }
+            if let c = r.call {
+                reconcile(c)
+            } else { refresh() }
+            if let rej = r.rejection, r.accepted == false { error = rej }
+        case let .failure(e):
+            error = String(describing: e)
+            refresh()
         }
     }
 
@@ -713,8 +837,8 @@ public final class CallStore: ObservableObject {
     }
 
     /// Accept the ringing call as a video call with live media (VIDEO1).
+    /// The accepted id commits only on success (see executeCommand).
     public func acceptLiveVideo() {
-        videoAcceptedCallID = call?.id
         run("accept-video") { try RustCore.callAcceptLiveVideo() }
     }
 

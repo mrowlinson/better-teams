@@ -102,6 +102,16 @@ public final class CopilotStore: ObservableObject {
     private let transport: CopilotTransport
     private var pollTask: Task<Void, Never>?
     private var licenseTask: Task<Void, Never>?
+    /// Per-turn generation: every send/stop/newChat invalidates the
+    /// previous turn, so a late poll, trailing clear, or completion
+    /// can never touch a newer turn's state.
+    private var turnGeneration = 0
+    /// Consecutive transport-error / foreign-turn polls tolerated per turn.
+    static var maxPollErrors = 10
+    /// Outer bound for one turn, and silence bound (no new text or
+    /// progress). Test seam: tests shrink these.
+    static var maxTurnDuration: Duration = .seconds(120)
+    static var maxQuietDuration: Duration = .seconds(45)
     private var conversationID: String? = nil
     /// Demo-only: `adoptDemo` pins the seeded state so the show-time
     /// licence refresh (or an in-flight one) can't clobber a capture;
@@ -187,6 +197,8 @@ public final class CopilotStore: ObservableObject {
         let text = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, inputEnabled, pollTask == nil else { return }
         demoPinned = false
+        turnGeneration += 1
+        let gen = turnGeneration
         stopStreaming()
         messages.append(CopilotMessage(role: .user, text: text))
         let bubble = CopilotMessage(role: .assistant, text: "", isStreaming: true)
@@ -196,13 +208,19 @@ public final class CopilotStore: ObservableObject {
         progress = nil
         pollTask = Task { [weak self] in
             guard let self else { return }
-            await self.runTurn(prompt: text, bubbleID: bubbleID)
-            await MainActor.run { [weak self] in self?.pollTask = nil }
+            await self.runTurn(prompt: text, bubbleID: bubbleID, gen: gen)
+            // Never clear a replacement turn's slot.
+            await MainActor.run { [weak self] in
+                guard let self, gen == self.turnGeneration else { return }
+                self.pollTask = nil
+            }
         }
     }
 
     /// Cancel the in-flight turn (Stop button; no-op when idle).
+    /// Invalidates the turn so late polls can't publish after this.
     public func stop() {
+        turnGeneration += 1
         stopStreaming()
         if case .streaming = state {
             // Keep the partial bubble, marked finished.
@@ -217,6 +235,7 @@ public final class CopilotStore: ObservableObject {
     /// Clear the conversation (the next turn starts a new one).
     public func newChat() {
         demoPinned = false
+        turnGeneration += 1
         stopStreaming()
         messages = []
         conversationID = nil
@@ -230,7 +249,7 @@ public final class CopilotStore: ObservableObject {
         pollTask = nil
     }
 
-    private func runTurn(prompt: String, bubbleID: String) async {
+    private func runTurn(prompt: String, bubbleID: String, gen: Int) async {
         let transport = transport
         let turnID: String
         do {
@@ -239,42 +258,80 @@ public final class CopilotStore: ObservableObject {
                 try transport.start(prompt: prompt, conversationID: conv)
             }.value
         } catch let f as CopilotFailure {
-            finishFailed(f.message, bubbleID: bubbleID)
+            finishFailed(f.message, bubbleID: bubbleID, gen: gen)
             return
         } catch {
-            finishFailed("\(error)", bubbleID: bubbleID)
+            finishFailed("\(error)", bubbleID: bubbleID, gen: gen)
             return
         }
-        // Poll until the core reports done (cumulative text replaces).
-        while !Task.isCancelled {
+        // Poll until the core reports done (cumulative text replaces),
+        // bounded three ways: consecutive misses, outer turn duration,
+        // and silence (no new text or progress).
+        let start = ContinuousClock.now
+        var lastAdvance = start
+        var lastText: String? = nil
+        var lastProgress: String? = nil
+        var misses = 0
+        func giveUp(_ message: String) -> Bool {
+            misses += 1
+            if misses >= Self.maxPollErrors {
+                finishFailed(message, bubbleID: bubbleID, gen: gen)
+                return true
+            }
+            return false
+        }
+        while !Task.isCancelled, gen == turnGeneration {
             try? await Task.sleep(nanoseconds: 150_000_000)
-            if Task.isCancelled { break }
+            if Task.isCancelled || gen != turnGeneration { break }
             let poll: CopilotPollPayload
             do {
                 poll = try await Task.blocking(priority: .userInitiated) { try transport.poll(turnID: turnID) }.value
             } catch {
-                continue // transient poll miss; the turn continues core-side
+                if giveUp("Copilot isn't responding. Retry.") { return }
+                continue
             }
-            replaceText(bubbleID: bubbleID, text: poll.text)
+            // A poll for a turn we no longer own carries no signal.
+            guard poll.turnID == turnID else {
+                if giveUp("Copilot isn't responding. Retry.") { return }
+                continue
+            }
+            misses = 0
+            if Task.isCancelled || gen != turnGeneration { break }
+            let now = ContinuousClock.now
+            if now - start > Self.maxTurnDuration {
+                finishFailed("Copilot took too long. Retry.", bubbleID: bubbleID, gen: gen)
+                return
+            }
+            if poll.text != lastText || poll.progress != lastProgress {
+                lastAdvance = now
+                lastText = poll.text
+                lastProgress = poll.progress
+            } else if now - lastAdvance > Self.maxQuietDuration {
+                finishFailed("Copilot stopped responding. Retry.", bubbleID: bubbleID, gen: gen)
+                return
+            }
+            replaceText(bubbleID: bubbleID, text: poll.text, gen: gen)
             if let p = poll.progress { progress = p }
             if poll.done {
-                finishTurn(poll, bubbleID: bubbleID, turnID: turnID)
+                finishTurn(poll, bubbleID: bubbleID, turnID: turnID, gen: gen)
                 return
             }
         }
-        // Cancelled: tell the core to drop the turn (best-effort).
+        // Cancelled or superseded: tell the core to drop the turn (best-effort).
         let stopID = turnID
         Task.blocking(priority: .utility) { try? transport.stop(turnID: stopID) }
     }
 
-    private func replaceText(bubbleID: String, text: String) {
+    private func replaceText(bubbleID: String, text: String, gen: Int) {
+        guard gen == turnGeneration else { return }
         guard let i = messages.firstIndex(where: { $0.id == bubbleID }) else { return }
         messages[i].text = text
     }
 
-    private func finishTurn(_ poll: CopilotPollPayload, bubbleID: String, turnID: String) {
+    private func finishTurn(_ poll: CopilotPollPayload, bubbleID: String, turnID: String, gen: Int) {
+        guard gen == turnGeneration else { return }
         if let e = poll.error, poll.answer == nil {
-            finishFailed(e, bubbleID: bubbleID)
+            finishFailed(e, bubbleID: bubbleID, gen: gen)
             return
         }
         if let i = messages.firstIndex(where: { $0.id == bubbleID }) {
@@ -289,17 +346,25 @@ public final class CopilotStore: ObservableObject {
             }
         }
         progress = nil
-        state = .ready
+        state = settledAfterTurn(.ready)
     }
 
-    private func finishFailed(_ message: String, bubbleID: String) {
+    private func finishFailed(_ message: String, bubbleID: String, gen: Int) {
+        guard gen == turnGeneration else { return }
         // Drop the empty streaming bubble; the error state explains.
         messages.removeAll { $0.id == bubbleID && $0.text.isEmpty }
         if let i = messages.firstIndex(where: { $0.id == bubbleID }) {
             messages[i].isStreaming = false
         }
         progress = nil
-        state = .error(message)
+        state = settledAfterTurn(.error(message))
+    }
+
+    /// Licence state is independent: a finished turn never re-enables
+    /// an input the licence gate disabled.
+    private func settledAfterTurn(_ fallback: CopilotChatState) -> CopilotChatState {
+        if case .unlicensed(let reason) = license { return .disabled(reason) }
+        return fallback
     }
 
     // MARK: - demo

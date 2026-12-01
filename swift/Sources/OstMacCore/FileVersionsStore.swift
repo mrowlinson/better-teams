@@ -23,6 +23,10 @@ public final class FileVersionsStore: ObservableObject {
     private let restoreFetcher: RestoreFetcher
     private let downloadFetcher: DownloadFetcher
     private var openGeneration = 0
+    /// Owning account (d1-accounts): version actions key by
+    /// account/drive/item/version, so a late save/restore for A's file
+    /// can never land on B's. Pinned by `resetForAccount`; nil until set.
+    public private(set) var owningAccountID: String?
 
     public nonisolated init(
         list: @escaping ListFetcher = { try RustCore.fileVersions(driveID: $0, itemID: $1) },
@@ -50,14 +54,57 @@ public final class FileVersionsStore: ObservableObject {
             download: { _, _, _, _ in throw DemoOffline() })
     }
 
+    /// d1-accounts: pin the store to the new account and drop all
+    /// file state (rows, in-flight actions, outcomes), so a late
+    /// save/restore for the old account can never land here.
+    public func resetForAccount(accountID: String) {
+        owningAccountID = accountID
+        openGeneration += 1
+        driveID = nil
+        itemID = nil
+        filename = nil
+        versions = []
+        restoringIDs = []
+        savingIDs = []
+        savedPath = nil
+        restoredID = nil
+        state = .loading
+    }
+
+    /// One version action's full key: account/drive/item/version. A
+    /// bare version id is not unique across files.
+    static func opKey(account: String?, driveID: String, itemID: String, versionID: String) -> String {
+        [account ?? "-", driveID, itemID, versionID].joined(separator: "\n")
+    }
+
+    /// True while this version has a confirmed action in flight for
+    /// the OPEN file (view helper over the composite key sets).
+    public func isRestoring(_ version: FileVersion) -> Bool {
+        guard let d = driveID, let i = itemID else { return false }
+        return restoringIDs.contains(Self.opKey(
+            account: owningAccountID, driveID: d, itemID: i, versionID: version.id))
+    }
+
+    /// True while this version has a confirmed save in flight for the
+    /// OPEN file (view helper over the composite key sets).
+    public func isSaving(_ version: FileVersion) -> Bool {
+        guard let d = driveID, let i = itemID else { return false }
+        return savingIDs.contains(Self.opKey(
+            account: owningAccountID, driveID: d, itemID: i, versionID: version.id))
+    }
+
     /// Open one file's history: fetch via core, replace versions.
     /// Stale completions are dropped (fast file-switching lands newest).
+    /// Opening a file resets all file state, including in-flight
+    /// version actions for the previous file.
     public func open(driveID: String, itemID: String, filename: String) {
         // A11: demo open re-presents the seeded versions — never live.
         if isDemo {
             openGeneration += 1
             savedPath = nil
             restoredID = nil
+            restoringIDs = []
+            savingIDs = []
             state = versions.isEmpty ? .empty : .loaded
             return
         }
@@ -67,6 +114,8 @@ public final class FileVersionsStore: ObservableObject {
         state = .loading
         savedPath = nil
         restoredID = nil
+        restoringIDs = []
+        savingIDs = []
         openGeneration += 1
         let gen = openGeneration
         Task {
@@ -95,35 +144,53 @@ public final class FileVersionsStore: ObservableObject {
         open(driveID: d, itemID: i, filename: name)
     }
 
-    /// Demo mode: canned history offline (no core).
+    /// Demo mode: canned history offline (no core). Invalidates any
+    /// live read in flight and resets file state, like `open`.
     public func showDemo(driveID: String, itemID: String, filename: String, versions: [FileVersion]) {
+        openGeneration += 1
         self.driveID = driveID
         self.itemID = itemID
         self.filename = filename
         self.versions = versions
+        restoringIDs = []
+        savingIDs = []
+        savedPath = nil
+        restoredID = nil
         isDemo = true
         state = versions.isEmpty ? .empty : .loaded
     }
 
     /// Restore one version as current. Demo mode marks it locally.
+    /// The action keys by account/drive/item/version and publishes
+    /// only when the same file is still open (a late completion for
+    /// a previous file is dropped).
     public func restore(_ version: FileVersion) {
         guard let d = driveID, let i = itemID else { return }
         if isDemo {
             restoredID = version.id
             return
         }
-        guard !restoringIDs.contains(version.id) else { return }
-        restoringIDs.insert(version.id)
+        let key = Self.opKey(
+            account: owningAccountID, driveID: d, itemID: i, versionID: version.id)
+        guard !restoringIDs.contains(key) else { return }
+        restoringIDs.insert(key)
         let fetcher = restoreFetcher
-        let versionID = version.id
+        let account = owningAccountID
+        let gen = openGeneration
         Task {
-            defer { restoringIDs.remove(versionID) }
+            defer { restoringIDs.remove(key) }
             do {
                 let resp = try await Task.blocking {
-                    try fetcher(d, i, versionID)
+                    try fetcher(d, i, version.id)
                 }.value
-                restoredID = resp.version_id ?? versionID
+                guard gen == openGeneration, account == owningAccountID,
+                      d == driveID, i == itemID
+                else { return }
+                restoredID = resp.version_id ?? version.id
             } catch {
+                guard gen == openGeneration, account == owningAccountID,
+                      d == driveID, i == itemID
+                else { return }
                 state = .error(Self.message(for: error))
             }
         }
@@ -140,6 +207,9 @@ public final class FileVersionsStore: ObservableObject {
                 filename: filename ?? "file", versionID: version.id)
             return
         }
+        let key = Self.opKey(
+            account: owningAccountID, driveID: d, itemID: i, versionID: version.id)
+        guard !savingIDs.contains(key) else { return }
         guard let claim = SaveDestinations.reserve(
             dir: UserFolders.downloads(),
             leaf: Self.versionedLeaf(filename: filename ?? "file", versionID: version.id))
@@ -147,21 +217,31 @@ public final class FileVersionsStore: ObservableObject {
             state = .error(Self.message(for: CoreCallError.failed("Couldn't reserve a save destination.")))
             return
         }
-        guard !savingIDs.contains(version.id) else { return }
-        savingIDs.insert(version.id)
+        savingIDs.insert(key)
         let fetcher = downloadFetcher
         let versionID = version.id
+        let account = owningAccountID
+        let gen = openGeneration
         let dest = claim.url
         Task {
-            defer { savingIDs.remove(versionID) }
+            defer { savingIDs.remove(key) }
             do {
                 let resp = try await Task.blocking {
                     try fetcher(d, i, versionID, dest.path)
                 }.value
+                guard gen == openGeneration, account == owningAccountID,
+                      d == driveID, i == itemID
+                else {
+                    try? FileManager.default.removeItem(at: dest)
+                    return
+                }
                 SaveDestinations.reconcileClaim(dest, returnedPath: resp.path)
                 savedPath = resp.path
             } catch {
                 try? FileManager.default.removeItem(at: dest)
+                guard gen == openGeneration, account == owningAccountID,
+                      d == driveID, i == itemID
+                else { return }
                 state = .error(Self.message(for: error))
             }
         }
