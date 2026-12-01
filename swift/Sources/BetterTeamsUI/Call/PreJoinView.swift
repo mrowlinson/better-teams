@@ -40,6 +40,12 @@ struct PreJoinView: View {
                                                             set: { if $0 != session.selfBlur { session.toggleSelfBlur() } }))
                 }
                 .toggleStyle(.switch)
+                // The outgoing media is always the raw camera frame —
+                // background effects change only this self preview.
+                Text("Background effects are self-view preview only — others see the raw camera feed.")
+                    .font(AppFont.caption(scale))
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
                 HStack(spacing: 12) {
                     Picker("Background", selection: Binding(get: { session.backgroundEffect.choice },
                                                             set: { setBackgroundChoice($0) })) {

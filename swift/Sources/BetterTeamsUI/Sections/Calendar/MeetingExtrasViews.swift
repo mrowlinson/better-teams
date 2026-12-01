@@ -170,6 +170,19 @@ struct MeetingRecordBlock: View {
     private var connected: Bool { targetCallID != nil }
     private var otherCallConnected: Bool { call.call?.state == "connected" }
 
+    /// The two capture buttons' faces, from the one call-bound control
+    /// model (`CallControlsState`): the transcribe face follows the
+    /// transcription leg alone, so both legs running still offers Stop
+    /// (never a second Start). Pure so tests pin it.
+    nonisolated static func faces(recording: Bool, transcribing: Bool, connected: Bool) -> CallControlsState {
+        CallControlsState(joined: connected, muted: false, cameraOn: false, sharing: false,
+                          recording: recording, transcribing: transcribing, connected: connected)
+    }
+
+    private var faces: CallControlsState {
+        Self.faces(recording: call.recording, transcribing: call.transcribing, connected: connected)
+    }
+
     var body: some View {
         CalendarFactRow(symbol: "record.circle") {
             VStack(alignment: .leading, spacing: 8) {
@@ -182,18 +195,18 @@ struct MeetingRecordBlock: View {
                         .foregroundStyle(.secondary)
                 }
                 HStack(spacing: 8) {
-                    Button(call.recording ? "Stop Recording" : "Record") {
+                    Button(faces.record.menuTitle) {
                         call.setRecording(!call.recording, forCallID: targetCallID)
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
-                    .disabled(!connected)
-                    Button(call.transcribing && !call.recording ? "Stop Transcription" : "Transcribe") {
-                        call.setTranscribing(!(call.transcribing && !call.recording), forCallID: targetCallID)
+                    .disabled(!faces.record.enabled)
+                    Button(faces.transcribe.menuTitle) {
+                        call.setTranscribing(!call.transcribing, forCallID: targetCallID)
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .disabled(!connected)
+                    .disabled(!faces.transcribe.enabled)
                     if call.recording {
                         Text("Recording")
                             .font(AppFont.caption(scale))

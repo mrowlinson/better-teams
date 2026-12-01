@@ -146,14 +146,21 @@ final class P4aCallTests: XCTestCase {
         XCTAssertFalse(idle.transcribe.enabled)
         XCTAssertNil(idle.control("call.nope"))
 
-        let joined = CallControlsState(joined: true, muted: false, cameraOn: false, sharing: false)
+        // msg-s4b: joined-but-not-connected (a placed person call before
+        // the slot reports connected) stays off — the core would refute it.
+        let placing = CallControlsState(joined: true, muted: false, cameraOn: false, sharing: false)
+        XCTAssertFalse(placing.record.enabled)
+        XCTAssertFalse(placing.transcribe.enabled)
+
+        let joined = CallControlsState(joined: true, muted: false, cameraOn: false, sharing: false,
+                                       connected: true)
         XCTAssertTrue(joined.record.enabled)
         XCTAssertTrue(joined.transcribe.enabled)
         XCTAssertEqual(joined.control(CallCommands.record)?.menuTitle, "Start Recording")
         XCTAssertEqual(joined.control(CallCommands.transcribe)?.menuTitle, "Start Transcription")
 
         let active = CallControlsState(joined: true, muted: false, cameraOn: false, sharing: false,
-                                       recording: true, transcribing: true)
+                                       recording: true, transcribing: true, connected: true)
         XCTAssertEqual(active.record.symbol, "stop.circle")
         XCTAssertEqual(active.record.menuTitle, "Stop Recording")
         XCTAssertTrue(active.record.enabled)

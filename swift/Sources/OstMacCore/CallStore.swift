@@ -530,6 +530,23 @@ public final class CallStore: ObservableObject {
         return nil
     }
 
+    /// Injected capture FFIs (default hits core; tests inject fakes).
+    /// The Bool is transcriptionOnly, mirroring the core's record legs.
+    public var captureStartPerformer: @Sendable (Bool) throws -> Void = { transcriptionOnly in
+        if transcriptionOnly { try RustCore.callRecordStart(transcriptionOnly: true) }
+        else { try RustCore.callRecordStart() }
+    }
+    public var captureStopPerformer: @Sendable (Bool) throws -> Void = { transcriptionOnly in
+        if transcriptionOnly { try RustCore.callRecordStop(transcriptionOnly: true) }
+        else { try RustCore.callRecordStop() }
+    }
+
+    /// Serialized capture chain: each leg change runs only after the
+    /// prior one lands, so rapid toggles can never run concurrent
+    /// start/stop FFIs for the same leg (the newest request still wins
+    /// — it runs last, against the then-current slot).
+    private var captureTask: Task<Void, Never>?
+
     /// One capture-leg change through the core. A nil leg is untouched
     /// (record-stop passes recording:false + transcribing:false; the bare
     /// transcription toggle passes transcribing only).
@@ -547,30 +564,44 @@ public final class CallStore: ObservableObject {
             controlsError = Self.captureRefusal(call: call, expectedID: expectedID)
             return
         }
-        Task {
-            do {
-                if let rec {
-                    if rec {
-                        _ = try await Task.blocking { try RustCore.callRecordStart() }.value
-                    } else {
-                        _ = try await Task.blocking { try RustCore.callRecordStop() }.value
-                    }
-                } else if let trx = trx {
-                    _ = try await Task.blocking {
-                        try trx ? RustCore.callRecordStart(transcriptionOnly: true)
-                            : RustCore.callRecordStop(transcriptionOnly: true)
-                    }.value
-                }
-                await MainActor.run { [weak self] in
-                    self?.controlsError = nil
-                    self?.refresh()
-                }
-            } catch {
-                await MainActor.run { [weak self] in
-                    self?.controlsError = "Capture failed: \(error)"
-                }
-            }
+        let prior = captureTask
+        captureTask = Task { [weak self, rec, trx, expectedID] in
+            await prior?.value
+            await self?.runCaptureLeg(recording: rec, transcribing: trx, forCallID: expectedID)
         }
+    }
+
+    /// One serialized capture-leg change, on the main actor: rechecks
+    /// the refusal against the then-current slot (a prior leg in the
+    /// chain may have changed it) before running the FFI.
+    private func runCaptureLeg(recording rec: Bool?, transcribing trx: Bool?, forCallID expectedID: String?) async {
+        guard Self.captureRefusal(call: call, expectedID: expectedID) == nil else {
+            controlsError = Self.captureRefusal(call: call, expectedID: expectedID)
+            return
+        }
+        do {
+            let start = captureStartPerformer
+            let stop = captureStopPerformer
+            if let rec {
+                if rec {
+                    _ = try await Task.blocking { try start(false) }.value
+                } else {
+                    _ = try await Task.blocking { try stop(false) }.value
+                }
+            } else if let trx = trx {
+                _ = try await Task.blocking { try (trx ? start(true) : stop(true)) }.value
+            }
+            controlsError = nil
+            refresh()
+        } catch {
+            controlsError = "Capture failed: \(error)"
+        }
+    }
+
+    /// Records an external capture/camera failure on the shared error
+    /// channel (surfaced on the invoking stage). Main actor.
+    public func noteCameraFailure(_ detail: String) {
+        controlsError = detail
     }
 
     /// Camera on/off. Flips state always; the in-call window's hook

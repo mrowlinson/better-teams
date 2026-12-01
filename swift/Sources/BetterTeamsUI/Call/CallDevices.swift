@@ -42,7 +42,6 @@ final class CallDevices: NSObject, NSPopoverDelegate {
     @ObservationIgnored private let store: CallStore?
     /// The local camera the pickers select (Settings ▸ Calls previews it).
     @ObservationIgnored let capture: CameraCapture?
-    @ObservationIgnored private var previewWanted = false
     @ObservationIgnored private var av: AvPanelModel?
     @ObservationIgnored private var subs: Set<AnyCancellable> = []
     @ObservationIgnored private var levelClients: Set<LevelClient> = []
@@ -135,17 +134,42 @@ final class CallDevices: NSObject, NSPopoverDelegate {
         capture?.selectedDeviceID = id
     }
 
+    /// Camera permission probe for the Settings preview (default hits
+    /// hardware; tests inject).
+    @ObservationIgnored var previewAccess: () async -> Bool = { await CameraCapture.requestAccess() }
+    /// Capture starter for the Settings preview (default starts the
+    /// camera; tests inject a recorder so no hardware runs headless).
+    @ObservationIgnored var previewStarter: (CameraCapture) -> Void = { $0.start() }
+    /// Preview intent (the Settings toggle binds here, so a later
+    /// denial flips the toggle back instead of leaving an "on" with
+    /// no stream). Tracked: the toggle observes it.
+    private(set) var previewWanted = false
+
     /// Settings ▸ Calls camera preview: the person turns it on; it stops
-    /// when turned off or the pane closes (live only; demo shows the
-    /// placeholder feed).
-    func setSettingsPreview(_ on: Bool) {
-        guard live, let capture else { return }
+    /// when turned off or the pane closes. Denial reverts the intent and
+    /// records the failure on `error` instead of leaving an "on" with no
+    /// stream. Live only (demo keeps the intent for its placeholder
+    /// feed and never touches hardware). Never runs against a live call
+    /// — the call owns the one shared global core camera while it is up
+    /// (the pane disables the toggle and stops the preview then).
+    @discardableResult
+    func setSettingsPreview(_ on: Bool) -> Bool {
         previewWanted = on
-        guard on else { capture.stop(); return }
+        error = nil
+        guard live, let capture else { return on }
+        guard on else { capture.stop(); return false }
+        let access = previewAccess
+        let starter = previewStarter
         Task { @MainActor [weak self] in
-            guard await CameraCapture.requestAccess(), self?.previewWanted == true else { return }
-            capture.start()
+            guard let self else { return }
+            guard await access(), self.previewWanted else {
+                self.previewWanted = false
+                self.error = "Camera access denied — allow camera access to preview video."
+                return
+            }
+            starter(capture)
         }
+        return true
     }
 
     /// Level polling runs only while someone shows the meter (pre-join

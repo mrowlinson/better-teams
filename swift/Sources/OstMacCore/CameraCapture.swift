@@ -119,6 +119,26 @@ public final class CameraCapture: NSObject, ObservableObject {
     /// Bumped by every start/stop; result hops from the session queue only
     /// apply when they still match, so a stale start can't undo a stop.
     private var generation = 0
+    /// Push-path generation: bumped on every stop so frames already
+    /// queued on the push worker never reach the released core slot —
+    /// they drain (gate + pool released) instead of pushing.
+    private nonisolated let frameEpoch = FrameEpoch()
+
+    /// Whether an encoded live batch may still enter the send queue:
+    /// live send still on AND no reset (off/stop) happened mid-encode.
+    /// Pure so tests pin it.
+    nonisolated static func mayPushLiveSend(flagOn: Bool, epoch: UInt64, currentEpoch: UInt64) -> Bool {
+        flagOn && epoch == currentEpoch
+    }
+
+    /// Whether a finished effect pass may still publish: its config
+    /// generation is current and the effect is still on. Stale passes
+    /// (effect changed, switched, or turned off mid-pass) drop. Pure so
+    /// tests pin it.
+    nonisolated static func mayPublishEffect(configVersion: UInt64, currentVersion: UInt64,
+                                             effectOn: Bool) -> Bool {
+        effectOn && configVersion == currentVersion
+    }
 
     /// Start capture (device picks nearest preset to the request).
     /// Main only snapshots inputs and enqueues; configure + startRunning
@@ -185,11 +205,14 @@ public final class CameraCapture: NSObject, ObservableObject {
     }
 
     /// Stops capture; also cancels a start that is still pending.
+    /// Bumps the frame epoch first, so pushes already queued on the
+    /// worker drain instead of landing after the slot is released.
     public func stop() {
         guard running || requested else { return }
         running = false
         requested = false
         generation &+= 1
+        frameEpoch.bump()
         let gen = generation
         status = "stopping…"
         let box = liveBox
@@ -219,15 +242,24 @@ public final class CameraCapture: NSObject, ObservableObject {
         box.deviceID = nil
     }
 
-    /// Switch cameras live: stop, then start on the new pick.
+    /// Switch cameras live: stop, then start on the new pick — but only
+    /// if nothing superseded the restart (an explicit stop in between,
+    /// i.e. the user disabled the camera, cancels it). The stop above
+    /// already bumped the generation; bump once more so a start queued
+    /// by an earlier restart can't slip through either.
     private func restart() {
         let wasRunning = running
         stop()
         guard wasRunning else { return }
+        generation &+= 1
+        let gen = generation
         // stop() tears down async on the session queue; re-start after it
         // drains (the queue is serial, so this block runs after teardown).
         queue.async { [weak self] in
-            Task { @MainActor [weak self] in self?.start() }
+            Task { @MainActor [weak self] in
+                guard let self, gen == self.generation else { return }
+                self.start()
+            }
         }
     }
 
@@ -280,7 +312,7 @@ public final class CameraCapture: NSObject, ObservableObject {
     /// raw preview before the first) whenever a pass yields nothing, and
     /// labels that raw fallback explicitly (effects are cosmetic, never
     /// a privacy guarantee — see `BackgroundEffect`).
-    private nonisolated func renderEffect(_ effect: BackgroundEffect, custom: CGImage?,
+    private nonisolated func renderEffect(_ effect: BackgroundEffect, custom: CGImage?, version: UInt64,
                                           width w: Int, height h: Int, buffer: CVPixelBuffer) {
         guard effect.isOn else { return }
         let request = VNGeneratePersonSegmentationRequest()
@@ -315,7 +347,21 @@ public final class CameraCapture: NSObject, ObservableObject {
             }
         }
         guard let out else { return }
-        Task { @MainActor [weak self] in self?.effectImage = out }
+        // Generation through publication: a newer effect set (change,
+        // switch, or off) while this pass ran discards it — stale
+        // frames never overwrite the current tile. Checked here (saves
+        // the hop) and again on main (closes the hop race: an off in
+        // between must win over this frame).
+        let (_, _, nowVersion) = effectBox.current()
+        guard Self.mayPublishEffect(configVersion: version, currentVersion: nowVersion,
+                                    effectOn: effect.isOn) else { return }
+        Task { @MainActor [weak self, version] in
+            guard let self else { return }
+            let (curEffect, _, now) = self.effectBox.current()
+            guard Self.mayPublishEffect(configVersion: version, currentVersion: now,
+                                        effectOn: curEffect.isOn) else { return }
+            self.effectImage = out
+        }
     }
 }
 
@@ -377,14 +423,32 @@ private final class EffectConfigBox: @unchecked Sendable {
     private let lock = NSLock()
     private var effect = BackgroundEffect.off
     private var custom: CGImage?
+    /// Bumped on every set: in-flight effect passes carry theirs and
+    /// drop the publication when a newer config superseded them.
+    private var version: UInt64 = 0
     func set(effect: BackgroundEffect, custom: CGImage?) {
         lock.lock(); defer { lock.unlock() }
         self.effect = effect
         self.custom = custom
+        version &+= 1
     }
-    func current() -> (BackgroundEffect, CGImage?) {
+    func current() -> (BackgroundEffect, CGImage?, UInt64) {
         lock.lock(); defer { lock.unlock() }
-        return (effect, custom)
+        return (effect, custom, version)
+    }
+}
+
+/// Frame-queue generation (delegate/push queues + main): bumped on
+/// every stop so frames queued before it never reach the released core
+/// slot — obsolete pushes drain, never land. Lock-guarded.
+private final class FrameEpoch: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: UInt64 = 0
+    func bump() {
+        lock.lock(); defer { lock.unlock() }; value &+= 1
+    }
+    var current: UInt64 {
+        lock.lock(); defer { lock.unlock() }; return value
     }
 }
 
@@ -417,6 +481,14 @@ private final class StreamEncoderBox: @unchecked Sendable {
     private let lock = NSLock()
     private var encoder: H264StreamEncoder?
     private var dims = (0, 0)
+    /// Bumped on every reset (live-send off / stop): an encode already
+    /// in flight carries its pre-encode generation and drops the batch
+    /// instead of pushing it after the send permit was revoked.
+    private var sendGen: UInt64 = 0
+
+    var generation: UInt64 {
+        lock.lock(); defer { lock.unlock() }; return sendGen
+    }
 
     /// HWACCEL: the capture buffer (IOSurface) goes straight to the
     /// hardware encoder — no pack copy.
@@ -438,6 +510,7 @@ private final class StreamEncoderBox: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         encoder = nil
         dims = (0, 0)
+        sendGen &+= 1
     }
 }
 
@@ -553,7 +626,9 @@ extension CameraCapture: AVCaptureVideoDataOutputSampleBufferDelegate {
         // Self-view effect preview (local only): throttled + one in
         // flight on its own queue, so Vision never slows the push path.
         // No frame is allocated here — the pixel buffer rides read-only.
-        let (fxEffect, fxCustom) = effectBox.current()
+        // The pass carries its config version and drops the publication
+        // when a newer effect set superseded it.
+        let (fxEffect, fxCustom, fxVersion) = effectBox.current()
         if fxEffect.isOn, effectInFlight.get() == false,
            effectGate.take(nowMs: CameraStatsGate.nowMs(), minIntervalMs: Self.effectMinIntervalMs) {
             effectInFlight.set(true)
@@ -562,14 +637,22 @@ extension CameraCapture: AVCaptureVideoDataOutputSampleBufferDelegate {
             nonisolated(unsafe) let fxPixels = pixels
             fxQueue.async { [weak self] in
                 defer { fxFlight.set(false) }
-                self?.renderEffect(fxEffect, custom: fxCustom, width: w, height: h, buffer: fxPixels)
+                self?.renderEffect(fxEffect, custom: fxCustom, version: fxVersion,
+                                   width: w, height: h, buffer: fxPixels)
             }
         }
+        // Generation at capture time: a stop in between invalidates this
+        // frame — the worker drains it instead of pushing to the
+        // released slot.
+        let epoch = frameEpoch.current
+        let frameEpochBox = frameEpoch
         worker.async { [weak self] in
             defer {
                 pool.checkin(packed)
                 gate.leave()
             }
+            // Obsolete (pre-stop) frame: drain, never push.
+            guard epoch == frameEpochBox.current else { return }
             do {
                 let s = try RustCore.cameraPush(
                     pixels: packed, width: w, height: h, fmt: "bgra")
@@ -581,10 +664,19 @@ extension CameraCapture: AVCaptureVideoDataOutputSampleBufferDelegate {
                     // Live send: VT-encode + push NALs; transient failures
                     // drop the frame and nothing replaces it (no black-IDR
                     // fallback: with the camera off, no video is sent).
+                    // The outgoing batch is the RAW frame — the effect tap
+                    // above only feeds the self preview. The permit is
+                    // re-checked after the encode: a setLiveSend(false) or
+                    // stop mid-encode revokes it, and the batch drops
+                    // instead of pushing after the send was turned off.
+                    let sendEpoch = box.generation
                     do {
                         let nals = try box.encode(pixelBuffer: frame)
                         // Empty = rate-control drop: nothing to send.
-                        if !nals.isEmpty { _ = try RustCore.videoSendPush(nals: nals) }
+                        guard !nals.isEmpty else { return }
+                        guard Self.mayPushLiveSend(flagOn: flag.get(), epoch: sendEpoch,
+                                                   currentEpoch: box.generation) else { return }
+                        _ = try RustCore.videoSendPush(nals: nals)
                     } catch {
                         // First failure surfaces; the rest stay silent.
                         if counts.current == 1 {

@@ -13,7 +13,6 @@ struct CallsSettingsPane: View {
     @Bindable var settings: CallSettings
     let devices: CallDevices
     let model: WindowModel?
-    @State private var previewOn = false
     /// Evidence (demo route `settings/calls?test=1`): open the device test sheet at once.
     @MainActor static var evidenceOpenTest = false
     @State private var testing = CallsSettingsPane.evidenceOpenTest
@@ -56,9 +55,21 @@ struct CallsSettingsPane: View {
                 }
             }
             Section("Camera") {
-                Toggle("Preview camera", isOn: $previewOn)
+                // Mutual exclusion: a live call owns the one shared
+                // global core camera, so the preview stays off while it
+                // is up (and stops if a call starts under it).
+                Toggle("Preview camera", isOn: Binding(get: { devices.previewWanted },
+                                                       set: { devices.setSettingsPreview($0) }))
+                    .disabled(callActive)
+                if callActive {
+                    Text("Preview is unavailable during a call.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                if let e = devices.error {
+                    Text(e).font(.caption).foregroundStyle(.secondary)
+                }
                 CallTileView(tile: CallTile(id: "self", name: model?.ownDisplayName ?? "You", kind: .selfView,
-                                            speaking: false, muted: false, cameraOn: previewOn),
+                                            speaking: false, muted: false, cameraOn: devices.previewWanted),
                              camera: devices.capture)
                     .aspectRatio(16.0 / 9.0, contentMode: .fit)
                     .frame(width: 240)
@@ -88,10 +99,17 @@ struct CallsSettingsPane: View {
         .onAppear { devices.setLevelWanted(true, by: .settings) }
         .onDisappear {
             devices.setLevelWanted(false, by: .settings)
-            previewOn = false
+            // Explicit stop on disappear (never relies on a state
+            // round-trip to release the shared camera).
+            devices.setSettingsPreview(false)
         }
-        .onChange(of: previewOn) { _, on in devices.setSettingsPreview(on) }
+        .onChange(of: callActive) { _, active in
+            if active { devices.setSettingsPreview(false) }
+        }
     }
+
+    /// A live call owns the shared camera; the Settings preview yields.
+    private var callActive: Bool { model?.call?.ended == false }
 
     private func startTestCall() {
         guard let m = model else { return }

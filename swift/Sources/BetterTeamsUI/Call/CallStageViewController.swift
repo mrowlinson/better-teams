@@ -12,6 +12,7 @@
 // toolbar and the Call menu, never in the stage (no bottom bar).
 import AppKit
 import AVFoundation
+import Combine
 import OstMacCore
 import SwiftUI
 
@@ -113,12 +114,14 @@ struct CallStageView: View {
     @Environment(\.windowModel) private var model
     @Environment(\.contentTextScale) private var scale
 
+    private var captureError: String? { call.controlsError }
+
     var body: some View {
         Group {
             if session.isMeeting, !session.joined {
                 PreJoinView(session: session, status: status, canJoin: meetings.pendingJoin != nil)
             } else if let video = session.meetingVideo {
-                MeetingVideoStage(session: session, video: video, status: status)
+                MeetingVideoStage(session: session, video: video, status: status, captureError: captureError)
             } else if session.video {
                 videoStage
             } else {
@@ -147,6 +150,16 @@ struct CallStageView: View {
                     .frame(maxWidth: 480)
                     .accessibilityAddTraits(.updatesFrequently)
             }
+            // Capture-leg failures from this stage's own toolbar/menu
+            // commands (Record/Transcribe) read back here, not just in
+            // the meeting details card.
+            if let err = call.controlsError {
+                Text(err)
+                    .font(AppFont.body(scale))
+                    .foregroundStyle(Palette.failed)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 480)
+            }
             TileGridLayout(spacing: 8) {
                 ForEach(tiles) { t in
                     CallTileView(tile: t, camera: session.camera, blurred: session.selfBlur,
@@ -160,10 +173,23 @@ struct CallStageView: View {
     }
 
     /// 1:1 video call (VIDEO1): the remote video fills the stage, the
-    /// self view floats bottom-trailing as a picture-in-picture.
+    /// self view floats bottom-trailing as a picture-in-picture. A
+    /// capture-leg failure from this stage's own Record/Transcribe
+    /// commands reads back top-leading.
     private var videoStage: some View {
         let own = tiles.first { $0.kind == .selfView }
         return ZStack(alignment: .bottomTrailing) {
+            if let err = captureError {
+                Text(err)
+                    .font(AppFont.body(scale))
+                    .foregroundStyle(Palette.failed)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .padding(12)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    .zIndex(1)
+            }
             // 1:1: the one remote participant (meeting video: a tile per
             // `remoteVideos` entry in the grid).
             RemoteVideoTile(model: session.remoteVideos.values.first, name: session.peerName ?? session.title,
@@ -216,6 +242,20 @@ struct CallStageView: View {
 /// tap; the raw preview layer stays up until the first processed frame
 /// (never a blank tile), labeled as unprocessed while an effect is
 /// requested (never a silent raw-frame swap).
+/// The effect claim for one self-view tile's accessibility label.
+/// Self-preview only (the outgoing media is always the raw frame):
+/// claims a processed background only while a processed frame is
+/// actually up, says the fallback is unprocessed otherwise, and never
+/// claims anything with the camera off. Pure so tests pin it.
+func callTileEffectAccessibility(cameraOn: Bool, blurred: Bool, effect: BackgroundEffect,
+                                 effectReady: Bool) -> String? {
+    guard cameraOn, blurred else { return nil }
+    if effectReady {
+        return (effect.isReplace ? "background replaced" : "background blurred") + ", self preview only"
+    }
+    return "background effect unavailable, showing unprocessed preview"
+}
+
 struct CallTileView: View {
     let tile: CallTile
     let camera: CameraCapture?
@@ -224,6 +264,12 @@ struct CallTileView: View {
     var onToggleBlur: (() -> Void)? = nil
     var onBackgroundEffect: ((BackgroundEffect) -> Void)? = nil
     @Environment(\.contentTextScale) private var scale
+    // Tracks processed-frame presence so the effect claim in
+    // `accessibility` flips the moment a frame lands or drops (never
+    // a stale "blurred" over the raw fallback, or vice versa). The
+    // body also reads the current frame (covers a frame already up at
+    // appear); unchanged values never re-render.
+    @State private var effectUp = false
 
     var body: some View {
         ZStack {
@@ -243,11 +289,20 @@ struct CallTileView: View {
                     ForEach(BuiltInBackground.allCases) { bg in
                         Button(bg.title) { apply(.replace(bg)) }
                     }
+                    // The outgoing media is always the raw frame —
+                    // effects change only this self preview.
+                    Text("Self-view preview only")
                 }
             }
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(accessibility)
+        .onReceive(effectPublisher) { effectUp = $0 != nil }
+    }
+
+    /// Processed-frame presence (nil camera never publishes).
+    private var effectPublisher: AnyPublisher<CGImage?, Never> {
+        camera?.$effectImage.eraseToAnyPublisher() ?? Just(nil).eraseToAnyPublisher()
     }
 
     @ViewBuilder
@@ -306,8 +361,12 @@ struct CallTileView: View {
         if tile.muted { parts.append("muted") }
         if tile.kind == .selfView {
             parts.append(tile.cameraOn ? "camera on" : "camera off")
-            if blurred, tile.cameraOn {
-                parts.append(effect.isReplace ? "background replaced" : "background blurred")
+            // No camera (demo/evidence) renders ground-truth effects in
+            // the scene itself; live needs a processed frame up.
+            let ready = effectUp || camera?.effectImage != nil || camera == nil
+            if let claim = callTileEffectAccessibility(cameraOn: tile.cameraOn, blurred: blurred,
+                                                      effect: effect, effectReady: ready) {
+                parts.append(claim)
             }
         }
         return parts.joined(separator: ", ")

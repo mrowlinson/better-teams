@@ -293,9 +293,13 @@ public final class CallSession {
     }
 
     public var controls: CallControlsState {
+        // Demo stores flip the legs locally with no core to refuse, so
+        // "connected" there means joined (the operation always lands);
+        // live legs need the slot's actual connection.
         CallControlsState(joined: joined, muted: joined ? muted : !preMicOn,
                           cameraOn: joined ? cameraOn : preCameraOn, sharing: sharing,
-                          recording: recording, transcribing: transcribing)
+                          recording: recording, transcribing: transcribing,
+                          connected: connected || (store?.isDemo == true))
     }
 
     /// Status-line capture suffix (meetrecord): words, never color alone.
@@ -590,16 +594,31 @@ public final class CallSession {
 
     /// Share Screen (⇧⌘E): the system `SCContentSharingPicker` through
     /// the core share model; demo flips a local flag (no capture).
+    /// A second tap while the picker is up or the stream is starting
+    /// cancels that pending acquisition instead of no-op'ing (or
+    /// re-picking): the tap owns the whole bring-up, not just the live
+    /// leg. Pure decision in `shareToggleWantsStop` so tests pin it.
     public func toggleShare() {
         guard joined, !ended else { return }
         if live, let app = model?.app {
             if shareSub == nil {
                 shareSub = app.screenShare.$session.sink { [weak self] s in self?.mirror(sharing: s.phase.isLive) }
             }
-            if sharing { app.screenShare.stop() } else { app.screenShare.start() }
+            if Self.shareToggleWantsStop(sharing: sharing, phase: app.screenShare.phase) {
+                app.screenShare.stop()
+            } else {
+                app.screenShare.start()
+            }
         } else {
             mirror(sharing: !sharing)
         }
+    }
+
+    /// Whether the share toggle stops (true) or starts (false): live
+    /// sharing stops, and so does a pending pick or bring-up — only an
+    /// idle/failed/stopped share starts a new pick.
+    nonisolated static func shareToggleWantsStop(sharing: Bool, phase: ScreenSharePhase) -> Bool {
+        sharing || phase == .picking || phase == .starting
     }
 
     /// Devices popover, anchored to the Devices toolbar button of this
@@ -647,10 +666,19 @@ public final class CallSession {
         pushToTalkHeld = false
         pushToTalkGen += 1
         removePushToTalkMonitor()
+        // Own pending acquisitions: cancel the camera bring-up and
+        // invalidate its generation, so a late permission callback can
+        // neither start capture nor revert state after teardown.
+        cameraTask?.cancel()
+        cameraTask = nil
+        camGen &+= 1
         if live {
             store?.cameraHook = nil
             if store?.cameraOn == true { store?.setCameraOn(false) }
-            if sharing { model?.app?.screenShare.stop() }
+            // Unconditional: a pending pick/bring-up (not yet live, so
+            // `sharing` is false) must die with the call — stop() is a
+            // safe no-op when idle.
+            model?.app?.screenShare.stop()
         } else if video, store?.cameraOn == true {
             store?.setCameraOn(false) // demo: the next call starts camera-off
         }
@@ -811,16 +839,43 @@ public final class CallSession {
         pushTick()
     }
 
+    /// Pending camera bring-up (permission request), owned so teardown
+    /// can cancel it. Late callbacks are rejected by call generation.
+    @ObservationIgnored private var cameraTask: Task<Void, Never>?
+    /// Camera acquisition generation: bumped on every new bring-up,
+    /// every explicit off, and teardown.
+    @ObservationIgnored private var camGen = 0
+    /// Camera permission probe (default hits hardware; tests inject).
+    @ObservationIgnored var cameraAccess: () async -> Bool = { await CameraCapture.requestAccess() }
+
     /// Local camera for the self view (pre-join preview and in-call).
+    /// Denied access reverts the toggle instead of leaving a phantom
+    /// "on" with no stream, and records the failure for the stage.
     private func setLocalCamera(_ on: Bool) {
         guard let camera else { return }
+        camGen &+= 1
+        let gen = camGen
         guard on else {
             camera.setLiveSend(false)
             camera.stop()
             return
         }
-        Task { @MainActor [weak self] in
-            guard await CameraCapture.requestAccess(), let self, !self.ended else { return }
+        cameraTask?.cancel()
+        let access = cameraAccess
+        cameraTask = Task { @MainActor [weak self] in
+            let granted = await access()
+            guard let self, !Task.isCancelled, !self.ended, gen == self.camGen else { return }
+            guard granted else {
+                // Truthful state: no stream, so no "on" indicator.
+                if self.joined {
+                    self.store?.setCameraOn(false)
+                } else {
+                    self.preCameraOn = false
+                    self.pushControls()
+                }
+                self.store?.noteCameraFailure("Camera access denied — allow camera access to preview video.")
+                return
+            }
             let wantsCamera = self.joined ? self.cameraOn : self.preCameraOn
             guard wantsCamera else { return }
             camera.setLiveSend(self.store?.call?.liveMedia == true)

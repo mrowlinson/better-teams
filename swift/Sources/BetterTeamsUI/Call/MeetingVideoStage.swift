@@ -15,6 +15,10 @@ struct MeetingVideoStage: View {
     let session: CallSession
     @ObservedObject var video: MeetingVideoModel
     let status: String
+    /// Capture-leg failure from this stage's own Record/Transcribe
+    /// commands (a snapshot: the owning `CallStageView` observes the
+    /// store and re-passes it on every change).
+    let captureError: String?
     @Environment(\.windowModel) private var model
     @Environment(\.contentTextScale) private var scale
 
@@ -44,6 +48,16 @@ struct MeetingVideoStage: View {
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: 480)
                     .accessibilityAddTraits(.updatesFrequently)
+            }
+            // Capture-leg failures from this stage's own toolbar/menu
+            // commands (Record/Transcribe) read back here, next to the
+            // connection state.
+            if let err = captureError {
+                Text(err)
+                    .font(AppFont.body(scale))
+                    .foregroundStyle(Palette.failed)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 480)
             }
             meetLocalBar
             layout {

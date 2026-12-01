@@ -18,6 +18,11 @@ public struct CallControl: Equatable, Sendable {
 /// (a muted mic shows `mic.slash.fill`); the label names the action.
 public struct CallControlsState: Equatable, Sendable {
     public var joined: Bool
+    /// Live media leg is connected. Record/Transcribe need this, not
+    /// just `joined`: the core refutes capture until the slot reports
+    /// `connected` (see `CallStore.captureRefusal`), and person calls
+    /// are `joined` from placement, before any connection exists.
+    public var connected: Bool
     public var muted: Bool
     public var cameraOn: Bool
     public var sharing: Bool
@@ -27,8 +32,10 @@ public struct CallControlsState: Equatable, Sendable {
     public var transcribing: Bool
 
     public init(joined: Bool, muted: Bool, cameraOn: Bool, sharing: Bool,
-               recording: Bool = false, transcribing: Bool = false) {
+               recording: Bool = false, transcribing: Bool = false,
+               connected: Bool = false) {
         self.joined = joined
+        self.connected = connected
         self.muted = muted
         self.cameraOn = cameraOn
         self.sharing = sharing
@@ -58,21 +65,26 @@ public struct CallControlsState: Equatable, Sendable {
     }
 
     /// Server-side recording (meetrecord): starting also starts
-    /// transcription (the full flow); stopping ends both legs. Needs a
-    /// joined call — the core refutes anything earlier.
+    /// transcription (the full flow); stopping ends both legs. Needs
+    /// a connected call — the core refutes anything earlier.
     public var record: CallControl {
         recording
-            ? CallControl(symbol: "stop.circle", label: "Stop", menuTitle: "Stop Recording", enabled: joined)
-            : CallControl(symbol: "record.circle", label: "Record", menuTitle: "Start Recording", enabled: joined)
+            ? CallControl(symbol: "stop.circle", label: "Stop", menuTitle: "Stop Recording",
+                          enabled: joined && connected)
+            : CallControl(symbol: "record.circle", label: "Record", menuTitle: "Start Recording",
+                          enabled: joined && connected)
     }
 
-    /// Server-side transcription only (meetrecord): may start alongside
-    /// a running recording and stops without touching it.
+    /// Server-side transcription only (meetrecord): follows the
+    /// transcription leg alone (stopping leaves a running recording
+    /// untouched), so both legs running still offers Stop. Needs a
+    /// connected call like recording.
     public var transcribe: CallControl {
         transcribing
-            ? CallControl(symbol: "stop.circle", label: "Stop", menuTitle: "Stop Transcription", enabled: joined)
+            ? CallControl(symbol: "stop.circle", label: "Stop", menuTitle: "Stop Transcription",
+                          enabled: joined && connected)
             : CallControl(symbol: "captions.bubble", label: "Transcribe", menuTitle: "Start Transcription",
-                          enabled: joined)
+                          enabled: joined && connected)
     }
 
     func control(_ id: CommandID) -> CallControl? {
