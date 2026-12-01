@@ -358,4 +358,102 @@ final class CalendarWeekTests: XCTestCase {
         XCTAssertTrue(store.meetings.contains(where: { $0.id == "W1" }))
         XCTAssertNil(store.cancelingID)
     }
+
+    // MARK: - review-misc4 group 3 (wire keys, in-range dates, unique IDs)
+
+    /// Day keys stay Gregorian when the display calendar is not (a
+    /// Buddhist calendar would otherwise shift the year to 2569).
+    func testDayKeysUseGregorianForNonGregorianCalendar() {
+        var cal = Calendar(identifier: .buddhist)
+        cal.timeZone = TimeZone(identifier: "UTC")!
+        cal.firstWeekday = 2
+        let keys = CalWeek.dayKeys(weekStart: Self.monday(), calendar: cal)
+        XCTAssertEqual(keys.first, "2026-09-28")
+        XCTAssertEqual(keys.count, 7)
+        XCTAssertEqual(keys.last, "2026-10-04")
+    }
+
+    /// Tuesday-start weeks keep only rows inside the asked week
+    /// (Monday-anchored offsets spill past the end otherwise).
+    func testDemoWeekStaysInRangeForTuesdayStart() throws {
+        let gate = try XCTUnwrap(DemoGate.launch(args: ["--demo"]))
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "UTC")!
+        cal.firstWeekday = 3 // Tuesday
+        // Tuesday 2026-09-29 00:00 UTC.
+        let tuesday = cal.date(from: DateComponents(year: 2026, month: 9, day: 29))!
+        let start = Int64(tuesday.timeIntervalSince1970)
+        let end = tuesday.addingTimeInterval(7 * 86_400)
+        let rows = CalendarDemo.week(gate, start: start, calendar: cal).meetings
+        XCTAssertFalse(rows.isEmpty)
+        for r in rows {
+            let s = try XCTUnwrap(CalendarTime.instant(r.start, zone: "UTC"), "unparseable start: \(r.start ?? "?")")
+            XCTAssertTrue(s >= tuesday && s < end, "\(r.id) at \(r.start ?? "?") spills outside the week")
+        }
+    }
+
+    /// Series instances stay inside [from, to) (whole boundary weeks
+    /// page in; only overlapping rows come back).
+    func testDemoInstancesStayInRange() throws {
+        let gate = try XCTUnwrap(DemoGate.launch(args: ["--demo"]))
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "UTC")!
+        cal.firstWeekday = 2
+        let from = cal.date(from: DateComponents(year: 2026, month: 9, day: 28))!
+        let to = from.addingTimeInterval(10 * 86_400) // through Oct 7
+        let rows = CalendarDemo.instances(
+            gate, series: "demo-cal-standup-series", from: from, to: to, calendar: cal)
+        XCTAssertFalse(rows.isEmpty)
+        for r in rows {
+            let s = try XCTUnwrap(CalendarTime.instant(r.start, zone: "UTC"))
+            XCTAssertTrue(s >= from && s < to, "\(r.id) at \(r.start ?? "?") spills outside [from, to)")
+        }
+    }
+
+    /// Budget meetings and weekly overlay occurrences carry unique IDs
+    /// (the same static id every week collides across weeks).
+    func testDemoBudgetAndOverlayIDsUnique() throws {
+        let gate = try XCTUnwrap(DemoGate.launch(args: ["--demo"]))
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "UTC")!
+        cal.firstWeekday = 2
+        let thisWeek = CalWeek.startOfWeek(containing: Date(), calendar: cal)
+        let lastWeek = cal.date(byAdding: .day, value: -7, to: thisWeek)!
+        let curIDs = Set(CalendarDemo.week(
+            gate, start: Int64(thisWeek.timeIntervalSince1970), calendar: cal).meetings.map(\.id))
+        let lastIDs = Set(CalendarDemo.week(
+            gate, start: Int64(lastWeek.timeIntervalSince1970), calendar: cal).meetings.map(\.id))
+        XCTAssertTrue(curIDs.isDisjoint(with: lastIDs), "budget ids: \(curIDs.intersection(lastIDs))")
+        let o1 = CalendarDemo.overlayMeetings(
+            weekStart: Int64(thisWeek.timeIntervalSince1970), calendar: cal).map(\.meetingId)
+        let o2 = CalendarDemo.overlayMeetings(
+            weekStart: Int64(lastWeek.timeIntervalSince1970), calendar: cal).map(\.meetingId)
+        XCTAssertEqual(o1.count, 2)
+        XCTAssertTrue(Set(o1).isDisjoint(with: Set(o2)))
+        let o1Again = CalendarDemo.overlayMeetings(
+            weekStart: Int64(thisWeek.timeIntervalSince1970), calendar: cal).map(\.meetingId)
+        XCTAssertEqual(o1, o1Again, "same week, stable ids")
+    }
+
+    /// Non-owner free/busy blocks clip to [from, to) (boundary days
+    /// otherwise leak blocks outside the asked range).
+    func testFreeBusyClippedToRange() throws {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "UTC")!
+        let day = cal.date(from: DateComponents(year: 2026, month: 9, day: 29))!
+        let from = day.addingTimeInterval(23 * 3600 + 1800) // 23:30
+        let to = day.addingTimeInterval(24 * 3600 + 1800) // next day 00:30
+        let busy = CalendarDemo.freeBusy(
+            ["someone@example.com"], rows: [], from: from, to: to, calendar: cal)
+        XCTAssertFalse(busy.isEmpty)
+        for b in busy[0].blocks {
+            XCTAssertTrue(b.start >= from && b.end <= to, "block \(b.start)–\(b.end) leaks outside [from, to)")
+        }
+        // Sanity: a wide range still yields blocks (clipping drops
+        // nothing in range).
+        let wide = CalendarDemo.freeBusy(
+            ["someone@example.com"], rows: [], from: day, to: day.addingTimeInterval(2 * 86_400),
+            calendar: cal)
+        XCTAssertFalse(wide[0].blocks.isEmpty)
+    }
 }

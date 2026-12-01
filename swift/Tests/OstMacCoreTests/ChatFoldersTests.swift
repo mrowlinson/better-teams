@@ -255,6 +255,38 @@ final class ChatFoldersTests: XCTestCase {
         XCTAssertEqual(all.map(\.id), chats.map(\.id))
     }
 
+    // MARK: review-misc4 group 7 (one projection)
+
+    /// The filter honors Teams assignments exactly like
+    /// `FolderStore.folderID(for:)` (manual wins, then Teams, then the
+    /// first matching rule) — one projection, not two.
+    func testFilterMatchesFolderIDProjection() {
+        let store = makeStore()
+        let work = store.createFolder(name: "Work")!
+        _ = store.addRule(FolderRule(folderID: work.id, kind: .group))
+        // Teams files c1/c2 under its own folder; the owner moves c2
+        // to Work here.
+        store.applyServer([ServerChatFolder(id: "tfun", name: "TeamsFun", item_ids: ["c1", "c2"])])
+        store.assign(chatID: "c2", folderID: work.id)
+        let chats = [
+            chat(id: "c1", name: "One", group: true), // rule says Work, Teams says tfun
+            chat(id: "c2", name: "Two", group: true), // rule + Teams say otherwise, manual wins
+            chat(id: "c3", name: "Three", group: true), // rule only
+            chat(id: "c4", name: "Four"), // nowhere
+        ]
+        XCTAssertEqual(store.folderID(for: chats[0]), "tfun")
+        XCTAssertEqual(store.folderID(for: chats[1]), work.id)
+        XCTAssertEqual(store.folderID(for: chats[2]), work.id)
+        XCTAssertNil(store.folderID(for: chats[3]))
+        for folder in [work.id, "tfun"] {
+            let filtered = FolderResolve.filter(
+                chats, folderID: folder, rules: store.rules, overrides: store.overrides,
+                serverAssignments: store.serverAssignments).map(\.id)
+            let expected = chats.filter { store.folderID(for: $0) == folder }.map(\.id)
+            XCTAssertEqual(filtered, expected, "folder \(folder)")
+        }
+    }
+
     func testSelectionSurvivesSwitchWhenVisible() {
         let visible = [
             chat(id: "8:alice", name: "Alice"),

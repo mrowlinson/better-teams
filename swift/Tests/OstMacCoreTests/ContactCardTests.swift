@@ -198,10 +198,13 @@ final class ContactCardTests: XCTestCase {
         a.request(ref)   // in flight: deduped
         try await waitUntil { a.slot(for: ref).image != nil }
         XCTAssertEqual(log.entries.count, 1)
+        // Disk writes land behind (off-main): wait for meta + bytes.
+        try await waitUntil { Self.dirFileCount(dir) == 2 }
 
-        // Next launch: photo is there before any network (no initials flash).
+        // Next launch: photo fills in from disk with no network (no initials flash).
         let b = ProfilePhotoStore(directory: ContactDirectory(), cacheDir: dir, fetcher: fetcher)
-        XCTAssertNotNil(b.slot(for: ref).image)
+        try await waitUntil { b.slot(for: ref).image != nil }
+        XCTAssertEqual(log.entries.count, 1, "disk prefill costs no fetch")
         b.request(ref)   // fresh (24 h default max-age): no fetch
         XCTAssertEqual(log.entries.count, 1)
 
@@ -252,6 +255,226 @@ final class ContactCardTests: XCTestCase {
     func testMaxAgeHeader() {
         XCTAssertEqual(GraphPhotoFetcher.parseMaxAge("private, max-age=3600"), 3600)
         XCTAssertNil(GraphPhotoFetcher.parseMaxAge("no-cache"))
+    }
+
+    private static func dirFileCount(_ dir: URL) -> Int {
+        (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil))?.count ?? 0
+    }
+
+    // MARK: review-misc4 group 1 (validators, TTL, bounds, upgrade)
+
+    func testMaxAgeZeroIsImmediateStale() {
+        XCTAssertEqual(GraphPhotoFetcher.parseMaxAge("max-age=0"), 0)
+        XCTAssertNil(GraphPhotoFetcher.parseMaxAge("max-age=-5"))
+        XCTAssertNil(GraphPhotoFetcher.parseMaxAge("max-age=abc"))
+    }
+
+    @MainActor
+    func testValidatorGatedOnUsableImage() async throws {
+        // Populate disk, then lose the bytes but keep the meta.
+        let dir = tempDir()
+        let seedLog = FetchLog()
+        let seed = ProfilePhotoStore(directory: ContactDirectory(), cacheDir: dir) { key, _ in
+            seedLog.add(key, nil)
+            return PhotoFetchResult(status: 200, data: Self.png, etag: "e1")
+        }
+        let ref = ContactRef(name: "Tom Becker", userID: "u1")
+        seed.request(ref)
+        try await waitUntil { seed.slot(for: ref).image != nil }
+        try await waitUntil { Self.dirFileCount(dir) == 2 }
+        let urls = try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
+        for u in urls where u.pathExtension == "img" { try FileManager.default.removeItem(at: u) }
+
+        // Meta (with ETag) but no bytes: the revalidate must carry no
+        // validator, so the server sends bytes instead of a 304.
+        let log = FetchLog()
+        let store = ProfilePhotoStore(directory: ContactDirectory(), cacheDir: dir) { key, etag in
+            log.add(key, etag)
+            if etag != nil { return PhotoFetchResult(status: 304) }
+            return PhotoFetchResult(status: 200, data: Self.png, etag: "e2")
+        }
+        store.request(ref)
+        try await waitUntil { store.slot(for: ref).image != nil }
+        XCTAssertEqual(log.entries.map(\.1), [nil], "no image, no validator")
+    }
+
+    @MainActor
+    func testBare304RefetchesInsteadOfEmptySlot() async throws {
+        let log = FetchLog()
+        var calls = 0
+        let store = ProfilePhotoStore(directory: ContactDirectory(), cacheDir: nil) { key, etag in
+            log.add(key, etag)
+            calls += 1
+            return calls == 1 ? PhotoFetchResult(status: 304) : PhotoFetchResult(status: 404)
+        }
+        store.request(ContactRef(name: "Tom Becker", userID: "u1"))
+        try await waitUntil { log.entries.count == 2 }
+        XCTAssertEqual(log.entries.map(\.1), [nil, nil])
+    }
+
+    @MainActor
+    func testFreshMetaWithoutImageRefetches() async throws {
+        // Disk holds fresh meta but the bytes are gone: the next
+        // appear refetches (no validator) instead of staying empty.
+        let dir = tempDir()
+        let seedLog = FetchLog()
+        let seed = ProfilePhotoStore(directory: ContactDirectory(), cacheDir: dir) { key, _ in
+            seedLog.add(key, nil)
+            return PhotoFetchResult(status: 200, data: Self.png, etag: "e1")
+        }
+        let ref = ContactRef(name: "Tom Becker", userID: "u1")
+        seed.request(ref)
+        try await waitUntil { seed.slot(for: ref).image != nil }
+        try await waitUntil { Self.dirFileCount(dir) == 2 }
+        let urls = try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
+        for u in urls where u.pathExtension == "img" { try FileManager.default.removeItem(at: u) }
+
+        let log = FetchLog()
+        let store = ProfilePhotoStore(directory: ContactDirectory(), cacheDir: dir) { key, etag in
+            log.add(key, etag)
+            return PhotoFetchResult(status: 200, data: Self.png, etag: "e2")
+        }
+        store.request(ref)
+        try await waitUntil { log.entries.count == 1 }
+        if let first = log.entries.first {
+            XCTAssertNil(first.1, "fresh meta, no bytes: unconditional GET")
+        } else {
+            XCTFail("no fetch ran")
+        }
+        try await waitUntil { store.slot(for: ref).image != nil }
+    }
+
+    @MainActor
+    func testSlotsBoundEvictsIdle() async throws {
+        ProfilePhotoStore.maxSlots = 2
+        defer { ProfilePhotoStore.maxSlots = 1000 }
+        let log = FetchLog()
+        let store = ProfilePhotoStore(directory: ContactDirectory(), cacheDir: nil) { key, etag in
+            log.add(key, etag)
+            return PhotoFetchResult(status: 404)
+        }
+        // Serial fetches: while one runs, the others sit queued
+        // (pending keys are eviction-proof), so the first fetch's
+        // completion deterministically evicts the oldest idle slot.
+        store.maxConcurrent = 1
+        let first = ContactRef(name: "P1", userID: "u1")
+        let s1 = store.slot(for: first)
+        store.request(first)
+        store.request(ContactRef(name: "P2", userID: "u2"))
+        store.request(ContactRef(name: "P3", userID: "u3"))
+        try await waitUntil { log.entries.count == 3 }
+        // The oldest idle slot is gone past the cap (a fresh slot is
+        // minted for it instead of returning the evicted one). Sleeps,
+        // not slot polls: polling would mint the slot back and refresh
+        // its recency ahead of the eviction.
+        for _ in 0 ..< 200 {
+            if store.slot(for: first) !== s1 { return }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTFail("oldest idle slot evicted past the cap")
+    }
+
+    @MainActor
+    func testDirectoryEmailOnlyConflictsNeverResolve() async {
+        let dir = ContactDirectory(searcher: { _ in [] })
+        dir.learn(name: "Sam Park", userID: nil, email: "a@example.com")
+        dir.learn(name: "Sam Park", userID: nil, email: "b@example.com")
+        XCTAssertNil(dir.ref(named: "sam park"), "two email-only contacts never resolve")
+        XCTAssertEqual(dir.conflicts["sam park"], ["a@example.com", "b@example.com"])
+        let found = await dir.resolve(name: "Sam Park")
+        XCTAssertNil(found)
+    }
+
+    @MainActor
+    func testDirectoryEmailOnlyUpgradesToId() {
+        let dir = ContactDirectory()
+        dir.learn(name: "Tom Becker", userID: nil, email: "tom@example.com")
+        XCTAssertEqual(dir.ref(named: "tom becker")?.graphKey, "tom@example.com")
+        dir.learn(name: "Tom Becker", userID: "u1", email: "tom@example.com")
+        XCTAssertEqual(dir.ref(named: "tom becker")?.userID, "u1")
+    }
+
+    @MainActor
+    func testDirectoryTransportFailureRetriesAfterCooldown() async {
+        var calls = 0
+        let dir = ContactDirectory(searcher: { name throws -> [TeamMember] in
+            calls += 1
+            if calls == 1 { throw CoreCallError.failed("boom") }
+            return [TeamMember(id: "u9", displayName: name, userId: "u9", email: nil)]
+        })
+        var t = Date()
+        dir.now = { t }
+        let first = await dir.resolve(name: "Zoe Park")
+        XCTAssertNil(first)
+        XCTAssertEqual(calls, 1)
+        let second = await dir.resolve(name: "Zoe Park")
+        XCTAssertNil(second, "cooldown: no retry yet")
+        XCTAssertEqual(calls, 1)
+        t = t.addingTimeInterval(301)
+        let third = await dir.resolve(name: "Zoe Park")
+        XCTAssertEqual(third?.userID, "u9")
+        XCTAssertEqual(calls, 2)
+    }
+
+    @MainActor
+    func testFullCardUpgradesHoverInFlight() async throws {
+        let calls = ContactLoadCounter()
+        let gate = DispatchSemaphore(value: 0)
+        let store = ContactStore(directory: ContactDirectory()) { ref, org in
+            calls.bump()
+            if !org { gate.wait() }
+            return ContactCard(profile: ContactProfile(id: ref.userID ?? "?", displayName: ref.name), orgLoaded: org)
+        }
+        let ref = ContactRef(name: "Tom Becker", userID: "u1")
+        store.load(ref)
+        store.load(ref, org: true)   // arrives mid-hover: upgrades, not dropped
+        gate.signal()
+        try await waitUntil { store.card(for: ref)?.orgLoaded == true }
+        XCTAssertEqual(calls.value, 2)
+    }
+
+    @MainActor
+    func testFullSectionsRefetchAfterFullTTL() async throws {
+        let calls = ContactLoadCounter()
+        let store = ContactStore(directory: ContactDirectory()) { ref, org in
+            calls.bump()
+            return ContactCard(profile: ContactProfile(id: ref.userID ?? "?", displayName: ref.name), orgLoaded: org)
+        }
+        store.ttl = 3600
+        store.fullTTL = 100
+        let t0 = Date()
+        store.now = { t0 }
+        let ref = ContactRef(name: "Tom Becker", userID: "u1")
+        store.load(ref, org: true)
+        try await waitUntil { store.card(for: ref)?.orgLoaded == true }
+        XCTAssertEqual(calls.value, 1)
+        store.now = { t0.addingTimeInterval(200) }   // hover fresh, full stale
+        store.load(ref)
+        XCTAssertEqual(calls.value, 1, "fresh hover serves hovers")
+        store.load(ref, org: true)
+        try await waitUntil { calls.value == 2 }
+    }
+
+    @MainActor
+    func testCardsBounded() async throws {
+        ContactStore.maxCards = 3
+        defer { ContactStore.maxCards = 500 }
+        let calls = ContactLoadCounter()
+        let store = ContactStore(directory: ContactDirectory()) { ref, org in
+            calls.bump()
+            return ContactCard(profile: ContactProfile(id: ref.userID ?? "?", displayName: ref.name), orgLoaded: org)
+        }
+        let refs = (1...5).map { ContactRef(name: "P\($0)", userID: "u\($0)") }
+        // Sequential: finishes land in order, so the evicted keys are
+        // exactly the two oldest.
+        for r in refs {
+            store.load(r)
+            try await waitUntil { store.card(for: r) != nil }
+        }
+        XCTAssertEqual(calls.value, 5)
+        XCTAssertNil(store.card(for: refs[0]), "oldest idle card evicted past the cap")
+        XCTAssertNil(store.card(for: refs[1]))
+        XCTAssertNotNil(store.card(for: refs[4]))
     }
 
     // MARK: helpers

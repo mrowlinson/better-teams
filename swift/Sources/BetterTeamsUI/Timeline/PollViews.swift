@@ -1,6 +1,7 @@
 // PollViews.swift — polls lane: vote + results card in the timeline,
 // and the create sheet in the composer. Native controls only
 // (buttons, text fields, toggles, progress bars); no web-look.
+import Combine
 import OstMacCore
 import SwiftUI
 
@@ -20,7 +21,12 @@ final class PollBallotModel: ObservableObject {
         self.messageID = messageID
         self.poll = PollRegistry.resolve(messageID: messageID, content: content, raw: raw)
         refresh()
+        // Votes are device-local until the server invoke lands: any
+        // registry change (this bubble or another voter) re-reads.
+        changes = PollRegistry.votesChanged.sink { [weak self] _ in self?.refresh() }
     }
+
+    private var changes: AnyCancellable?
 
     func refresh() {
         guard let poll else { return }

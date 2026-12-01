@@ -114,14 +114,19 @@ public enum FolderResolve {
 
     /// Folder filter stage: nil folder = every chat untouched (same
     /// array, same order); else only chats resolving to `folderID`,
-    /// order preserved exactly (filtering never re-sorts).
+    /// order preserved exactly (filtering never re-sorts). The same
+    /// projection as `FolderStore.folderID(for:)`: manual override
+    /// first, then the Teams assignment, then the first matching rule.
     public static func filter(
         _ chats: [ChatItem], folderID: String?,
-        rules: [FolderRule], overrides: [String: String]
+        rules: [FolderRule], overrides: [String: String],
+        serverAssignments: [String: String] = [:]
     ) -> [ChatItem] {
         guard let folderID else { return chats }
-        return chats.filter {
-            folderFor(chat: $0, rules: rules, overrides: overrides) == folderID
+        return chats.filter { chat in
+            if let manual = overrides[chat.id] { return manual == folderID }
+            if let server = serverAssignments[chat.id] { return server == folderID }
+            return folderFor(chat: chat, rules: rules, overrides: [:]) == folderID
         }
     }
 

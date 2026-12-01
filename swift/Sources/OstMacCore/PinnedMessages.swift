@@ -323,6 +323,12 @@ extension PinnedMessages {
         "Teams didn\u{2019}t take the pin for everyone (\(reason)). It stays on this Mac only."
     }
 
+    /// The pane's sentence for a refused shared unpin: the row is back,
+    /// so the user can retry it.
+    public static func unpinFailureMessage(reason: String) -> String {
+        "Teams didn\u{2019}t take the unpin (\(reason)). The pin is back — retry the unpin."
+    }
+
     /// One thread's pins after a server read: local-only pins stay;
     /// server pins (minus `dismissed`) replace the previous server set
     /// (pins unpinned in Teams drop). A pin already held keeps its
@@ -500,10 +506,12 @@ public final class PinnedMessageStore: ObservableObject {
         persist()
     }
 
-    /// Unpin one bubble. Unknown ids are a no-op (no write). Server
-    /// pins (§84) are recorded as dismissed; Graph-sourced ones send
-    /// Graph DELETE off-main, thread-sourced ones the `pinnedItems`
-    /// PUT-minus off-main (C6; returned task: tests await it).
+    /// Unpin one bubble. Unknown ids are a no-op (no write). The row
+    /// hides at once (local hide); a shared pin's persistent dismissal
+    /// lands only on a confirmed server DELETE/PUT-minus. A refused
+    /// server write restores the row and records why (the failure is
+    /// never swallowed by the hide, and a refetch keeps the pin).
+    /// Returned task: tests await it.
     @discardableResult
     public func unpin(chatID: String?, messageID: String) -> Task<Void, Never>? {
         guard let id = chatID?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -521,13 +529,43 @@ public final class PinnedMessageStore: ObservableObject {
         }
         persist()
         guard pin.isServer else { return nil }
-        dismissed[id, default: []].insert(mid)
-        persistDismissed()
-        guard let server else { return nil }
-        if let pinID = pin.graphPinID, !pinID.isEmpty {
-            return Task.blocking { try? server.unpin(chatID: id, pinID: pinID) }
+        guard let server else {
+            // No transport (demo): the local hide is the whole unpin.
+            dismissed[id, default: []].insert(mid)
+            persistDismissed()
+            return nil
         }
-        return Task.blocking { try? server.unpinThread(chatID: id, messageID: mid) }
+        return Task { @MainActor [weak self] in
+            let result: Result<Void, Error>
+            if let pinID = pin.graphPinID, !pinID.isEmpty {
+                result = await Task.blocking(operation: {
+                    Result { try server.unpin(chatID: id, pinID: pinID) }
+                }).value
+            } else {
+                result = await Task.blocking(operation: {
+                    Result { try server.unpinThread(chatID: id, messageID: mid) }
+                }).value
+            }
+            guard let self else { return }
+            switch result {
+            case .success:
+                self.dismissed[id, default: []].insert(mid)
+                self.persistDismissed()
+            case .failure(let error):
+                // Undo the hide: the server still lists the pin, so a
+                // refetch keeps it and the strip shows it again.
+                if !(self.map[id] ?? []).contains(where: { $0.messageID == mid }) {
+                    var restored = self.map[id] ?? []
+                    restored.append(pin)
+                    restored.sort { $0.pinnedAt < $1.pinnedAt }
+                    self.map[id] = restored
+                    self.persist()
+                }
+                let text = PinnedMessages.unpinFailureMessage(
+                    reason: PinnedMessages.failureReason(error))
+                if self.loadFailures[id] != text { self.loadFailures[id] = text }
+            }
+        }
     }
 
     /// Pin one bubble for everyone (C6 SERVER-STATE). The pin lands

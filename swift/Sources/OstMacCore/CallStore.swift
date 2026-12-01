@@ -659,7 +659,10 @@ public final class CallStore: ObservableObject {
         syncMediaPoll()
     }
 
-    private func run(_ label: String, _ work: @Sendable @escaping () throws -> CallResult) {
+    private func run(
+        _ label: String, _ work: @Sendable @escaping () throws -> CallResult,
+        after: (@Sendable () -> Void)? = nil
+    ) {
         let wasIncomingRing = call?.dir == "in" && call?.state == "ringing"
         if demo {
             // Offline echo: flip local state so the banner is exercisable.
@@ -704,18 +707,18 @@ public final class CallStore: ObservableObject {
         // V3: serialize commands — each FFI runs only after the prior
         // command's completion lands, in call order.
         let prior = commandTask
-        commandTask = Task { [weak self, work] in
+        commandTask = Task { [weak self, work, after] in
             await prior?.value
             await self?.executeCommand(
                 label: label, work: work, gen: gen,
-                wasIncomingRing: wasIncomingRing)
+                wasIncomingRing: wasIncomingRing, after: after)
         }
     }
 
     /// One serialized command completion, on the main actor.
     private func executeCommand(
         label: String, work: @Sendable @escaping () throws -> CallResult,
-        gen: Int, wasIncomingRing: Bool
+        gen: Int, wasIncomingRing: Bool, after: (@Sendable () -> Void)? = nil
     ) async {
         let result: Result<CallResult, Error>
         do {
@@ -741,6 +744,8 @@ public final class CallStore: ObservableObject {
                 reconcile(c)
             } else { refresh() }
             if let rej = r.rejection, r.accepted == false { error = rej }
+            // Post-join hook (placeLive unmutes only after the confirmed join).
+            after?()
         case let .failure(e):
             error = String(describing: e)
             refresh()
@@ -754,19 +759,19 @@ public final class CallStore: ObservableObject {
     }
 
     public func placeLive(threadID: String, timeoutSecs: Int32 = 30) {
-        run("place-live") {
-            MeetingChatUnmute.after(.join, chatID: threadID) // CHATSYNC3 R1: joining a meeting
-            return try RustCore.callPlaceLive(threadID: threadID, timeoutSecs: timeoutSecs)
-        }
+        // CHATSYNC3 R1: unmute only after the join is confirmed (before,
+        // the unmute fired while dialing and lost the race).
+        run("place-live", {
+            try RustCore.callPlaceLive(threadID: threadID, timeoutSecs: timeoutSecs)
+        }, after: { MeetingChatUnmute.after(.join, chatID: threadID) })
     }
 
     /// 1:1 video call with live media (VIDEO1): the invitation carries
     /// Audio + Video; the host pushes camera NALs and decodes remote AUs.
     public func placeLiveVideo(threadID: String, timeoutSecs: Int32 = 30) {
-        run("place-video") {
-            MeetingChatUnmute.after(.join, chatID: threadID) // CHATSYNC3 R1: joining a meeting
-            return try RustCore.callPlaceLiveVideo(threadID: threadID, timeoutSecs: timeoutSecs)
-        }
+        run("place-video", {
+            try RustCore.callPlaceLiveVideo(threadID: threadID, timeoutSecs: timeoutSecs)
+        }, after: { MeetingChatUnmute.after(.join, chatID: threadID) })
     }
 
     public func echo(timeoutSecs: Int32 = 30) {

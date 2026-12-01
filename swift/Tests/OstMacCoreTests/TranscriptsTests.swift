@@ -597,4 +597,66 @@ final class TranscriptsTests: XCTestCase {
         XCTAssertEqual(cues[1].text, "Thanks Ava. The Q3 numbers are up across the board.")
         XCTAssertEqual(cues[3].speaker, nil)
     }
+
+    // MARK: review-misc4 group 2 (VTT validation)
+
+    /// Signed components never parse (`Int` would accept the signs).
+    func testParserRejectsSignedTimestamps() {
+        let cues = parseVTT("""
+        WEBVTT
+
+        00:01.000 --> 00:02.000
+        <v Ava>kept
+
+        -00:03.000 --> 00:04.000
+        bad sign
+
+        +00:05.000 --> 00:06.000
+        bad plus
+
+        00:07.000 --> -00:08.000
+        bad end sign
+        """)
+        XCTAssertEqual(cues.count, 1)
+        XCTAssertEqual(cues[0].text, "kept")
+    }
+
+    /// Reversed intervals (end before start) are not cues.
+    func testParserRejectsReversedIntervals() {
+        let cues = parseVTT("""
+        WEBVTT
+
+        00:05.000 --> 00:02.000
+        backwards
+
+        00:01.000 --> 00:02.000
+        forwards
+        """)
+        XCTAssertEqual(cues.count, 1)
+        XCTAssertEqual(cues[0].text, "forwards")
+    }
+
+    /// Absurd hours fail instead of trapping the multiplication, and
+    /// non-digit components fail instead of parsing as zero. The
+    /// 16-digit hours fit `Int` but overflow `h * 3600` (pre-fix trap).
+    func testParserRejectsUnrepresentableDurations() {
+        let cues = parseVTT("""
+        WEBVTT
+
+        2562151000000000:00:00.000 --> 2562151000000000:00:01.000
+        overflow hours
+
+        0x:00:00.000 --> 00:00:01.000
+        hex hours
+
+        00:0a.000 --> 00:02.000
+        hex seconds
+
+        01:02:03.004 --> 01:02:04.005
+        fine
+        """)
+        XCTAssertEqual(cues.count, 1)
+        XCTAssertEqual(cues[0].startMs, ((1 * 3600) + (2 * 60) + 3) * 1000 + 4)
+        XCTAssertEqual(cues[0].endMs, ((1 * 3600) + (2 * 60) + 4) * 1000 + 5)
+    }
 }

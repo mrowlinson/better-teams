@@ -730,4 +730,22 @@ final class PlannerTests: XCTestCase {
         XCTAssertEqual(teamsFetches.value, 1)
         XCTAssertEqual(model.state, .loaded)
     }
+
+    // MARK: review-misc4 group 2 (validate before compute)
+
+    /// Out-of-range label categories throw before narrowing (a huge
+    /// value would trap the Int32 conversion; any other value would
+    /// mislabel server-side). Never reaches FFI.
+    func testLabelsRejectsOutOfRangeCategory() {
+        for bad in [0, -1, 7, 100, Int.max, Int.min] {
+            do {
+                try PlannerCore.labels(taskID: "t", etag: "e", category: bad, on: true)
+                XCTFail("category \(bad) must throw")
+            } catch let CoreCallError.failed(message) {
+                XCTAssertEqual(message, "Planner labels are 1 through 6.")
+            } catch {
+                XCTFail("wrong error for category \(bad): \(error)")
+            }
+        }
+    }
 }

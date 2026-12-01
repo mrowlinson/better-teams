@@ -73,9 +73,12 @@ public enum ChatListFormat {
     /// FolderStore snapshot; ingest/load never migrate membership.
     public static func filterFolder(
         _ chats: [ChatItem], folderID: String?,
-        rules: [FolderRule], overrides: [String: String]
+        rules: [FolderRule], overrides: [String: String],
+        serverAssignments: [String: String] = [:]
     ) -> [ChatItem] {
-        FolderResolve.filter(chats, folderID: folderID, rules: rules, overrides: overrides)
+        FolderResolve.filter(
+            chats, folderID: folderID, rules: rules, overrides: overrides,
+            serverAssignments: serverAssignments)
     }
 
     /// One-line `sender: preview` summary. Missing parts are dropped;

@@ -54,17 +54,25 @@ public enum ImagePreloadPolicy {
 
     /// Prefetch window: lookBehind above the viewport through lookAhead
     /// below it, clamped to the thread. With no viewport yet, the tail
-    /// (the reader lands at the bottom).
+    /// (the reader lands at the bottom). Caps clamp at zero and both
+    /// viewport ends clamp into the thread first: a stale viewport
+    /// outside the thread (or a negative cap) must never form an
+    /// inverted range.
     public static func window(
         messageCount: Int, viewport: Range<Int>?,
         lookAhead: Int = lookAhead, lookBehind: Int = lookBehind
     ) -> Range<Int> {
         guard messageCount > 0 else { return 0 ..< 0 }
+        let ahead = max(0, lookAhead)
+        let behind = max(0, lookBehind)
         guard let vp = viewport else {
-            return max(0, messageCount - lookAhead) ..< messageCount
+            return max(0, messageCount - ahead) ..< messageCount
         }
-        return max(0, vp.lowerBound - lookBehind)
-            ..< min(messageCount, vp.upperBound + lookAhead)
+        let lo = min(max(vp.lowerBound, 0), messageCount)
+        let hi = min(max(vp.upperBound, 0), messageCount)
+        let low = min(lo, hi)
+        let high = max(lo, hi)
+        return max(0, low - behind) ..< min(messageCount, high + ahead)
     }
 
     /// Steps from an index to the viewport (0 inside it, or without one).
@@ -103,12 +111,17 @@ public enum ImagePreloadPolicy {
     }
 
     /// Keep-zone for scheduled prefetches: the window ± farMargin.
-    /// Anything outside cancels (running) or drops (queued).
+    /// Anything outside cancels (running) or drops (queued). Ends
+    /// order and clamp like `window` (a negative margin or a stale
+    /// window must never form an inverted range).
     public static func keepRange(
         window: Range<Int>, messageCount: Int, farMargin: Int = farMargin
     ) -> Range<Int> {
-        max(0, window.lowerBound - farMargin)
-            ..< min(messageCount, window.upperBound + farMargin)
+        guard messageCount > 0 else { return 0 ..< 0 }
+        let m = max(0, farMargin)
+        let low = min(window.lowerBound, window.upperBound)
+        let high = max(window.lowerBound, window.upperBound)
+        return max(0, low - m) ..< min(messageCount, high + m)
     }
 }
 

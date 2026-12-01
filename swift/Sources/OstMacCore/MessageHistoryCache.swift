@@ -249,6 +249,7 @@ public final class MessageHistoryCache: @unchecked Sendable {
     /// Disk form: over the cap keeps the newest messages and drops the
     /// cursor (it points before the trimmed-away oldest rows).
     public static func diskEntry(_ e: Entry, cap: Int = maxDiskMessages) -> Entry {
+        let cap = max(0, cap)
         guard e.messages.count > cap else { return e }
         return Entry(messages: Array(e.messages.suffix(cap)), pageToken: nil, endOfHistory: false)
     }

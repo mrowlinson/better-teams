@@ -5,6 +5,13 @@ import Foundation
 
 // MARK: - Directory (name → person)
 
+/// One directory-search outcome (misses cache; transport failures
+/// cool down instead of sticking).
+enum ResolveOutcome: Sendable {
+    case found(ContactRef?)
+    case transportFailed
+}
+
 /// Maps display names to people. Most surfaces only carry a name
 /// (message senders, 1:1 chat titles), so ids are learned from anything
 /// that carries both (rosters, directory hits, MRI resolves). A name
@@ -18,7 +25,16 @@ public final class ContactDirectory {
     /// Names already searched (hit or miss) — one directory query per
     /// name per session.
     private var searched: Set<String> = []
-    private var searching: [String: Task<ContactRef?, Never>] = [:]
+    private var searching: [String: Task<ResolveOutcome, Never>] = [:]
+    /// Conflicting Graph keys seen for one name (diagnostics: which
+    /// sightings forced the ambiguous mark).
+    public private(set) var conflicts: [String: Set<String>] = [:]
+    /// Transport failures cool down instead of sticking for the
+    /// session (a blip must not pin "unknown" until relaunch).
+    private var failedAt: [String: Date] = [:]
+    /// Seconds before a failed search retries. Tests shrink this.
+    public var failureTTL: TimeInterval = 300
+    public var now: () -> Date = { Date() }
     private let searcher: Searcher?
 
     /// `searcher` resolves an unknown name (exact, unique display-name
@@ -38,11 +54,15 @@ public final class ContactDirectory {
         let k = Self.norm(name)
         guard !k.isEmpty, !ambiguous.contains(k) else { return }
         if let old = byName[k], old.graphKey?.lowercased() != ref.graphKey?.lowercased() {
-            // Same name, different person: keep neither.
-            if old.userID != nil, ref.userID != nil {
-                byName[k] = nil
-                ambiguous.insert(k)
-            }
+            // Same name, different key. An email-only sighting merges
+            // into (or out of) the id-known person; two real ids — or
+            // two different email-only contacts — never resolve.
+            if old.userID != nil, ref.userID == nil { return }
+            if old.userID == nil, ref.userID != nil { byName[k] = ref; return }
+            conflicts[k, default: []].formUnion(
+                [old.graphKey, ref.graphKey].compactMap { $0?.lowercased() })
+            byName[k] = nil
+            ambiguous.insert(k)
             return
         }
         byName[k] = ref
@@ -65,25 +85,46 @@ public final class ContactDirectory {
     }
 
     /// Known person, else one directory search (exact unique match).
+    /// Transport failures cool down for `failureTTL` (then retry);
+    /// misses stay searched for the session.
     public func resolve(name: String) async -> ContactRef? {
         let k = Self.norm(name)
         if let hit = byName[k] { return hit }
         guard let searcher, !k.isEmpty, !ambiguous.contains(k) else { return nil }
-        if let running = searching[k] { return await running.value }
+        if let running = searching[k] {
+            return refAfterResolve(key: k, outcome: await running.value)
+        }
         guard !searched.contains(k) else { return nil }
-        searched.insert(k)
-        let task = Task.blocking(priority: .utility) { () -> ContactRef? in
-            guard let people = try? searcher(name) else { return nil }
+        if let failed = failedAt[k], now().timeIntervalSince(failed) < failureTTL { return nil }
+        let task = Task.blocking(priority: .utility) { () -> ResolveOutcome in
+            let people: [TeamMember]
+            do {
+                people = try searcher(name)
+            } catch {
+                return .transportFailed
+            }
             let exact = people.filter { Self.norm($0.displayName) == k }
-            guard exact.count == 1, let m = exact.first else { return nil }
+            guard exact.count == 1, let m = exact.first else { return .found(nil) }
             let ref = ContactRef(name: m.displayName, userID: m.userId, email: m.email)
-            return ref.graphKey == nil ? nil : ref
+            return .found(ref.graphKey == nil ? nil : ref)
         }
         searching[k] = task
-        let found = await task.value
+        let outcome = await task.value
         searching[k] = nil
-        if let found { learn(name: found.name, userID: found.userID, email: found.email) }
-        return found.flatMap { _ in byName[k] }
+        return refAfterResolve(key: k, outcome: outcome)
+    }
+
+    private func refAfterResolve(key k: String, outcome: ResolveOutcome) -> ContactRef? {
+        switch outcome {
+        case .transportFailed:
+            failedAt[k] = now()
+            return nil
+        case .found(let ref):
+            searched.insert(k)
+            failedAt[k] = nil
+            if let ref { learn(name: ref.name, userID: ref.userID, email: ref.email) }
+            return byName[k]
+        }
     }
 
     nonisolated static func norm(_ name: String) -> String {
@@ -111,11 +152,23 @@ public final class ContactStore: ObservableObject {
     public weak var presence: PresenceStore?
     /// Seconds a loaded card is served without reloading.
     public var ttl: TimeInterval = 600
+    /// Seconds a full (org) card's sections stay trusted. Hover-fresh
+    /// is not full-fresh: a card loaded by hover still refetches its
+    /// full sections after this.
+    public var fullTTL: TimeInterval = 1800
     public var now: () -> Date = { Date() }
+    /// Retained cards (insertion order; oldest idle key goes past the
+    /// cap). Tests shrink this to pin the bound.
+    public static var maxCards = 500
 
     private let loader: Loader
     private var loadedAt: [String: Date] = [:]
+    private var loadedFullAt: [String: Date] = [:]
     private var inFlight: [String: Task<Void, Never>] = [:]
+    /// Whether the running fetch is a full (`org`) load. A hover that
+    /// lands first upgrades into a full load instead of dropping it.
+    private var inFlightFull: [String: Bool] = [:]
+    private var cardOrder: [String] = []
 
     public nonisolated init(directory: ContactDirectory = ContactDirectory(),
                             loader: @escaping Loader = { try ContactReads.card(for: $0, org: $1) }) {
@@ -180,14 +233,28 @@ public final class ContactStore: ObservableObject {
     public func load(_ ref: ContactRef, org: Bool = false, force: Bool = false) {
         let initial = directory.enrich(ref)
         let key = initial.key
-        if !force, let card = cards[key], let at = loadedAt[key], now().timeIntervalSince(at) < ttl,
-           card.orgLoaded || !org {
+        if inFlight[key] != nil {
+            // A full card arriving during a hover fetch upgrades it
+            // (the running fetch chains into a full one on landing)
+            // instead of being dropped.
+            if org { inFlightFull[key] = true }
             return
         }
-        if inFlight[key] != nil { return }
+        if !force, let card = cards[key], let at = loadedAt[key], now().timeIntervalSince(at) < ttl {
+            // Hover-fresh cards serve hovers; full cards serve full
+            // loads only while their full sections are still trusted.
+            if !org { return }
+            if card.orgLoaded, let full = loadedFullAt[key], now().timeIntervalSince(full) < fullTTL {
+                return
+            }
+            if !card.orgLoaded {
+                // Hover-only card: keep its rows, fetch the full card.
+            }
+        }
         if force { retrying.insert(key) }
         if cards[key] == nil { phases[key] = .loading }
         let loader = self.loader
+        inFlightFull[key] = org
         inFlight[key] = Task { [weak self] in
             guard let self else { return }
             var target = initial
@@ -207,7 +274,9 @@ public final class ContactStore: ObservableObject {
     }
 
     private func finish(key: String, alias: String? = nil, result: Result<ContactCard, Error>) {
+        let wantFull = inFlightFull[key] ?? false
         inFlight[key] = nil
+        inFlightFull[key] = nil
         retrying.remove(key)
         switch result {
         case .success(var card):
@@ -228,9 +297,17 @@ public final class ContactStore: ObservableObject {
             for k in Set([key, alias ?? key, card.ref.key]) {
                 cards[k] = card
                 loadedAt[k] = now()
+                if card.orgLoaded { loadedFullAt[k] = now() }
                 phases[k] = .idle
+                noteCardOrder(k)
             }
+            enforceCardBounds()
             refreshPresence(card.profile.id)
+            // Upgraded mid-hover: chain the full load (its guard
+            // passes — this card is not org-loaded).
+            if wantFull, !card.orgLoaded {
+                self.load(card.ref, org: true)
+            }
         case .failure(let error):
             let message: String
             if case CoreCallError.failed(let m) = error { message = m } else { message = String(describing: error) }
@@ -252,7 +329,37 @@ public final class ContactStore: ObservableObject {
         cards[k] = card
         cards[card.ref.key] = card
         loadedAt[k] = now()
+        if card.orgLoaded { loadedFullAt[k] = now() }
         phases[k] = .idle
+        noteCardOrder(k)
+        noteCardOrder(card.ref.key)
+        enforceCardBounds()
+    }
+
+    /// Oldest idle card goes past the cap (a running fetch's key is
+    /// never evicted under it).
+    private func noteCardOrder(_ key: String) {
+        cardOrder.removeAll { $0 == key }
+        cardOrder.append(key)
+    }
+
+    private func enforceCardBounds() {
+        guard cardOrder.count > Self.maxCards else { return }
+        var kept: [String] = []
+        kept.reserveCapacity(Self.maxCards)
+        var evict = cardOrder.count - Self.maxCards
+        for key in cardOrder {
+            if evict > 0, cards[key] != nil, inFlight[key] == nil {
+                evict -= 1
+                cards[key] = nil
+                loadedAt[key] = nil
+                loadedFullAt[key] = nil
+                phases[key] = nil
+            } else {
+                kept.append(key)
+            }
+        }
+        cardOrder = kept
     }
 }
 

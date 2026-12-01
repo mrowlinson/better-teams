@@ -308,4 +308,46 @@ final class CalendarDetailTests: XCTestCase {
         XCTAssertEqual(failed, .failed("HTTP 403"))
         XCTAssertEqual(steps, [], "nothing posted or joined without a meeting")
     }
+
+    // MARK: review-misc4 group 6 (created-link-pending + ID recovery)
+
+    /// A created meeting with no link yet is pending, not failed:
+    /// nothing posts, nothing joins, and no second meeting is created.
+    /// (Portable across the fix: pre-fix this reports generic failure.)
+    func testGroupMeetNowReportsLinkPendingWithoutDuplicating() async {
+        var steps: [String] = []
+        let row = MeetingItem(
+            meetingId: "M2", subject: "x", joinURL: nil, isOrganizer: true, isOnline: true)
+        let out = await GroupMeetNow.run(
+            chatID: "19:group", chatName: "Standup",
+            create: { _ in steps.append("create"); return row },
+            createError: { nil },
+            post: { _, _ in steps.append("post") },
+            join: { _ in steps.append("join") })
+        if case .failed = out {
+            XCTFail("linkless create must be pending, not a generic failure")
+        }
+        XCTAssertEqual(steps, ["create"])
+    }
+
+    /// A linkless create recovers the EXISTING meeting by id (one
+    /// create total): the invitation carries the recovered link.
+    func testGroupMeetNowRecoversLinkByMeetingID() async {
+        var steps: [String] = []
+        let pending = MeetingItem(
+            meetingId: "M3", subject: "x", joinURL: nil, isOrganizer: true, isOnline: true)
+        let live = MeetingItem(
+            meetingId: "M3", subject: "x",
+            joinURL: "https://teams.microsoft.com/l/meetup-join/19:meeting_m3@thread.v2/0",
+            isOrganizer: true, isOnline: true)
+        let out = await GroupMeetNow.run(
+            chatID: "19:group", chatName: "Standup",
+            create: { _ in steps.append("create"); return pending },
+            createError: { nil },
+            recover: { id in steps.append("recover:\(id)"); return live },
+            post: { _, text in steps.append("post:\(text.contains(live.joinURL!))") },
+            join: { steps.append("join:\($0.id)") })
+        XCTAssertEqual(out, .started(live))
+        XCTAssertEqual(steps, ["create", "recover:M3", "post:true", "join:M3"])
+    }
 }

@@ -74,7 +74,12 @@ public enum PlannerCore {
 
     /// Set (`on == true`) or clear one label 1-6 on a task.
     public static func labels(taskID: String, etag: String, category: Int, on: Bool) throws -> PlannerTaskResult {
-        try taskID.withCString { idPtr in
+        // Validate before narrowing: any other value would trap the
+        // Int32 conversion (or mislabel server-side).
+        guard (1 ... 6).contains(category) else {
+            throw CoreCallError.failed("Planner labels are 1 through 6.")
+        }
+        return try taskID.withCString { idPtr in
             try etag.withCString { etagPtr in
                 try RustCore.call(
                     ostmac_planner_labels(idPtr, etagPtr, Int32(category), on ? 1 : 0),

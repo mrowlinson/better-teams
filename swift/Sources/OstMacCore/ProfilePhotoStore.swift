@@ -48,6 +48,12 @@ public final class ProfilePhotoStore {
     /// Freshness when the server sends no max-age.
     public var defaultMaxAge: TimeInterval = 24 * 3600
     public var noneMaxAge: TimeInterval = 6 * 3600
+    /// Retained slots/metas/images (insertion order; the oldest idle
+    /// key goes past the cap). Tests shrink this to pin the bound.
+    public static var maxSlots = 1000
+    /// Queued (not yet running) fetches; rows re-request on appear,
+    /// so dropping the oldest queued key is safe.
+    public static var maxPending = 512
     public var now: () -> Date = { Date() }
     /// Pixel edge photos are stored at (largest avatar is 96 pt @2x).
     nonisolated static let pixelSize = 256
@@ -66,6 +72,16 @@ public final class ProfilePhotoStore {
     private var running: Set<String> = []
     /// Name-only requests waiting on a directory resolve.
     private var resolving: Set<String> = []
+    /// Insertion order for the slot bound (eviction skips live keys).
+    private var slotOrder: [String] = []
+    /// Id-keys with a disk read in flight (no meta yet; fetch
+    /// decisions wait on the backing instead of hitting net).
+    private var diskLoading: Set<String> = []
+    /// Keys whose fetch decision waits on the disk read above.
+    private var wanted: Set<String> = []
+    /// Keys known to have image bytes on disk (no stat calls on the
+    /// fetch path; maintained by store/remove/disk-load).
+    private var diskKnown: Set<String> = []
     /// Fetch count (tests pin dedupe/rate).
     public private(set) var fetchCount = 0
 
@@ -147,6 +163,10 @@ public final class ProfilePhotoStore {
         pending.removeAll()
         resolving.removeAll()
         aliases.removeAll()
+        slotOrder.removeAll()
+        diskLoading.removeAll()
+        wanted.removeAll()
+        diskKnown.removeAll()
     }
 
     /// Demo store: generated abstract images for the canned people.
@@ -159,16 +179,20 @@ public final class ProfilePhotoStore {
 
     // MARK: slots
 
-    /// The slot for a person, pre-filled from memory/disk so a cached
-    /// photo shows on first render (no initials flash).
+    /// The slot for a person, pre-filled from memory so a cached
+    /// photo shows on first render (no initials flash). Disk fills in
+    /// behind (off-main); the slot updates when it lands.
     public func slot(for ref: ContactRef) -> PhotoSlot {
         let key = cacheKey(for: ref)
         if let s = slots[key] { return s }
         let s = PhotoSlot()
         slots[key] = s
-        if key.hasPrefix("id:") {
-            loadMeta(key)
-            if metas[key]?.none != true, let img = readImage(key) { s.set(img) }
+        slotOrder.append(key)
+        enforceBounds(except: key)
+        if let img = memory[key] {
+            s.set(img)
+        } else if key.hasPrefix("id:"), metas[key] == nil {
+            _ = startDiskLoad(key)
         }
         return s
     }
@@ -182,11 +206,41 @@ public final class ProfilePhotoStore {
         }
         let key = "id:" + userKey.lowercased()
         _ = slot(for: r)
+        requestKey(key)
+    }
+
+    /// Shared fetch decision for one id-key (row appears + disk-load
+    /// wakeups re-enter here). Fresh metadata suppresses the fetch
+    /// only when it settles the slot: a 404 marker, or a usable image
+    /// to revalidate. Fresh metadata with missing bytes refetches.
+    private func requestKey(_ key: String) {
         if running.contains(key) { return }
-        if let m = metas[key], now().timeIntervalSince(m.fetchedAt) < m.maxAge { return }
+        if let m = metas[key] {
+            if now().timeIntervalSince(m.fetchedAt) < m.maxAge {
+                if m.none || hasUsableImage(key) { return }
+            }
+        } else {
+            // No meta yet: the disk backing may settle this without
+            // the network. Wait for that read (it re-drives this
+            // decision) instead of firing a redundant fetch.
+            if diskLoading.contains(key) { wanted.insert(key); return }
+            if startDiskLoad(key) { wanted.insert(key); return }
+        }
+        enqueue(key)
+    }
+
+    private func enqueue(_ key: String) {
         pending.removeAll { $0 == key }
         pending.append(key)
+        while pending.count > Self.maxPending { pending.removeFirst() }
         pump()
+    }
+
+    /// True when the slot can show (or revalidate) a photo: memory,
+    /// or bytes known on disk. Gates validators: without an image a
+    /// 304 would keep the slot empty, so the server must send bytes.
+    private func hasUsableImage(_ key: String) -> Bool {
+        memory[key] != nil || diskKnown.contains(key)
     }
 
     /// Row left the screen before its turn: drop it from the queue.
@@ -213,7 +267,9 @@ public final class ProfilePhotoStore {
             let idSlot = self.slot(for: found)
             if let nameSlot = self.slots[nameKey], nameSlot !== idSlot {
                 nameSlot.set(idSlot.image)
-                self.aliases[found.key, default: []].append(nameSlot)
+                if !(self.aliases[found.key] ?? []).contains(where: { $0 === nameSlot }) {
+                    self.aliases[found.key, default: []].append(nameSlot)
+                }
             }
             self.request(found)
         }
@@ -229,7 +285,12 @@ public final class ProfilePhotoStore {
             running.insert(key)
             fetchCount += 1
             let userKey = String(key.dropFirst(3))
-            let etag = metas[key].flatMap { $0.none ? nil : $0.etag }
+            // Validators only revalidate a usable image: without one
+            // the server must send bytes (a 304 keeps the slot empty).
+            let etag: String? = {
+                guard hasUsableImage(key), let m = metas[key], !m.none else { return nil }
+                return m.etag
+            }()
             let fetcher = self.fetcher
             let gen = accountGeneration
             Task { [weak self] in
@@ -264,9 +325,21 @@ public final class ProfilePhotoStore {
             publish(key, img)
         case 304:
             if var m = metas[key] {
+                guard m.none || hasUsableImage(key) else {
+                    // Validated a slot with nothing to show: drop the
+                    // validators so the next pass fetches unconditionally.
+                    metas[key] = nil
+                    enqueue(key)
+                    return
+                }
                 m.fetchedAt = t
                 m.maxAge = result.maxAge ?? m.maxAge
                 store(key, meta: m, image: nil)
+            } else {
+                // No validators were sent (none could be): a 304
+                // answers nothing — fetch unconditionally instead of
+                // caching an empty slot.
+                enqueue(key)
             }
         case 404:
             store(key, meta: Meta(etag: nil, fetchedAt: t, maxAge: noneMaxAge, none: true), image: nil)
@@ -292,37 +365,123 @@ public final class ProfilePhotoStore {
         return cacheDir.appendingPathComponent(String(digest.prefix(32)))
     }
 
-    private func loadMeta(_ key: String) {
-        guard metas[key] == nil, let base = fileBase(key),
-              let data = try? Data(contentsOf: base.appendingPathExtension("json")),
-              let meta = try? JSONDecoder().decode(Meta.self, from: data) else { return }
-        metas[key] = meta
-    }
-
-    private func readImage(_ key: String) -> NSImage? {
-        if let img = memory[key] { return img }
-        guard let base = fileBase(key),
-              let img = NSImage(contentsOf: base.appendingPathExtension("img")) else { return nil }
-        memory[key] = img
-        return img
-    }
-
     private var memory: [String: NSImage] = [:]
+
+    /// Read one key's backing off-main (meta + image bytes; image
+    /// decode stays on MainActor). True when a read started (or is
+    /// already running); false for memory-only stores.
+    private func startDiskLoad(_ key: String) -> Bool {
+        guard let base = fileBase(key) else { return false }
+        guard !diskLoading.contains(key) else { return true }
+        diskLoading.insert(key)
+        let gen = accountGeneration
+        Task { [weak self] in
+            let loaded = await Task.blocking(priority: .utility) {
+                Self.readDisk(base: base)
+            }.value
+            self?.finishDiskLoad(key: key, meta: loaded.0, imageData: loaded.1, generation: gen)
+        }
+        return true
+    }
+
+    /// Blocking read (off-main only): decoded meta + raw image bytes.
+    nonisolated private static func readDisk(base: URL) -> (Meta?, Data?) {
+        var meta: Meta?
+        if let data = try? Data(contentsOf: base.appendingPathExtension("json")) {
+            meta = try? JSONDecoder().decode(Meta.self, from: data)
+        }
+        let image = try? Data(contentsOf: base.appendingPathExtension("img"))
+        return (meta, image)
+    }
+
+    private func finishDiskLoad(key: String, meta: Meta?, imageData: Data?, generation: Int) {
+        diskLoading.remove(key)
+        // Landed after an account reset — dropped, never stored under
+        // the new account (same rule as fetches).
+        guard generation == accountGeneration else {
+            if wanted.remove(key) != nil { /* dropped with the account */ }
+            return
+        }
+        if let meta { metas[key] = meta }
+        if let imageData, let img = NSImage(data: imageData) {
+            memory[key] = img
+            diskKnown.insert(key)
+            slots[key]?.set(img)
+            for s in aliases[key] ?? [] { s.set(img) }
+        }
+        enforceBounds()
+        if wanted.remove(key) != nil {
+            // The backing answered: decide against what it said. No
+            // meta means no cache at all — fetch (re-entering the
+            // decision would spin another disk read forever).
+            if metas[key] != nil { requestKey(key) } else { enqueue(key) }
+        }
+    }
+
+    /// Oldest idle key goes past the cap (live fetches, queued keys
+    /// and in-flight disk decisions are never evicted).
+    /// Oldest idle key goes past the cap (live fetches, queued keys,
+    /// in-flight disk decisions — and the key just created, whose
+    /// fetch is about to queue — are never evicted).
+    private func enforceBounds(except protected: String? = nil) {
+        guard slotOrder.count > Self.maxSlots else { return }
+        var kept: [String] = []
+        kept.reserveCapacity(Self.maxSlots)
+        var evict = slotOrder.count - Self.maxSlots
+        for key in slotOrder {
+            if evict > 0, key != protected, slots[key] != nil,
+               !running.contains(key), !pending.contains(key),
+               !diskLoading.contains(key), !wanted.contains(key)
+            {
+                evict -= 1
+                slots[key] = nil
+                metas[key] = nil
+                memory[key] = nil
+                aliases[key] = nil
+                diskKnown.remove(key)
+            } else {
+                kept.append(key)
+            }
+        }
+        slotOrder = kept
+    }
 
     private func store(_ key: String, meta: Meta, image: Data?) {
         metas[key] = meta
         if let image, let img = NSImage(data: image) { memory[key] = img }
+        enforceBounds()
         guard let base = fileBase(key) else { return }
-        if let image { try? image.write(to: base.appendingPathExtension("img"), options: .atomic) }
-        if let data = try? JSONEncoder().encode(meta) {
-            try? data.write(to: base.appendingPathExtension("json"), options: .atomic)
+        let imgURL = base.appendingPathExtension("img")
+        let metaURL = base.appendingPathExtension("json")
+        let imageData = image
+        let metaData = try? JSONEncoder().encode(meta)
+        let hasImage = image != nil
+        Task { [weak self] in
+            let ok = await Task.blocking(priority: .utility) { () -> Bool in
+                var ok = true
+                if let imageData {
+                    do { try imageData.write(to: imgURL, options: .atomic) } catch { ok = false }
+                }
+                if let metaData {
+                    do { try metaData.write(to: metaURL, options: .atomic) } catch { ok = false }
+                }
+                return ok
+            }.value
+            // Disk truth, back on MainActor: only bytes that landed
+            // count as a usable image for validators.
+            if ok, hasImage { self?.diskKnown.insert(key) }
+            else if !ok { self?.diskKnown.remove(key) }
         }
     }
 
     private func removeImage(_ key: String) {
         memory[key] = nil
+        diskKnown.remove(key)
         guard let base = fileBase(key) else { return }
-        try? FileManager.default.removeItem(at: base.appendingPathExtension("img"))
+        let imgURL = base.appendingPathExtension("img")
+        Task.blocking(priority: .utility) {
+            try? FileManager.default.removeItem(at: imgURL)
+        }
     }
 
     /// Photo bytes → ≤256 px JPEG (Graph can return 648 px originals).
@@ -455,7 +614,9 @@ enum GraphPhotoFetcher {
     static func parseMaxAge(_ header: String) -> TimeInterval? {
         for part in header.split(separator: ",") {
             let t = part.trimmingCharacters(in: .whitespaces)
-            if t.hasPrefix("max-age="), let v = TimeInterval(t.dropFirst(8)), v > 0 { return v }
+            // `max-age=0` is valid (immediately stale); negatives and
+            // garbage fall back to the default.
+            if t.hasPrefix("max-age="), let v = TimeInterval(t.dropFirst(8)), v >= 0 { return v }
         }
         return nil
     }

@@ -89,6 +89,13 @@ public final class MeetingChatSettingsCache: @unchecked Sendable {
     private let lock = NSLock()
     private var known: [String: ChatMuteRule.Settings] = [:]
     private var nextRead: [String: Date] = [:]
+    /// One in-flight read at a time per profile (concurrent reads for
+    /// the same profile used to complete out of order, letting a stale
+    /// read overwrite a fresh one).
+    private var readLocks: [String: NSLock] = [:]
+    /// Bumped by `forget` so a read that started before a removal
+    /// drops its result instead of resurrecting the entry.
+    private var readGen: [String: UInt64] = [:]
     private var loaded = false
     private var path: String?
 
@@ -116,25 +123,42 @@ public final class MeetingChatSettingsCache: @unchecked Sendable {
     /// Drop one profile's entry (remove-account) and persist. The
     /// entry is keyed by profile inside the shared file, so no other
     /// account is touched. Best effort like every other write here.
+    /// Bumps the read generation so an in-flight read for the profile
+    /// drops its result instead of resurrecting the entry.
     public func forget(profile: String) {
         lock.withLock {
             loadIfNeeded()
+            readGen[profile, default: 0] += 1
             guard known.removeValue(forKey: profile) != nil else { return }
             nextRead.removeValue(forKey: profile)
             save()
         }
     }
 
-    /// The account's settings, reading when due (`read` runs outside the lock).
+    /// The account's settings, reading when due (`read` runs outside
+    /// the locks). Reads for one profile serialize: the second reader
+    /// waits, then re-checks the deadline and takes the first reader's
+    /// result instead of issuing a second read that could land older.
     func settings(profile: String, now: Date = Date(),
                   read: () -> ChatMuteRule.Settings?) -> ChatMuteRule.Settings {
-        let due: Bool = lock.withLock {
+        let readLock: NSLock = lock.withLock {
             loadIfNeeded()
-            return (nextRead[profile] ?? .distantPast) <= now
+            if let existing = readLocks[profile] { return existing }
+            let created = NSLock()
+            readLocks[profile] = created
+            return created
+        }
+        readLock.lock()
+        defer { readLock.unlock() }
+        let due: Bool = lock.withLock {
+            (nextRead[profile] ?? .distantPast) <= now
         }
         guard due else { return known(profile: profile) ?? .teamsDefault }
+        let gen: UInt64 = lock.withLock { readGen[profile, default: 0] }
         let fresh = read()
         return lock.withLock {
+            // Removed mid-read: drop the result (the entry stays gone).
+            guard readGen[profile, default: 0] == gen else { return .teamsDefault }
             nextRead[profile] = now.addingTimeInterval(fresh == nil ? Self.retryAfter : Self.ttl)
             if let fresh, known[profile] != fresh {
                 known[profile] = fresh

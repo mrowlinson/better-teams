@@ -480,7 +480,8 @@ final class ChatListTests: XCTestCase {
             model.displayChats, hiddenIDs: hidden, showHidden: showHidden)
         list = ChatListFormat.filterFolder(
             list, folderID: folderID,
-            rules: folders.rules, overrides: folders.overrides)
+            rules: folders.rules, overrides: folders.overrides,
+            serverAssignments: folders.serverAssignments)
         list = ChatListFormat.filter(list, query: query)
         if mentionsOnly {
             list = ChatListFormat.filterMentions(list, mentionedIDs: mentioned)

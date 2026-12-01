@@ -140,6 +140,41 @@ final class ChatMenuTests: XCTestCase {
         XCTAssertEqual(s.level(chatID: "19:a@thread.v2"), .all)
     }
 
+    // MARK: review-misc4 group 7 (per-entity in-flight tokens)
+
+    /// One finished write must not unblock a refresh while another
+    /// write for the same chat is still pending (a Set of in-flight
+    /// ids can't tell one write from two).
+    func testOverlappingWritesKeepChatProtected() async throws {
+        let calls = Calls()
+        let gate = DispatchSemaphore(value: 0)
+        let path = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("chatmenu-\(UUID().uuidString).json").path
+        let s = RulesStore(path: path)
+        s.remote = ChatRemoteSync(
+            setMuted: { id, on in calls.add("mute \(id) \(on)"); gate.wait() },
+            setHidden: { id, on in calls.add("hide \(id) \(on)") })
+        let id = "19:g@thread.v2"
+        let first = Task { await s.setLevel(chatID: id, level: .muted)?.value }
+        for _ in 0 ..< 200 {
+            if !calls.all.isEmpty { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertFalse(calls.all.isEmpty, "first write started")
+        let second = Task { await s.setHidden(chatID: id, hidden: true)?.value }
+        await second.value
+        XCTAssertEqual(s.syncingIDs, [id], "one write still pending")
+        // A refresh mid-flight leaves the optimistic rows alone…
+        s.adoptServerMutes([ChatItem(chatId: id, name: "G", muted: false)])
+        XCTAssertEqual(s.level(chatID: id), .muted)
+        XCTAssertTrue(s.isHidden(chatID: id))
+        // …and the last completion clears the tokens.
+        gate.signal()
+        await first.value
+        XCTAssertTrue(s.syncingCounts.isEmpty)
+        XCTAssertNil(s.syncError)
+    }
+
     private func folders() -> FolderStore {
         FolderStore(defaults: UserDefaults(suiteName: "chatmenu-\(UUID().uuidString)") ?? .standard)
     }

@@ -259,6 +259,11 @@ final class HistoryLoadTests: XCTestCase {
         XCTAssertEqual(trimmed.messages.map(\.id), ["m2"])
         XCTAssertNil(trimmed.pageToken)
         XCTAssertFalse(trimmed.endOfHistory, "trimmed copy is not end of history")
+        // review-misc4 group 2: a negative cap clamps at zero instead
+        // of trimming through `suffix(-n)`.
+        let zeroed = MessageHistoryCache.diskEntry(e, cap: -5)
+        XCTAssertTrue(zeroed.messages.isEmpty)
+        XCTAssertNil(zeroed.pageToken)
         XCTAssertNotEqual(MessageHistoryCache.fileName(for: "19:a@thread.v2"),
                           MessageHistoryCache.fileName(for: "19_a@thread.v2"))
         b.removeAll()

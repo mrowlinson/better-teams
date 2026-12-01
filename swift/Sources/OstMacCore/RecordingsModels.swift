@@ -80,9 +80,9 @@ public struct RecordingItem: Codable, Sendable, Identifiable, Equatable {
     }
 
     public static func displayDate(_ iso: String) -> String {
-        let parser = ISO8601DateFormatter()
-        parser.formatOptions = [.withInternetDateTime]
-        guard let date = parser.date(from: iso) else { return iso }
+        // Shared parser: wire stamps carry fractions or not, and the
+        // plain-only formatter dropped the fractional ones to raw text.
+        guard let date = TeamsTime.parseISO(iso) else { return iso }
         let out = DateFormatter()
         out.dateStyle = .medium
         out.timeStyle = .none

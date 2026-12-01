@@ -125,7 +125,9 @@ public enum CalWeek {
     private static func dayFormatter(calendar: Calendar) -> DateFormatter {
         let fmt = DateFormatter()
         fmt.locale = Locale(identifier: "en_US_POSIX")
-        fmt.calendar = calendar
+        // Wire keys are Gregorian even when the display calendar is not
+        // (a Buddhist/Japanese calendar would otherwise shift the year).
+        fmt.calendar = Calendar(identifier: .gregorian)
         fmt.timeZone = calendar.timeZone
         fmt.dateFormat = "yyyy-MM-dd"
         return fmt

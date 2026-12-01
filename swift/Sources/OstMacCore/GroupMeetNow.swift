@@ -26,31 +26,45 @@ public enum GroupMeetNow {
         case started(MeetingItem)
         /// The meeting exists but the invitation didn't post (joined anyway).
         case startedNotPosted(MeetingItem, String)
+        /// The meeting exists but has no join link yet: retry the LINK
+        /// (by the meeting id carried here), never a second create —
+        /// retrying create would orphan a live meeting and duplicate.
+        case createdLinkPending(MeetingItem, message: String)
         case failed(String)
     }
 
     /// Create → post the invitation to `chatID` → join. `create` returns
     /// nil with `createError()` explaining; `post` throws on failure.
+    /// `recover` re-reads the just-created meeting by id when its link
+    /// is not ready yet (provisioning race): the existing meeting is
+    /// recovered, never recreated.
     @MainActor
     public static func run(chatID: String, chatName: String,
                            create: (String) async -> MeetingItem?,
                            createError: () -> String?,
+                           recover: ((String) async -> MeetingItem?)? = nil,
                            post: (String, String) async throws -> Void,
                            join: (MeetingItem) -> Void) async -> Outcome {
         let name = subject(chatName: chatName)
         guard let row = await create(name) else {
             return .failed(createError() ?? "Couldn\u{2019}t start the meeting")
         }
-        guard let link = row.joinURL, !link.isEmpty else {
-            return .failed("The meeting has no join link yet")
+        var live = row
+        if live.joinURL?.isEmpty ?? true, let recover {
+            if let found = await recover(row.meetingId), !(found.joinURL?.isEmpty ?? true) {
+                live = found
+            }
         }
-        var outcome = Outcome.started(row)
+        guard let link = live.joinURL, !link.isEmpty else {
+            return .createdLinkPending(row, message: "The meeting has no join link yet")
+        }
+        var outcome = Outcome.started(live)
         do {
             try await post(chatID, invitation(subject: name, joinURL: link))
         } catch {
-            outcome = .startedNotPosted(row, FriendlyError.message(for: error))
+            outcome = .startedNotPosted(live, FriendlyError.message(for: error))
         }
-        join(row)
+        join(live)
         return outcome
     }
 }

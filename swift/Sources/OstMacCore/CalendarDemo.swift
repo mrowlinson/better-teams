@@ -189,12 +189,18 @@ public enum CalendarDemo {
             ]
         case -1:
             rows.append(meeting(
-                "demo-cal-budget", "Budget review", day: 2, 15, 0, minutes: 60, organizer: paula,
+                "demo-cal-budget-w-1", "Budget review", day: 2, 15, 0, minutes: 60, organizer: paula,
                 category: "Orange category",
                 info: info([attendee(paula, .organizer), attendee(me, .accepted), attendee(megan, .accepted)])))
         default:
             break
         }
+        // Monday-anchored offsets can spill outside the asked week when
+        // the week itself starts Tuesday–Friday: keep only the rows
+        // overlapping [start, start + 7 days) (Sunday/Monday-first
+        // weeks — the real ones — lose nothing).
+        let weekEnd = cal.date(byAdding: .day, value: 7, to: start) ?? start.addingTimeInterval(7 * 86_400)
+        rows = Self.inRange(rows, from: start, to: weekEnd, zone: cal.timeZone)
         // "Sent on": each one-off went out a few days before it starts, at
         // its own hour; a series' invitation went out weeks ago.
         rows = rows.map { row in
@@ -217,6 +223,8 @@ public enum CalendarDemo {
     }
 
     /// The series' occurrences across `[from, to)` (demo pages of weeks).
+    /// Boundary weeks spill outside the asked range; only overlapping
+    /// rows come back.
     public static func instances(_ gate: DemoGate, series id: String, from: Date, to: Date,
                                  calendar cal: Calendar = .current) -> [MeetingItem] {
         var out: [MeetingItem] = []
@@ -226,7 +234,19 @@ public enum CalendarDemo {
                 .filter { $0.info?.seriesMasterID == id }
             start = cal.date(byAdding: .day, value: 7, to: start) ?? to
         }
-        return out.sorted { ($0.start ?? "") < ($1.start ?? "") }
+        return inRange(out, from: from, to: to, zone: cal.timeZone)
+            .sorted { ($0.start ?? "") < ($1.start ?? "") }
+    }
+
+    /// Rows overlapping `[from, to)` (start/end parse in `zone`; a
+    /// row with no parseable start is out).
+    static func inRange(_ rows: [MeetingItem], from: Date, to: Date, zone: TimeZone) -> [MeetingItem] {
+        rows.filter { r in
+            guard let s = CalendarTime.instant(r.start, zone: zone.identifier), s < to else { return false }
+            let e = r.end.flatMap { CalendarTime.instant($0, zone: zone.identifier) }
+                ?? s.addingTimeInterval(3600)
+            return e > from
+        }
     }
 
     /// A demo series master built from a shown occurrence.
@@ -261,7 +281,11 @@ public enum CalendarDemo {
                     let h1 = 9 + seed % 4, h2 = 13 + seed % 3
                     for (h, status) in [(h1, "busy"), (h2, seed % 2 == 0 ? "tentative" : "busy")] {
                         if let a = cal.date(bySettingHour: h, minute: 0, second: 0, of: day) {
-                            blocks.append(.init(status: status, start: a, end: a.addingTimeInterval(3600)))
+                            // Clip to the asked range: boundary days
+                            // otherwise leak blocks outside [from, to).
+                            let s = max(a, from)
+                            let e = min(a.addingTimeInterval(3600), to)
+                            if s < e { blocks.append(.init(status: status, start: s, end: e)) }
                         }
                     }
                     day = cal.date(byAdding: .day, value: 1, to: day) ?? to
@@ -297,8 +321,11 @@ public enum CalendarDemo {
     }
 
     /// Demo overlay rows for the shown week (Wednesday + Thursday).
+    /// Ids carry the week (the same static id every week collides
+    /// across weeks); rows stay inside the asked week.
     public static func overlayMeetings(weekStart: Int64, calendar cal: Calendar) -> [MeetingItem] {
         let start = Date(timeIntervalSince1970: TimeInterval(weekStart))
+        let weekEnd = cal.date(byAdding: .day, value: 7, to: start) ?? start.addingTimeInterval(7 * 86_400)
         let mondayOffset = (2 - cal.firstWeekday + 7) % 7
         func at(_ offset: Int, _ h: Int, _ m: Int, minutes: Int) -> (String, String) {
             let base = cal.date(byAdding: .day, value: mondayOffset + offset, to: start) ?? start
@@ -313,13 +340,14 @@ public enum CalendarDemo {
             CalendarEventInfo(myResponse: .accepted, showAs: "busy",
                               attendees: [attendee(megan, .organizer), attendee(me, .accepted)])
         }
-        return [
-            MeetingItem(meetingId: "demo-cal-overlay-1", subject: "Design review", start: s1, end: e1,
+        let rows = [
+            MeetingItem(meetingId: "demo-cal-overlay-1-\(weekStart)", subject: "Design review", start: s1, end: e1,
                         joinURL: nil, organizer: megan.name, organizerEmail: megan.email,
                         isOrganizer: false, isOnline: false, categories: ["Green category"], info: info()),
-            MeetingItem(meetingId: "demo-cal-overlay-2", subject: "Release check-in", start: s2, end: e2,
+            MeetingItem(meetingId: "demo-cal-overlay-2-\(weekStart)", subject: "Release check-in", start: s2, end: e2,
                         joinURL: nil, organizer: megan.name, organizerEmail: megan.email,
                         isOrganizer: false, isOnline: false, categories: ["Purple category"], info: info()),
         ]
+        return inRange(rows, from: start, to: weekEnd, zone: cal.timeZone)
     }
 }

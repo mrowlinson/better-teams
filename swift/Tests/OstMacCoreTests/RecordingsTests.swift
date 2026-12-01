@@ -112,6 +112,15 @@ final class RecordingsTests: XCTestCase {
         XCTAssertEqual(RecordingItem.displayDate("not-a-date"), "not-a-date")
     }
 
+    // MARK: review-misc4 group 3 (shared ISO parser)
+
+    /// Fractional-second stamps parse (the plain-only formatter
+    /// dropped them to raw text).
+    func testDisplayDateParsesFractionalSeconds() {
+        XCTAssertEqual(
+            RecordingItem.displayDate("2026-09-24T10:00:00.1234567Z"), "Sep 24, 2026")
+    }
+
     // MARK: - Load
 
     func testLoadPopulatesRows() async throws {

@@ -15,6 +15,7 @@ final class FakePinServer: PinnedServerTransport, @unchecked Sendable {
     private var _pinsForAll: [String] = []
     private var _unpinsThread: [String] = []
     private var _failPin = false
+    private var _failUnpin = false
     private var _fetches = 0
 
     init(_ pins: [PinnedMessage]) { _pins = pins }
@@ -24,6 +25,9 @@ final class FakePinServer: PinnedServerTransport, @unchecked Sendable {
     }
     func setPinFail(_ fail: Bool = true) {
         lock.lock(); _failPin = fail; lock.unlock()
+    }
+    func setUnpinFail(_ fail: Bool = true) {
+        lock.lock(); _failUnpin = fail; lock.unlock()
     }
     var unpins: [String] { lock.lock(); defer { lock.unlock() }; return _unpins }
     var pinsForAll: [String] { lock.lock(); defer { lock.unlock() }; return _pinsForAll }
@@ -38,7 +42,9 @@ final class FakePinServer: PinnedServerTransport, @unchecked Sendable {
     }
 
     func unpin(chatID: String, pinID: String) throws {
-        lock.lock(); _unpins.append("\(chatID)|\(pinID)"); lock.unlock()
+        lock.lock(); defer { lock.unlock() }
+        _unpins.append("\(chatID)|\(pinID)")
+        if _failUnpin { throw CoreCallError.failed("HTTP 500") }
     }
 
     func pin(chatID: String, messageID: String) throws {
@@ -48,7 +54,9 @@ final class FakePinServer: PinnedServerTransport, @unchecked Sendable {
     }
 
     func unpinThread(chatID: String, messageID: String) throws {
-        lock.lock(); _unpinsThread.append("\(chatID)|\(messageID)"); lock.unlock()
+        lock.lock(); defer { lock.unlock() }
+        _unpinsThread.append("\(chatID)|\(messageID)")
+        if _failUnpin { throw CoreCallError.failed("HTTP 500") }
     }
 }
 
@@ -146,6 +154,26 @@ final class PinnedServerTests: XCTestCase {
 
     private func bubble(_ id: String) -> ChatMessage {
         ChatMessage(id: id, sender: "Me", timestamp: "", content: "hello")
+    }
+
+    // MARK: review-misc4 group 7 (local hide vs confirmed unpin)
+
+    /// A refused server DELETE restores the row and says so: the
+    /// failure is never masked by a persistent dismissal, and a
+    /// refetch keeps the server-listed pin.
+    func testUnpinRefusalRestoresRowAndSaysSo() async {
+        let fake = FakePinServer([serverPin("m1", graph: "pin-1")])
+        fake.setUnpinFail()
+        let store = PinnedMessageStore(defaults: defaults(), key: "k-refuse", server: fake)
+        await store.refreshFromServer(chatID: chat)
+        XCTAssertEqual(store.pins(for: chat).count, 1)
+        await store.unpin(chatID: chat, messageID: "m1")?.value
+        XCTAssertEqual(fake.unpins, ["\(chat)|pin-1"])
+        XCTAssertEqual(store.pins(for: chat).map(\.messageID), ["m1"], "refused unpin undoes the hide")
+        XCTAssertTrue(store.dismissed[chat]?.isEmpty ?? true, "no persistent dismissal without confirmation")
+        XCTAssertNotNil(store.loadFailure(for: chat))
+        await store.refreshFromServer(chatID: chat)
+        XCTAssertEqual(store.pins(for: chat).map(\.messageID), ["m1"], "the server-listed pin survives")
     }
 
     func testPinForAllPutsAndMarksServerSourced() async {

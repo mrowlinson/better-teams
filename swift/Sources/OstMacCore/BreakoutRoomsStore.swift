@@ -49,9 +49,11 @@ public final class BreakoutRoomsStore: ObservableObject {
     /// Rooms in creation order; empty while no plan exists.
     @Published public private(set) var rooms: [BreakoutRoom] = []
     /// Organizer/manager gate (Teams only lets the organizer or an
-    /// appointed manager run rooms). The session sets it; the sheet
-    /// disables management while false.
-    @Published public var canManage = true
+    /// appointed manager run rooms; nothing here touches the network,
+    /// so the local store enforces it). The session sets it; the sheet
+    /// disables management while false. Deny-by-default: every command
+    /// entry checks it, so an unset gate manages nothing.
+    @Published public var canManage = false
 
     public nonisolated init() {}
 
@@ -75,15 +77,20 @@ public final class BreakoutRoomsStore: ObservableObject {
 
     /// Create the plan, replacing any existing one. Count clamps to
     /// 1...maxRooms. Automatic deals roster ids round-robin; manual
-    /// leaves everyone unassigned.
+    /// leaves everyone unassigned. Needs the manager gate.
     public func create(count: Int, mode: BreakoutAssignMode, rosterIDs: [String] = []) {
+        guard canManage else { return }
         let n = min(max(1, count), Self.maxRooms)
         var fresh: [BreakoutRoom] = []
         for i in 1...n {
             fresh.append(BreakoutRoom(id: "room-" + String(i), name: "Room " + String(i)))
         }
-        if mode == .automatic, !rosterIDs.isEmpty {
-            for (i, pid) in rosterIDs.enumerated() {
+        if mode == .automatic {
+            // Trim, drop blanks, dedupe (a raw roster repeats and pads).
+            var seen = Set<String>()
+            let ids = rosterIDs.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty && seen.insert($0).inserted }
+            for (i, pid) in ids.enumerated() {
                 fresh[i % n].assigneeIDs.append(pid)
             }
         }
@@ -91,8 +98,9 @@ public final class BreakoutRoomsStore: ObservableObject {
     }
 
     /// Assign (or move) a participant to a room. Unknown rooms and
-    /// blank ids are ignored.
+    /// blank ids are ignored. Needs the manager gate.
     public func assign(_ participantID: String, to roomID: String) {
+        guard canManage else { return }
         let pid = participantID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !pid.isEmpty, rooms.contains(where: { $0.id == roomID }) else { return }
         for i in rooms.indices {
@@ -101,29 +109,36 @@ public final class BreakoutRoomsStore: ObservableObject {
         }
     }
 
-    /// Remove a participant from whatever room holds them.
+    /// Remove a participant from whatever room holds them. Needs the
+    /// manager gate.
     public func unassign(_ participantID: String) {
+        guard canManage else { return }
         for i in rooms.indices {
             rooms[i].assigneeIDs.removeAll { $0 == participantID }
         }
     }
 
-    /// Open/close one room. Unknown ids are ignored.
+    /// Open/close one room. Unknown ids are ignored. Needs the manager
+    /// gate.
     public func setOpen(_ roomID: String, _ open: Bool) {
+        guard canManage else { return }
         for i in rooms.indices where rooms[i].id == roomID {
             rooms[i].isOpen = open
         }
     }
 
     public func openAll() {
+        guard canManage else { return }
         for i in rooms.indices { rooms[i].isOpen = true }
     }
 
     public func closeAll() {
+        guard canManage else { return }
         for i in rooms.indices { rooms[i].isOpen = false }
     }
 
     /// End rooms: the plan is gone (call end uses the same path).
+    /// Ungated by design: leaving must always clean up, manager or not.
     public func reset() {
         rooms = []
     }

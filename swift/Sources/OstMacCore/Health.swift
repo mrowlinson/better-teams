@@ -51,8 +51,14 @@ public final class HealthStore: ObservableObject {
         self.meFetcher = meFetcher
         self.teamsFetcher = teamsFetcher
         self.chatsFetcher = chatsFetcher
-        self.timeoutSeconds = timeoutSeconds
+        // NaN/infinite/negative timeouts can trap the sleep conversion
+        // or wedge `running` forever; clamp to a finite bound.
+        self.timeoutSeconds = TimeoutClamp.seconds(timeoutSeconds, default: 30)
     }
+
+    /// Invalidation generation: `clear()` (sign-out) bumps it, and a
+    /// run that started before the bump publishes nothing.
+    private var generation = 0
 
     /// Offline token slots from a status response (pure, tested).
     public static func tokenSlots(_ st: StatusResponse) -> [HealthToken] {
@@ -87,6 +93,7 @@ public final class HealthStore: ObservableObject {
         guard !running else { return }
         running = true
         defer { running = false }
+        let gen = generation
         let statusFn = statusFetcher
         let meFn = meFetcher
         let teamsFn = teamsFetcher
@@ -95,6 +102,7 @@ public final class HealthStore: ObservableObject {
         do {
             st = try await Self.race(timeoutSeconds, statusFn)
         } catch {
+            guard gen == generation else { return }
             self.error = Self.message(for: error)
             return
         }
@@ -103,7 +111,7 @@ public final class HealthStore: ObservableObject {
         var account: String?
         // Probe 1: Graph /me (whoami exercises the Graph token).
         do {
-            let t0 = Date()
+            let t0 = ContinuousClock().now
             do {
                 let me = try await Self.race(timeoutSeconds, meFn)
                 account = me.mail
@@ -120,7 +128,7 @@ public final class HealthStore: ObservableObject {
         }
         // Probe 2: Graph /me/joinedTeams.
         do {
-            let t0 = Date()
+            let t0 = ContinuousClock().now
             do {
                 let teams = try await Self.race(timeoutSeconds, teamsFn)
                 probes.append(HealthProbe(
@@ -136,7 +144,7 @@ public final class HealthStore: ObservableObject {
         }
         // Probe 3: chat list (exercises the Skype token path).
         do {
-            let t0 = Date()
+            let t0 = ContinuousClock().now
             do {
                 let chats = try await Self.race(timeoutSeconds, { try chatsFn(1) })
                 probes.append(HealthProbe(
@@ -150,6 +158,7 @@ public final class HealthStore: ObservableObject {
                     durationMs: Self.ms(since: t0)))
             }
         }
+        guard gen == generation else { return }
         report = HealthReport(
             overall: Self.verdict(tokens: tokens, probes: probes),
             tokens: tokens, probes: probes, accountUPN: account)
@@ -167,14 +176,19 @@ public final class HealthStore: ObservableObject {
         error = nil
     }
 
-    /// Drop everything after sign-out (fail closed).
+    /// Drop everything after sign-out (fail closed). Bumps the
+    /// generation so an in-flight run publishes nothing afterward.
     public func clear() {
+        generation += 1
         report = nil
         error = nil
     }
 
-    private static func ms(since t0: Date) -> Int {
-        Int(Date().timeIntervalSince(t0) * 1000)
+    /// Monotonic elapsed time (wall-clock jumps must not skew probe
+    /// durations or timeouts).
+    private static func ms(since t0: ContinuousClock.Instant) -> Int {
+        let d = t0.duration(to: ContinuousClock().now)
+        return Int(Double(d.components.seconds) * 1000 + Double(d.components.attoseconds) / 1e15)
     }
 
     /// Unwrap core envelope failures (same rule as AuthViewModel).
@@ -186,28 +200,43 @@ public final class HealthStore: ObservableObject {
         return String(describing: error)
     }
 
+    /// Process-wide bound on in-flight timeout races. Nonisolated:
+    /// the gate is lock-guarded and the blocking workers that enter
+    /// and leave it run off the actor.
+    nonisolated static let raceGate = RaceGate()
+
     /// Run a blocking fetch off-main, racing the timeout clock. The
     /// winner resumes the continuation; the loser is abandoned (a
     /// wedged FFI call keeps its thread until it returns, but the
     /// run no longer waits on it — a task group cannot do this, it
-    /// always waits for every child).
+    /// always waits for every child). Abandoned workers are bounded
+    /// by `raceGate`: a wedged core that never returns holds its slot
+    /// until it does, and a saturated gate fails fast.
     private static func race<T: Sendable>(
         _ seconds: Double, _ work: @escaping @Sendable () throws -> T
     ) async throws -> T {
-        try await withCheckedThrowingContinuation { cont in
+        guard raceGate.enter() else { throw HealthTimeout.timeout(seconds) }
+        return try await withCheckedThrowingContinuation { cont in
             let once = RaceOnce()
             Task.blocking {
                 let result = Result { try work() }
                 if once.claim() {
+                    raceGate.leave()
                     switch result {
                     case let .success(value): cont.resume(returning: value)
                     case let .failure(error): cont.resume(throwing: error)
                     }
+                } else {
+                    // Lost: abandoned until this thread returns; the
+                    // slot frees with it.
+                    raceGate.leave()
                 }
             }
             Task.blocking {
                 try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
                 if once.claim() {
+                    // Timeout won; the worker stays abandoned (still
+                    // holding its slot) until it returns.
                     cont.resume(throwing: HealthTimeout.timeout(seconds))
                 }
             }
@@ -238,6 +267,55 @@ public final class HealthStore: ObservableObject {
 /// Timeout marker for a wedged core fetch (see `HealthStore`).
 public enum HealthTimeout: Error, Sendable {
     case timeout(Double)
+}
+
+/// Finite, bounded seconds for watchdog clocks. NaN/infinite inputs
+/// fall back to `default` (they would trap `UInt64(...)` or sleep
+/// forever); finite values clamp into `range` (the floor stays below
+/// the sub-second deadlines tests pin).
+public enum TimeoutClamp {
+    public static func seconds(
+        _ t: Double, default dflt: Double, range: ClosedRange<Double> = 0.01 ... 300
+    ) -> Double {
+        guard t.isFinite else { return dflt }
+        return min(max(t, range.lowerBound), range.upperBound)
+    }
+}
+
+/// Bounds abandoned timeout-race workers process-wide: every race
+/// takes a slot, the winner (or the late loser, when its thread
+/// returns) gives it back, and a saturated gate fails fast instead
+/// of piling wedged threads without end.
+final class RaceGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+    /// In-flight race slots (a full health run holds ≤4).
+    static let max = 16
+    /// Tests shrink this to pin saturation.
+    static var cap = max
+
+    /// Take a race slot; false = saturated (caller fails fast).
+    func enter() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard count < Self.cap else { return false }
+        count += 1
+        return true
+    }
+
+    /// A finished race gives its slot back.
+    func leave() {
+        lock.lock()
+        defer { lock.unlock() }
+        count = count > 0 ? count - 1 : 0
+    }
+
+    /// Slots currently held (tests pin release).
+    var held: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return count
+    }
 }
 
 /// Exactly-once claim for the timeout race (first finisher resumes

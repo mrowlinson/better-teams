@@ -127,7 +127,10 @@ public final class AvPanelModel: ObservableObject {
         scanGeneration += 1
         let generation = scanGeneration
         let runner = deviceRunner
-        let budget = scanTimeout
+        // NaN/infinite/negative budgets can trap the sleep conversion
+        // or sleep forever; clamp to a finite bound (feeds the timeout
+        // arm below).
+        let budget = TimeoutClamp.seconds(scanTimeout, default: 10)
         // Reset-in-refresh: every scan starts from the unresolved UI so
         // a repeat (rescan after timeout/failure, post-invalidate call,
         // or a direct second call) behaves like the first scan.

@@ -238,6 +238,10 @@ public final class CallSession {
         // video at all, as Teams does).
         if isVideo, self.store?.cameraOn == false { self.store?.setCameraOn(true) }
         if !live { meetingVideo?.start() } // demo roster up at once
+        // The local rooms plan belongs to this session: grant the
+        // manager gate explicitly (the store denies by default; live
+        // rooms stay server-gated through LiveBreakoutRoomsStore).
+        breakoutRooms.canManage = true
         devices.load()
         if !joined { devices.setLevelWanted(true, by: .preJoin) }
     }

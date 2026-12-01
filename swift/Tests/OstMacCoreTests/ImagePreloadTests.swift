@@ -244,6 +244,34 @@ final class ImagePreloadTests: XCTestCase {
             "3 prefetched · 12 hits · 1 cancelled · 2 in flight")
     }
 
+    // MARK: - review-misc4 group 2 (validate before compute)
+
+    /// Stale viewports outside the thread clamp into it (the old math
+    /// formed an inverted range, which traps on iteration).
+    func testWindowClampsStaleViewport() {
+        XCTAssertEqual(ImagePreloadPolicy.window(messageCount: 10, viewport: 20 ..< 30), 6 ..< 10)
+        XCTAssertEqual(ImagePreloadPolicy.window(messageCount: 10, viewport: -8 ..< -2), 0 ..< 8)
+        XCTAssertEqual(ImagePreloadPolicy.window(messageCount: 10, viewport: 30 ..< 40), 6 ..< 10)
+        XCTAssertEqual(ImagePreloadPolicy.window(messageCount: 0, viewport: 2 ..< 5), 0 ..< 0)
+        for i in ImagePreloadPolicy.window(messageCount: 10, viewport: 20 ..< 30) {
+            XCTAssertTrue((0 ..< 10).contains(i))
+        }
+    }
+
+    /// Negative caps clamp at zero instead of shrinking the window
+    /// inside out.
+    func testWindowClampsNegativeCaps() {
+        XCTAssertEqual(
+            ImagePreloadPolicy.window(messageCount: 10, viewport: 2 ..< 5, lookAhead: -3, lookBehind: -2),
+            2 ..< 5)
+        XCTAssertEqual(
+            ImagePreloadPolicy.keepRange(window: 2 ..< 5, messageCount: 10, farMargin: -4),
+            2 ..< 5)
+        XCTAssertEqual(
+            ImagePreloadPolicy.keepRange(window: 20 ..< 30, messageCount: 10), 4 ..< 10)
+        XCTAssertEqual(ImagePreloadPolicy.keepRange(window: 2 ..< 5, messageCount: 0), 0 ..< 0)
+    }
+
     // MARK: - review-misc1: reservation / tokens / scope / bounds / stats
 
     /// A stale update racing across the pump suspension must not

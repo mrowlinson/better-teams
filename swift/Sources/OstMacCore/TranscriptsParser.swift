@@ -81,7 +81,8 @@ private func parseBlock(_ lines: [String], id: Int) -> TranscriptCue? {
     let parts = lines[t].components(separatedBy: "-->")
     guard parts.count == 2 else { return nil }
     guard let start = parseTimestamp(parts[0]),
-        let end = parseTimestamp(settingsHead(parts[1]))
+        let end = parseTimestamp(settingsHead(parts[1])),
+        end >= start
     else { return nil }
     let payload = Array(lines.dropFirst(t + 1))
     guard !payload.isEmpty else { return nil }
@@ -100,6 +101,9 @@ private func settingsHead(_ s: String) -> String {
 
 /// `mm:ss.mmm` or `hh:mm:ss.mmm` (also `mm:ss,mmm`) -> ms. Nil unless
 /// the full shape matches (minutes/seconds 2-digit, millis 3-digit).
+/// Every component is ASCII digits (no signs — `Int` would accept
+/// them); the arithmetic is overflow-checked, so absurd hours fail
+/// instead of trapping.
 private func parseTimestamp(_ raw: String) -> Int? {
     let s = raw.trimmingCharacters(in: .whitespaces)
         .replacingOccurrences(of: ",", with: ".")
@@ -108,17 +112,30 @@ private func parseTimestamp(_ raw: String) -> Int? {
     var h = 0
     var mIdx = 0
     if groups.count == 3 {
-        guard let hh = Int(groups[0]) else { return nil }
+        guard isDigits(groups[0]), let hh = Int(groups[0]) else { return nil }
         h = hh
         mIdx = 1
     }
-    guard groups[mIdx].count == 2, let m = Int(groups[mIdx]), m < 60 else { return nil }
+    guard groups[mIdx].count == 2, isDigits(groups[mIdx]), let m = Int(groups[mIdx]), m < 60 else { return nil }
     let secParts = groups[mIdx + 1].components(separatedBy: ".")
     guard secParts.count == 2,
-        secParts[0].count == 2, let sec = Int(secParts[0]), sec < 60,
-        secParts[1].count == 3, let ms = Int(secParts[1])
+        secParts[0].count == 2, isDigits(secParts[0]), let sec = Int(secParts[0]), sec < 60,
+        secParts[1].count == 3, isDigits(secParts[1]), let ms = Int(secParts[1])
     else { return nil }
-    return ((h * 3600) + (m * 60) + sec) * 1000 + ms
+    let (p1, o1) = h.multipliedReportingOverflow(by: 3600)
+    let (p2, o2) = m.multipliedReportingOverflow(by: 60)
+    let (p3, o3) = p1.addingReportingOverflow(p2)
+    let (p4, o4) = p3.addingReportingOverflow(sec)
+    let (p5, o5) = p4.multipliedReportingOverflow(by: 1000)
+    let (out, o6) = p5.addingReportingOverflow(ms)
+    guard !o1, !o2, !o3, !o4, !o5, !o6 else { return nil }
+    return out
+}
+
+/// ASCII digits only (non-empty). `Int` accepts `+`/`-` and Unicode
+/// digits it then rejects — both must fail the timestamp instead.
+private func isDigits(_ s: String) -> Bool {
+    !s.isEmpty && s.allSatisfy { $0.isASCII && $0.isNumber }
 }
 
 /// Leading `<v Speaker>` yields the speaker; all cue tags strip; lines

@@ -145,9 +145,14 @@ public final class RulesStore: ObservableObject {
     public var remote: ChatRemoteSync?
     /// Last refused server change (quiet inline error; nil = clear).
     @Published public private(set) var syncError: String?
+    /// In-flight server writes per chat (token counts, not a flag):
+    /// one completed mute/hide must not unblock a list refresh while
+    /// another write for the same chat is still pending.
+    @Published public private(set) var syncingCounts: [String: Int] = [:]
+
     /// Chats with a server change in flight (a list refresh must not
     /// overwrite their optimistic state).
-    @Published public private(set) var syncingIDs: Set<String> = []
+    public var syncingIDs: Set<String> { Set(syncingCounts.keys) }
 
     public func clearSyncError() { syncError = nil }
 
@@ -174,12 +179,14 @@ public final class RulesStore: ObservableObject {
     private func push(chatID: String, failure: String,
                       call: @escaping @Sendable () throws -> Void,
                       rollback: @escaping @MainActor () -> Void) -> Task<Void, Never> {
-        syncingIDs.insert(chatID)
+        syncingCounts[chatID, default: 0] += 1
         syncError = nil
         return Task { @MainActor [weak self] in
             let ok = await Task.blocking { (try? call()) != nil }.value
             guard let self else { return }
-            self.syncingIDs.remove(chatID)
+            if let n = self.syncingCounts[chatID] {
+                self.syncingCounts[chatID] = n > 1 ? n - 1 : nil
+            }
             if !ok {
                 rollback()
                 self.syncError = failure
@@ -192,7 +199,7 @@ public final class RulesStore: ObservableObject {
     /// write in flight keep their optimistic state. One save.
     public func adoptServerMutes(_ chats: [ChatItem]) {
         var changed = false
-        for c in chats where !syncingIDs.contains(c.id) {
+        for c in chats where syncingCounts[c.id] == nil {
             guard let muted = c.muted else { continue }
             let level = config.level(chatID: c.id)
             if muted, level != .muted {

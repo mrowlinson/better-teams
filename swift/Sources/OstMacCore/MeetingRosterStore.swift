@@ -43,12 +43,16 @@ public final class MeetingRosterStore: ObservableObject {
             }
             if let s = event.speaking { applySpeaking(id: event.id, speaking: s) }
         } else {
+            // First frame carries the axes too (previously handRaised
+            // and isPresenter were dropped for new rows).
             participants.append(MeetingParticipant(
                 id: event.id,
                 name: event.name.isEmpty ? "?" : event.name,
                 speaking: false,
                 muted: event.muted ?? false,
-                present: true))
+                present: true,
+                handRaised: event.handRaised ?? false,
+                isPresenter: event.isPresenter ?? false))
             if let s = event.speaking { applySpeaking(id: event.id, speaking: s) }
         }
     }

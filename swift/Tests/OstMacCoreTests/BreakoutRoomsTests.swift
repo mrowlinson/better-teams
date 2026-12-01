@@ -7,7 +7,12 @@ import XCTest
 
 @MainActor
 final class BreakoutRoomsTests: XCTestCase {
-    private func store() -> BreakoutRoomsStore { BreakoutRoomsStore() }
+    private func store() -> BreakoutRoomsStore {
+        // The session grants the gate for its own plan.
+        let s = BreakoutRoomsStore()
+        s.canManage = true
+        return s
+    }
 
     // MARK: create
 
@@ -124,5 +129,41 @@ final class BreakoutRoomsTests: XCTestCase {
     func testAssignModeTitles() {
         XCTAssertEqual(BreakoutAssignMode.automatic.title, "Assign automatically")
         XCTAssertEqual(BreakoutAssignMode.manual.title, "Assign manually")
+    }
+
+    // MARK: review-misc4 group 5 (deny by default + trim/dedupe)
+
+    func testManageDefaultsFalse() {
+        XCTAssertFalse(BreakoutRoomsStore().canManage)
+    }
+
+    func testMutatorsRequireManage() {
+        let s = BreakoutRoomsStore()
+        s.create(count: 2, mode: .automatic, rosterIDs: ["a"])
+        s.assign("a", to: "room-1")
+        s.unassign("a")
+        s.setOpen("room-1", true)
+        s.openAll()
+        s.closeAll()
+        XCTAssertFalse(s.isActive, "no gate, no plan")
+        // The gate granted: the same commands work.
+        s.canManage = true
+        s.create(count: 2, mode: .automatic, rosterIDs: ["a"])
+        XCTAssertTrue(s.isActive)
+        s.setOpen("room-1", true)
+        XCTAssertEqual(s.openCount, 1)
+        // Leave cleanup is unconditional: revoking the gate never
+        // strands rooms.
+        s.canManage = false
+        s.reset()
+        XCTAssertFalse(s.isActive)
+    }
+
+    func testAutomaticTrimsAndDedupesRoster() {
+        let s = store()
+        s.create(count: 2, mode: .automatic, rosterIDs: [" a ", "", "a", "b", " b\t"])
+        XCTAssertEqual(s.rooms[0].assigneeIDs, ["a"])
+        XCTAssertEqual(s.rooms[1].assigneeIDs, ["b"])
+        XCTAssertTrue(s.unassigned(rosterIDs: ["a", "b"]).isEmpty)
     }
 }

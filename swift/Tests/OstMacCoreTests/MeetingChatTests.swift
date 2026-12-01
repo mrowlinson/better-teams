@@ -101,6 +101,23 @@ final class MeetingChatTests: XCTestCase {
         XCTAssertNil(store.meetingID)
     }
 
+    // MARK: review-misc4 group 5 (first-frame axes)
+
+    /// A first frame carries handRaised/isPresenter onto the new row
+    /// (previously only updates merged them).
+    func testRosterFirstFrameKeepsRaisedAndPresenter() {
+        let store = MeetingRosterStore()
+        store.ingest(MeetingRosterEvent(
+            meetingID: meetA, id: "8:a", name: "A", handRaised: true, isPresenter: true))
+        XCTAssertTrue(store.participants[0].handRaised)
+        XCTAssertTrue(store.participants[0].isPresenter)
+        store.ingest(MeetingRosterEvent(
+            meetingID: meetA, id: "8:b", name: "B", muted: true, handRaised: false))
+        XCTAssertTrue(store.participants[1].muted)
+        XCTAssertFalse(store.participants[1].handRaised)
+        XCTAssertFalse(store.participants[1].isPresenter)
+    }
+
     func testRosterEmptyNameKeepsLastKnown() {
         let store = MeetingRosterStore()
         store.ingest(MeetingRosterEvent(meetingID: meetA, id: "8:a", name: "A"))
@@ -529,5 +546,76 @@ final class MeetingChatTests: XCTestCase {
         XCTAssertNil(store.error)
         XCTAssertTrue(store.messages.isEmpty)
         XCTAssertTrue((box.snapshots[meetA] ?? []).isEmpty)
+    }
+
+    // MARK: review-misc4 group 6 (coalesced reads, removal clears)
+
+    private final class ReadCounter: @unchecked Sendable {
+        private let lock = NSLock()
+        private(set) var count = 0
+        var entered = false
+        func bumpAndCheckFirst() -> Bool {
+            lock.withLock {
+                count += 1
+                entered = true
+                return count == 1
+            }
+        }
+        var value: Int { lock.withLock { count } }
+        var didEnter: Bool { lock.withLock { entered } }
+    }
+
+    /// Concurrent reads for one profile issue a single read: the
+    /// second reader takes the first reader's result (no out-of-order
+    /// overwrite).
+    func testSettingsCoalescesConcurrentReads() async throws {
+        let cache = MeetingChatSettingsCache()
+        let counter = ReadCounter()
+        let gate = DispatchSemaphore(value: 0)
+        let custom = ChatMuteRule.Settings(
+            acceptedMeetings: .manuallyUnmuted, tentativeMeetings: .participatesIn)
+        let read: () -> ChatMuteRule.Settings? = {
+            if counter.bumpAndCheckFirst() { gate.wait() }
+            return custom
+        }
+        let t1 = Task.detached { cache.settings(profile: "p", read: read) }
+        let t2 = Task.detached { cache.settings(profile: "p", read: read) }
+        for _ in 0 ..< 200 {
+            if counter.didEnter { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertTrue(counter.didEnter, "first read started")
+        gate.signal()
+        let a = await t1.value
+        let b = await t2.value
+        XCTAssertEqual(a, custom)
+        XCTAssertEqual(b, custom)
+        XCTAssertEqual(counter.value, 1, "one read serves both callers")
+    }
+
+    /// A removal mid-read wins: the late result is dropped instead of
+    /// resurrecting the entry.
+    func testForgetDuringReadDropsResult() async throws {
+        let cache = MeetingChatSettingsCache()
+        let counter = ReadCounter()
+        let gate = DispatchSemaphore(value: 0)
+        let custom = ChatMuteRule.Settings(
+            acceptedMeetings: .manuallyUnmuted, tentativeMeetings: .participatesIn)
+        let read: () -> ChatMuteRule.Settings? = {
+            _ = counter.bumpAndCheckFirst()
+            gate.wait()
+            return custom
+        }
+        let t = Task.detached { cache.settings(profile: "p", read: read) }
+        for _ in 0 ..< 200 {
+            if counter.didEnter { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertTrue(counter.didEnter, "read started")
+        cache.forget(profile: "p")
+        gate.signal()
+        let got = await t.value
+        XCTAssertEqual(got, .teamsDefault)
+        XCTAssertNil(cache.known(profile: "p"), "removal wins over the late read")
     }
 }
