@@ -64,6 +64,10 @@ public enum DemoTeams {
         private var archivedTeams: Set<String> = []
         private var unarchivedTeams: Set<String> = []
         private var deletedTeams: Set<String> = []
+        // A11: demo channel archive/restore flags (the demo bundle's
+        // channelArchiver/channelUnarchiver write here, never core).
+        private var archivedChannels: Set<String> = []
+        private var unarchivedChannels: Set<String> = []
 
         public func addChannel(_ channel: TeamChannel, teamID: String) {
             lock.lock()
@@ -104,6 +108,19 @@ public enum DemoTeams {
             }
         }
 
+        /// A11: flag a demo channel archived/restored (in memory).
+        public func setChannelArchived(_ channelID: String, archived: Bool) {
+            lock.lock()
+            defer { lock.unlock() }
+            if archived {
+                archivedChannels.insert(channelID)
+                unarchivedChannels.remove(channelID)
+            } else {
+                unarchivedChannels.insert(channelID)
+                archivedChannels.remove(channelID)
+            }
+        }
+
         /// TEAM-ADMIN: flag a demo team archived/restored (in memory).
         public func setTeamArchived(_ teamID: String, archived: Bool) {
             lock.lock()
@@ -135,12 +152,21 @@ public enum DemoTeams {
                     let channels = (team.channels + (newChannels[team.teamId] ?? []))
                         .filter { !deletedChannels.contains($0.channelId) }
                         .map { ch -> TeamChannel in
-                            guard let e = edits[ch.channelId] else { return ch }
+                            let archived: Bool? = archivedChannels.contains(ch.channelId) ? true
+                                : (unarchivedChannels.contains(ch.channelId) ? false : ch.isArchived)
+                            guard let e = edits[ch.channelId] else {
+                                guard archived != ch.isArchived else { return ch }
+                                return TeamChannel(channelId: ch.channelId, name: ch.name,
+                                                   description: ch.description,
+                                                   membershipType: ch.membershipType,
+                                                   webUrl: ch.webUrl, email: ch.email,
+                                                   isArchived: archived)
+                            }
                             let desc = e.description.map { $0.isEmpty ? nil : $0 } ?? ch.description
                             return TeamChannel(channelId: ch.channelId, name: e.name ?? ch.name,
                                                description: desc, membershipType: ch.membershipType,
                                                webUrl: ch.webUrl, email: ch.email,
-                                               isArchived: ch.isArchived)
+                                               isArchived: archived)
                         }
                     let edit = teamEdits[team.teamId]
                     let archived: Bool? = archivedTeams.contains(team.teamId) ? true

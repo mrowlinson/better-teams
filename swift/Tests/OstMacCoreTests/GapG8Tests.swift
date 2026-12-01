@@ -137,28 +137,70 @@ final class GapG8Tests: XCTestCase {
         XCTAssertTrue(pops.chatStore(for: b).messages.isEmpty)
     }
 
-    func testMeetingCalendarKeyAdoptsThread() {
+    /// D15: event arrival never maps a calendar key to a thread — an
+    /// unclaimed key stays unbound (no sorted-first guessing).
+    func testMeetingCalendarKeyStaysUnbound() {
         let pops = meetingPops()
         XCTAssertTrue(pops.pop(key: "cal-1", subject: "Planning"))
         let thread = "19:meeting_live@thread.v2"
-        XCTAssertTrue(pops.ingest(realtime: realtime(chatID: thread)))
-        // Pre-thread key adopts on first sight (main-panel parity).
+        XCTAssertFalse(pops.ingest(realtime: realtime(chatID: thread)))
         let store = pops.chatStore(for: "cal-1")
-        XCTAssertEqual(store.threadID, thread)
-        XCTAssertEqual(store.messages.count, 1)
+        XCTAssertNil(store.threadID)
+        XCTAssertTrue(store.messages.isEmpty)
     }
 
-    func testMeetingSingleAdopter() {
+    /// D15: with two unclaimed windows, one event binds neither (even
+    /// the sorted-first one) without a verified mapping.
+    func testMeetingNoAdopterWithoutBinding() {
         let pops = meetingPops()
         XCTAssertTrue(pops.pop(key: "cal-a"))
         XCTAssertTrue(pops.pop(key: "cal-b"))
         let thread = "19:meeting_live@thread.v2"
+        XCTAssertFalse(pops.ingest(realtime: realtime(chatID: thread)))
+        XCTAssertNil(pops.chatStore(for: "cal-a").threadID)
+        XCTAssertNil(pops.chatStore(for: "cal-b").threadID)
+        XCTAssertTrue(pops.chatStore(for: "cal-a").messages.isEmpty)
+        XCTAssertTrue(pops.chatStore(for: "cal-b").messages.isEmpty)
+    }
+
+    /// D15: a verified bind routes exactly that thread to exactly that
+    /// key (join-link resolution, not arrival guessing).
+    func testMeetingBindRoutesVerifiedThread() {
+        let pops = meetingPops()
+        XCTAssertTrue(pops.pop(key: "cal-a", subject: "Planning"))
+        XCTAssertTrue(pops.pop(key: "cal-b", subject: "Review"))
+        let thread = "19:meeting_live@thread.v2"
+        pops.bind(key: "cal-a", threadID: thread)
+        XCTAssertEqual(pops.boundThread(for: "cal-a"), thread)
+        XCTAssertNil(pops.boundThread(for: "cal-b"))
         XCTAssertTrue(pops.ingest(realtime: realtime(chatID: thread)))
-        // Sorted-first adopts; the other stays unclaimed (never the
-        // wrong meeting).
         XCTAssertEqual(pops.chatStore(for: "cal-a").threadID, thread)
+        XCTAssertEqual(pops.chatStore(for: "cal-a").messages.count, 1)
+        // The other window stays empty (never the wrong meeting).
         XCTAssertNil(pops.chatStore(for: "cal-b").threadID)
         XCTAssertTrue(pops.chatStore(for: "cal-b").messages.isEmpty)
+    }
+
+    /// D15: bind rejects blank keys and non-thread ids; a bound window
+    /// ignores other threads' traffic.
+    func testMeetingBindValidation() {
+        let pops = meetingPops()
+        XCTAssertTrue(pops.pop(key: "cal-a"))
+        pops.bind(key: "  ", threadID: "19:meeting_live@thread.v2")
+        pops.bind(key: "cal-a", threadID: "not-a-thread")
+        pops.bind(key: "cal-a", threadID: "  ")
+        XCTAssertNil(pops.boundThread(for: "cal-a"))
+        XCTAssertNil(pops.boundThread(for: "  "))
+        let thread = "19:meeting_live@thread.v2"
+        pops.bind(key: "cal-a", threadID: thread)
+        XCTAssertFalse(pops.ingest(
+            realtime: realtime(chatID: "19:meeting_other@thread.v2")))
+        XCTAssertTrue(pops.chatStore(for: "cal-a").messages.isEmpty)
+        // Thread-keyed windows still route by exact match, bound or not.
+        XCTAssertTrue(pops.pop(key: thread))
+        pops.chatStore(for: thread).showDemo(
+            threadID: thread, chatName: "Live", messages: [])
+        XCTAssertTrue(pops.ingest(realtime: realtime(chatID: thread)))
     }
 
     func testMeetingThreadKeyNeverAdoptsOther() {

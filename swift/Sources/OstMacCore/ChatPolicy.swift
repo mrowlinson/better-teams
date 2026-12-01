@@ -171,7 +171,9 @@ public enum MessagingPolicyReader {
     static func url(middleTier: String?) -> URL? {
         var base = (middleTier?.isEmpty == false ? middleTier! : defaultMiddleTier)
         while base.hasSuffix("/") { base.removeLast() }
-        return URL(string: "\(base)/\(path)")
+        // S1: the region base is server-provided — re-check its origin.
+        guard let baseURL = try? CredentialedOrigin.validated(base, for: .middleTier) else { return nil }
+        return URL(string: "\(baseURL.absoluteString)/\(path)")
     }
 
     /// Parse the `useraggregatesettings` reply.

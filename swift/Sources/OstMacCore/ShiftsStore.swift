@@ -151,6 +151,32 @@ public final class ShiftsStore: ObservableObject {
     /// schedule for `week:` fetchers). The grid is built from it.
     private var lastResponse: ShiftWeekResponse?
     private var openGeneration = 0
+    /// Owning account (d1-accounts, A6): `fetchWeek`/`prefetch` capture
+    /// it (with the generation and cache) and write only when all three
+    /// still match — a late A week must never land in B's cache or disk.
+    public private(set) var owningAccountID: String?
+
+    /// d1-accounts (A6): drop cached weeks, invalidate in-flight fetches
+    /// and prefetches, and pin the store to the new account. Without
+    /// this a late A response writes B's week cache and snapshot.
+    public func resetForAccount(accountID: String) {
+        owningAccountID = accountID
+        openGeneration += 1
+        teams = []
+        selectedTeamID = nil
+        memberNames = [:]
+        weekCache.removeAll()
+        memberNamesCache.removeAll()
+        prefetching.removeAll()
+        pendingWeekStart = nil
+        gridTeamID = nil
+        lastResponse = nil
+        week = nil
+        weekError = nil
+        isLoadingWeek = false
+        loadProgress = nil
+        state = .idle
+    }
 
     /// NOLOAD: last-good snapshot store (nil = memory only / demo).
     /// Holds the team picker, cached weeks (this week ± 4, every team
@@ -313,14 +339,21 @@ public final class ShiftsStore: ObservableObject {
     private func fetchWeek(_ id: String, _ start: Date, calendar: Calendar) {
         openGeneration += 1
         let gen = openGeneration
+        // A6: capture (account, cache) with the generation and verify
+        // before ANY cache write or persistence — the old code saved
+        // the snapshot before the generation check, so a superseded
+        // (or other-account) response still hit the disk.
+        let account = owningAccountID
+        let cache = snapshots
         isLoadingWeek = true
         let fetcher = weekFetcher
         Task {
             do {
                 let resp = try await Task.blocking { try fetcher(id, start) }.value
-                weekCache[Self.cacheKey(id, start)] = (resp, Date())
-                saveSnapshot()
-                guard gen == openGeneration else { return }
+                guard gen == self.openGeneration, account == self.owningAccountID else { return }
+                self.weekCache[Self.cacheKey(id, start)] = (resp, Date())
+                if cache === self.snapshots { self.saveSnapshot() }
+                guard gen == self.openGeneration else { return }
                 pendingWeekStart = nil
                 isLoadingWeek = false
                 weekError = nil
@@ -348,6 +381,11 @@ public final class ShiftsStore: ObservableObject {
     /// a failure just leaves the week uncached).
     private func prefetch(around start: Date, team: String, calendar: Calendar) {
         guard prefetchesAdjacentWeeks else { return }
+        // A6: prefetches had no account check — a pre-switch prefetch
+        // landing post-switch wrote the new account's cache + snapshot.
+        let account = owningAccountID
+        let gen = openGeneration
+        let cache = snapshots
         for offset in [-1, 1] {
             guard let s = calendar.date(byAdding: .weekOfYear, value: offset, to: start) else { continue }
             let key = Self.cacheKey(team, s)
@@ -355,10 +393,14 @@ public final class ShiftsStore: ObservableObject {
             let fetcher = weekFetcher
             Task {
                 if let resp = try? await Task.blocking(operation: { try fetcher(team, s) }).value {
-                    weekCache[key] = (resp, Date())
-                    saveSnapshot()
+                    guard gen == self.openGeneration, account == self.owningAccountID else {
+                        self.prefetching.remove(key)
+                        return
+                    }
+                    self.weekCache[key] = (resp, Date())
+                    if cache === self.snapshots { self.saveSnapshot() }
                 }
-                prefetching.remove(key)
+                self.prefetching.remove(key)
             }
         }
     }

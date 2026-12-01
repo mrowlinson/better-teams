@@ -26,7 +26,16 @@ public protocol TeamsAuthFetcher: Sendable {
 }
 
 public struct URLSessionAuthFetcher: TeamsAuthFetcher {
-    public init() {}
+    private let session: URLSession
+
+    public init() {
+        // Own session (never .shared): the delegate revalidates every
+        // redirect before a credential is forwarded (S1). The session
+        // retains its delegate for its lifetime.
+        session = URLSession(
+            configuration: .default,
+            delegate: CredentialedRedirectDelegate(), delegateQueue: nil)
+    }
 
     public func send(
         method: String, url: URL, headers: [String: String], body: Data?
@@ -35,7 +44,7 @@ public struct URLSessionAuthFetcher: TeamsAuthFetcher {
         req.httpMethod = method
         req.httpBody = body
         for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await session.data(for: req)
         let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
         var out: [String: String] = [:]
         if let http = resp as? HTTPURLResponse {
@@ -105,7 +114,7 @@ public enum TeamsAuthClient {
 
         public func graphGet(_ path: String) async throws -> AuthHTTPResponse {
             let token = try graphToken()
-            let url = try TeamsAuthClient.url(graphBase + path)
+            let url = try CredentialedOrigin.validated(graphBase + path, for: .graph)
             return try await checked(
                 fetcher.send(
                     method: "GET", url: url,
@@ -121,7 +130,7 @@ public enum TeamsAuthClient {
             -> AuthHTTPResponse
         {
             let token = try graphToken()
-            let url = try TeamsAuthClient.url(graphBase + path)
+            let url = try CredentialedOrigin.validated(graphBase + path, for: .graph)
             return try await checked(
                 fetcher.send(
                     method: "GET", url: url,
@@ -139,7 +148,7 @@ public enum TeamsAuthClient {
             -> AuthHTTPResponse
         {
             let token = try graphToken()
-            let url = try TeamsAuthClient.url(urlString)
+            let url = try CredentialedOrigin.validated(urlString, for: .graph)
             return try await checked(
                 fetcher.send(
                     method: "GET", url: url,
@@ -153,7 +162,7 @@ public enum TeamsAuthClient {
             _ path: String, body: [String: Any]
         ) async throws -> AuthHTTPResponse {
             let token = try graphToken()
-            let url = try TeamsAuthClient.url(graphBase + path)
+            let url = try CredentialedOrigin.validated(graphBase + path, for: .graph)
             return try await checked(
                 fetcher.send(
                     method: "POST", url: url,
@@ -169,7 +178,7 @@ public enum TeamsAuthClient {
 
         public func graphDelete(_ path: String) async throws -> AuthHTTPResponse {
             let token = try graphToken()
-            let url = try TeamsAuthClient.url(graphBase + path)
+            let url = try CredentialedOrigin.validated(graphBase + path, for: .graph)
             return try await checked(
                 fetcher.send(
                     method: "DELETE", url: url,
@@ -184,7 +193,7 @@ public enum TeamsAuthClient {
             _ path: String, bytes: Data, contentType: String
         ) async throws -> AuthHTTPResponse {
             let token = try graphToken()
-            let url = try TeamsAuthClient.url(graphBase + path)
+            let url = try CredentialedOrigin.validated(graphBase + path, for: .graph)
             return try await checked(
                 fetcher.send(
                     method: "PUT", url: url,
@@ -202,7 +211,7 @@ public enum TeamsAuthClient {
             _ path: String, body: [String: Any]
         ) async throws -> AuthHTTPResponse {
             let token = try graphToken()
-            let url = try TeamsAuthClient.url(graphBase + path)
+            let url = try CredentialedOrigin.validated(graphBase + path, for: .graph)
             return try await checked(
                 fetcher.send(
                     method: "PATCH", url: url,
@@ -221,7 +230,7 @@ public enum TeamsAuthClient {
             _ path: String, contentType: String, body: Data
         ) async throws -> AuthHTTPResponse {
             let token = try graphToken()
-            let url = try TeamsAuthClient.url(graphBase + path)
+            let url = try CredentialedOrigin.validated(graphBase + path, for: .graph)
             return try await checked(
                 fetcher.send(
                     method: "PATCH", url: url,
@@ -242,7 +251,7 @@ public enum TeamsAuthClient {
             uploadURL: String, chunk: Data, start: UInt64, end: UInt64,
             total: UInt64
         ) async throws -> AuthHTTPResponse {
-            let url = try TeamsAuthClient.url(uploadURL)
+            let url = try CredentialedOrigin.validatedTransport(uploadURL)
             return try await checked(
                 fetcher.send(
                     method: "PUT", url: url,
@@ -262,7 +271,7 @@ public enum TeamsAuthClient {
             -> AuthHTTPResponse
         {
             let token = try skypeToken()
-            let url = try TeamsAuthClient.url(urlString)
+            let url = try CredentialedOrigin.validated(urlString, for: .teams)
             return try await checked(
                 fetcher.send(
                     method: "GET", url: url,
@@ -276,7 +285,7 @@ public enum TeamsAuthClient {
             _ urlString: String, body: [String: Any]
         ) async throws -> AuthHTTPResponse {
             let token = try skypeToken()
-            let url = try TeamsAuthClient.url(urlString)
+            let url = try CredentialedOrigin.validated(urlString, for: .teams)
             return try await checked(
                 fetcher.send(
                     method: "POST", url: url,
@@ -294,7 +303,7 @@ public enum TeamsAuthClient {
 
         public func csaGet(_ urlString: String) async throws -> AuthHTTPResponse {
             let token = try skypeToken()
-            let url = try TeamsAuthClient.url(urlString)
+            let url = try CredentialedOrigin.validated(urlString, for: .csa)
             return try await checked(
                 fetcher.send(
                     method: "GET", url: url,
@@ -311,7 +320,7 @@ public enum TeamsAuthClient {
 
         public func chatGet(_ urlString: String) async throws -> AuthHTTPResponse {
             let token = try skypeToken()
-            let url = try TeamsAuthClient.url(urlString)
+            let url = try CredentialedOrigin.validated(urlString, for: .chat)
             return try await checked(
                 fetcher.send(
                     method: "GET", url: url,
@@ -326,7 +335,7 @@ public enum TeamsAuthClient {
             _ urlString: String, body: [String: Any]
         ) async throws -> AuthHTTPResponse {
             let token = try skypeToken()
-            let url = try TeamsAuthClient.url(urlString)
+            let url = try CredentialedOrigin.validated(urlString, for: .chat)
             return try await checked(
                 fetcher.send(
                     method: "POST", url: url,
@@ -344,7 +353,7 @@ public enum TeamsAuthClient {
             _ urlString: String, body: [String: Any]
         ) async throws -> AuthHTTPResponse {
             let token = try skypeToken()
-            let url = try TeamsAuthClient.url(urlString)
+            let url = try CredentialedOrigin.validated(urlString, for: .chat)
             return try await checked(
                 fetcher.send(
                     method: "PUT", url: url,
@@ -363,7 +372,7 @@ public enum TeamsAuthClient {
             _ urlString: String, body: [String: Any]? = nil
         ) async throws -> AuthHTTPResponse {
             let token = try skypeToken()
-            let url = try TeamsAuthClient.url(urlString)
+            let url = try CredentialedOrigin.validated(urlString, for: .chat)
             var headers = ["Authentication": "skypetoken=\(token)"]
             var data: Data?
             if let body {

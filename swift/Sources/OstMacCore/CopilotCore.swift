@@ -136,21 +136,33 @@ public struct CoreCopilotTransport: CopilotTransport {
     }
 
     /// Same over already-owned bytes (tests pin the envelopes here).
+    /// The Boolean `ok` discriminator is mandatory and read FIRST: `false`
+    /// throws (typed code/detail when present, generic fallback otherwise),
+    /// and a missing/wrong-type `ok` throws instead of attempting success.
     static func decode<T: Decodable>(_ data: Data) throws -> T {
-        if let env = try? JSONDecoder().decode(CopilotFailureEnvelope.self, from: data), !env.ok {
-            // Shared shape `{error:code,detail}` vs ours `{code,error}`.
-            let code = env.code ?? env.error ?? "server"
-            let message = env.detail ?? env.error ?? code
-            let kind: CopilotFailure.Kind
-            switch code {
-            case "auth": kind = .auth
-            case "license": kind = .license
-            default: kind = .server
+        let decoder = JSONDecoder()
+        guard let flag = try? decoder.decode(OkFlag.self, from: data) else {
+            throw CopilotFailure(.server, "bad Copilot answer: no Boolean 'ok'")
+        }
+        if !flag.ok {
+            if let env = try? decoder.decode(CopilotFailureEnvelope.self, from: data),
+               env.code != nil || env.error != nil || env.detail != nil
+            {
+                // Shared shape `{error:code,detail}` vs ours `{code,error}`.
+                let code = env.code ?? env.error ?? "server"
+                let message = env.detail ?? env.error ?? code
+                let kind: CopilotFailure.Kind
+                switch code {
+                case "auth": kind = .auth
+                case "license": kind = .license
+                default: kind = .server
+                }
+                throw CopilotFailure(kind, kind == .server ? "\(code): \(message)" : message)
             }
-            throw CopilotFailure(kind, kind == .server ? "\(code): \(message)" : message)
+            throw CopilotFailure(.server, "core reported failure")
         }
         do {
-            return try JSONDecoder().decode(T.self, from: data)
+            return try decoder.decode(T.self, from: data)
         } catch {
             throw CopilotFailure(.server, "bad Copilot answer: \(error)")
         }

@@ -9,6 +9,10 @@
 #include <stdint.h>
 #include <stdbool.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 // NOTE (R12 ffi-move-now B0): version/init/status/status_for/
 // profile_active moved to Swift (CoreLocal); decls deleted.
 
@@ -1053,5 +1057,9 @@ void ostmac_free(char *s);
 // Free a byte payload from any *_bytes poll call. Null-safe; len must
 // be the length the poll reported.
 void ostmac_bytes_free(uint8_t *ptr, size_t len);
+
+#ifdef __cplusplus
+} /* extern "C" */
+#endif
 
 #endif

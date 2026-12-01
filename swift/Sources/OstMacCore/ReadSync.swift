@@ -70,6 +70,11 @@ public final class ReadSync: ObservableObject {
 
     /// Ghost mode: suppresses view-driven horizon sends.
     public var ghost: GhostStore?
+    /// C6 privacy gate (SET-10): when receipts are off, automatic
+    /// view-driven sends (and their retries) write nothing. Explicit
+    /// menu actions (Mark as read/unread) are the owner's intent and
+    /// still send — see the Privacy settings text. Nil = live.
+    public var privacy: PrivacyStore?
 
     /// R5: highest horizon (arrival ms) per chat that Teams acked, the
     /// highest one queued, and each chat's serial write chain. A horizon
@@ -182,6 +187,11 @@ public final class ReadSync: ObservableObject {
         guard clearBookmark || at > (readThrough[chat] ?? 0) else { return nil }
         if let ghost, ghost.shouldSuppressReceipts {
             ghost.noteSuppressedReceipt()
+            return nil
+        }
+        // S3: the standalone toggle gates automatic sends at the same
+        // point (explicit menu actions bypass — see `markRead`).
+        if let privacy, !privacy.sendReadReceipts {
             return nil
         }
         return send(chat, arrival: at, clientID: last.clientMessageID, clearBookmark: clearBookmark)
@@ -351,6 +361,16 @@ public final class ReadSync: ObservableObject {
     private func retry(_ chat: String, _ d: HorizonWrite) async {
         guard desiredView[chat] == d, d.arrival > (horizonSent[chat] ?? 0),
               (horizonQueued[chat] ?? 0) < d.arrival, holds[chat] == nil else { return }
+        // S3: last-write recheck — ghost or the receipts toggle may have
+        // flipped while this retry was queued. A gated retry sends
+        // nothing and stays queued (no budget spent).
+        if let ghost, ghost.shouldSuppressReceipts {
+            ghost.noteSuppressedReceipt()
+            return
+        }
+        if let privacy, !privacy.sendReadReceipts {
+            return
+        }
         retries += 1
         do {
             try await write(chat, pairs(arrival: d.arrival, clientID: d.clientID, clearBookmark: d.clearBookmark),
@@ -372,7 +392,8 @@ public final class ReadSync: ObservableObject {
         let ctx = try CoreReads.production()
         let (skype, slots) = try CoreReads.skypeToken(
             profile: CoreLocal.activeProfileID(), code: "read_state", ctx: ctx)
-        guard let url = URL(string: propertyURL(base: CoreReads.chatServiceURL(slots), chatID: chatID, name: name)) else {
+        guard let url = validatedPropertyURL(
+            base: CoreReads.chatServiceURL(slots), chatID: chatID, name: name) else {
             throw CoreCallError.failed("read_state: bad chat id")
         }
         let resp = try URLSessionCalendarHTTP().send(
@@ -384,10 +405,27 @@ public final class ReadSync: ObservableObject {
         }
     }
 
-    /// Chat service property URL (id path-escaped like the web client's
-    /// `encodeURIComponent`-free path; ids carry only `:`, `@`, `.`, `_`).
+    /// Chat service property URL (id path-escaped; ids carry only `:`,
+    /// `@`, `.`, `_` — anything shaped like a breakout (`/ ? # \`)
+    /// yields "" so callers fail closed instead of PUTing elsewhere).
     public nonisolated static func propertyURL(base: String, chatID: String, name: String) -> String {
         let b = base.hasSuffix("/") ? String(base.dropLast()) : base
-        return "\(b)/v1/users/ME/conversations/\(chatID.trimmingCharacters(in: .whitespaces))/properties?name=\(name)"
+        guard let id = CredentialedOrigin.pathSegment(chatID) else { return "" }
+        return "\(b)/v1/users/ME/conversations/\(id)/properties?name=\(name)"
+    }
+
+    /// S1: origin-gated property URL. The chat-service base is
+    /// server-provided (region JSON) — re-checked at every send; nil
+    /// when the origin is not the chat service or the id breaks out.
+    public nonisolated static func validatedPropertyURL(
+        base: String, chatID: String, name: String
+    ) -> URL? {
+        var b = base
+        while b.hasSuffix("/") { b.removeLast() }
+        guard (try? CredentialedOrigin.validated(b, for: .chatService)) != nil,
+              let id = CredentialedOrigin.pathSegment(chatID),
+              let url = URL(string: "\(b)/v1/users/ME/conversations/\(id)/properties?name=\(name)")
+        else { return nil }
+        return url
     }
 }

@@ -126,7 +126,9 @@ enum TomlConfig {
 
     static func expired(_ expiresAt: UInt64?, now: UInt64) -> Bool {
         guard let exp = expiresAt else { return false }
-        return now + expirySkew >= exp
+        let (limit, overflow) = now.addingReportingOverflow(expirySkew)
+        if overflow { return true }
+        return limit >= exp
     }
 
     static func statusJSON(profile: String, configDir: URL, now: UInt64) -> String {

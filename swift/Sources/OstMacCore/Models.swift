@@ -992,9 +992,10 @@ public struct MeetingItem: Codable, Sendable, Identifiable, Equatable {
     public let isAllDay: Bool
     /// Graph instants as fetched (UTC wall clock). The source for
     /// re-localizing `start`/`end` when the system time zone changes;
-    /// nil for demo/local rows.
-    public let utcStart: String?
-    public let utcEnd: String?
+    /// nil for demo/local rows. Refreshed by `CalendarEventPatch`
+    /// when wall times change.
+    public internal(set) var utcStart: String?
+    public internal(set) var utcEnd: String?
     /// Graph event fields past the join basics (location, RSVP,
     /// attendees, recurrence kind, time zone); nil for old rows.
     public internal(set) var info: CalendarEventInfo?
@@ -1063,9 +1064,56 @@ public struct MeetingItem: Codable, Sendable, Identifiable, Equatable {
         return !u.isEmpty
     }
 
-    /// No-offset stamp read as UTC, shifted to local (ChatMessage rules).
+    /// Local wall clock (`start` is already localized) → short
+    /// display. Unlike `ChatMessage.shortTime`, a no-offset stamp is
+    /// read as wall time in `timeZone`, never UTC-shifted a second time.
     public var displayStart: String? {
-        start.map { ChatMessage.shortTime($0) }
+        start.map { Self.shortWallTime($0) }
+    }
+
+    /// Wall `yyyy-MM-dd'T'HH:mm:ss` in `timeZone` → "2:12 PM" when the
+    /// wall day is today (locale short clock), else the month-day +
+    /// clock shape (`ChatMessage` rules without the UTC parse).
+    /// Garbage renders like `shortTime`'s legacy fixed-offset slice.
+    public static func shortWallTime(_ wall: String, now: Date = Date(),
+                                     timeZone: TimeZone = .current,
+                                     locale: Locale = .current) -> String {
+        let t = wall.trimmingCharacters(in: .whitespaces)
+        guard t.count >= 16 else {
+            return t.isEmpty ? "?" : t
+        }
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.calendar = Calendar(identifier: .gregorian)
+        f.timeZone = timeZone
+        f.dateFormat = "yyyy-MM-dd'T'HH:mm:ss"
+        if let date = f.date(from: String(t.prefix(19))) {
+            var cal = Calendar(identifier: .gregorian)
+            cal.timeZone = timeZone
+            if cal.isDate(date, inSameDayAs: now) {
+                return TeamsTime.clock(date, timeZone: timeZone, locale: locale)
+            }
+            return TeamsTime.dayTime(date, now: now, timeZone: timeZone, locale: locale)
+        }
+        let datePart = String(t.prefix(10))
+        let clockPart: String = {
+            let idx = t.index(t.startIndex, offsetBy: 11)
+            let end = t.index(idx, offsetBy: 5, limitedBy: t.endIndex)
+            return end.map { String(t[idx ..< $0]) } ?? String(t.dropFirst(11).prefix(5))
+        }()
+        let today: String = TeamsTime.dayKey(now, timeZone: timeZone)
+        if datePart == today { return clockPart }
+        let monthDay: String = {
+            let parts = datePart.split(separator: "-")
+            guard parts.count == 3 else { return datePart }
+            let months = [
+                "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+            ]
+            let m = Int(parts[1]).flatMap { (1 ... 12).contains($0) ? months[$0 - 1] : nil } ?? String(parts[1])
+            return "\(m) \(Int(parts[2]) ?? 0)"
+        }()
+        return "\(monthDay), \(clockPart)"
     }
 }
 
@@ -1331,6 +1379,140 @@ public struct ChatMessage: Codable, Sendable, Identifiable, Equatable {
             return "\(m) \(Int(parts[2]) ?? 0)"
         }()
         return "\(monthDay), \(clockPart)"
+    }
+}
+
+/// Versioned local snapshot DTO (D9): every `ChatMessage` field,
+/// including the host-side semantics (`isOwn`, `edited`, `deleted`) the
+/// wire form drops. The wire decoder stays untrusted (those flags always
+/// decode false there); history snapshots, persisted meeting threads,
+/// and archives persist this form. `v` lets future readers migrate —
+/// unknown versions are rejected, never guessed.
+public struct StoredChatMessage: Codable, Sendable, Equatable {
+    public static let version = 1
+    public var v: Int
+    public var id: String
+    public var sender: String
+    public var timestamp: String
+    public var content: String
+    public var isOwn: Bool
+    public var raw: String?
+    public var edited: Bool
+    public var reactions: [ReactionCount]
+    public var reply_to: String?
+    public var deleted: Bool
+    public var clientMessageID: String?
+    public var importance: String?
+    public var subject: String?
+    public var mentionEntities: [ChatMention]?
+    public var loopCards: String?
+
+    enum CodingKeys: String, CodingKey {
+        case v
+        case id, sender, timestamp, content
+        case isOwn = "is_own"
+        case raw, edited, reactions, reply_to
+        case deleted
+        case clientMessageID = "client_message_id"
+        case importance, subject
+        case mentionEntities = "mentions"
+        case loopCards = "cards"
+    }
+
+    public init(_ m: ChatMessage, v: Int = StoredChatMessage.version) {
+        self.v = v
+        id = m.id
+        sender = m.sender
+        timestamp = m.timestamp
+        content = m.content
+        isOwn = m.isOwn
+        raw = m.raw
+        edited = m.edited
+        reactions = m.reactions
+        reply_to = m.reply_to
+        deleted = m.deleted
+        clientMessageID = m.clientMessageID
+        importance = m.importance
+        subject = m.subject
+        mentionEntities = m.mentionEntities
+        loopCards = m.loopCards
+    }
+
+    public var message: ChatMessage {
+        ChatMessage(
+            id: id, sender: sender, timestamp: timestamp, content: content,
+            isOwn: isOwn, raw: raw, edited: edited, reactions: reactions,
+            reply_to: reply_to, deleted: deleted, clientMessageID: clientMessageID,
+            importance: importance, subject: subject,
+            mentionEntities: mentionEntities, loopCards: loopCards)
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let version = try c.decodeIfPresent(Int.self, forKey: .v) ?? 1
+        guard version == Self.version else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .v, in: c,
+                debugDescription: "unsupported StoredChatMessage v\(version)")
+        }
+        v = version
+        id = try c.decode(String.self, forKey: .id)
+        sender = try c.decode(String.self, forKey: .sender)
+        timestamp = try c.decode(String.self, forKey: .timestamp)
+        content = try c.decode(String.self, forKey: .content)
+        isOwn = try c.decodeIfPresent(Bool.self, forKey: .isOwn) ?? false
+        raw = try c.decodeIfPresent(String.self, forKey: .raw)
+        edited = try c.decodeIfPresent(Bool.self, forKey: .edited) ?? false
+        reactions = try c.decodeIfPresent([ReactionCount].self, forKey: .reactions) ?? []
+        reply_to = try c.decodeIfPresent(String.self, forKey: .reply_to)
+        deleted = try c.decodeIfPresent(Bool.self, forKey: .deleted) ?? false
+        clientMessageID = try c.decodeIfPresent(String.self, forKey: .clientMessageID)
+        importance = try c.decodeIfPresent(String.self, forKey: .importance)
+        subject = try c.decodeIfPresent(String.self, forKey: .subject)
+        mentionEntities = try c.decodeIfPresent([ChatMention].self, forKey: .mentionEntities)
+        loopCards = try c.decodeIfPresent(String.self, forKey: .loopCards)
+    }
+}
+
+/// Snapshot envelope for local message arrays (D9): versioned first,
+/// legacy wire form behind it. Old caches/archives (bare `[ChatMessage]`
+/// JSON / bare wire lines) still load — flags default false, exactly the
+/// old behavior — while new writes preserve full model values.
+public enum ChatSnapshot {
+    public static let version = 1
+
+    private struct Envelope: Codable {
+        var v: Int
+        var messages: [StoredChatMessage]
+    }
+
+    /// Encode a thread for local persistence (history cache entries,
+    /// meeting-thread files).
+    public static func encode(_ messages: [ChatMessage]) throws -> Data {
+        try JSONEncoder().encode(Envelope(v: version, messages: messages.map { StoredChatMessage($0) }))
+    }
+
+    /// Decode a persisted thread: versioned snapshot first, legacy wire
+    /// array behind it. Corrupt data throws from both attempts.
+    public static func decode(_ data: Data) throws -> [ChatMessage] {
+        if let env = try? JSONDecoder().decode(Envelope.self, from: data),
+           env.v == version {
+            return env.messages.map(\.message)
+        }
+        return try JSONDecoder().decode([ChatMessage].self, from: data)
+    }
+
+    /// One archive line for a message (full model values).
+    public static func encodeLine(_ message: ChatMessage) throws -> Data {
+        try JSONEncoder().encode(StoredChatMessage(message))
+    }
+
+    /// One archive line back: snapshot form, else the legacy wire form.
+    public static func decodeLine(_ data: Data) throws -> ChatMessage {
+        if let stored = try? JSONDecoder().decode(StoredChatMessage.self, from: data) {
+            return stored.message
+        }
+        return try JSONDecoder().decode(ChatMessage.self, from: data)
     }
 }
 
@@ -2381,40 +2563,99 @@ public struct CallEvent: Decodable, Sendable, Equatable {
     }
 }
 
-/// Minimal Any-Decodable for opaque Trouter event payloads.
-public struct AnyJSON: Decodable, Sendable {
-    public let value: String
+/// Recursive JSON value for opaque Trouter event payloads. Decodes with
+/// full fidelity (notably non-integer numbers and nested objects); `value`
+/// renders canonical JSON (quoted keys, order-stable) so fragments
+/// round-trip instead of the old unquoted lossy strings.
+public indirect enum AnyJSON: Decodable, Sendable {
+    case string(String)
+    case number(Double)
+    case boolean(Bool)
+    case null
+    case array([AnyJSON])
+    case object([String: AnyJSON])
+
     public init(from decoder: Decoder) throws {
         let c = try decoder.singleValueContainer()
-        if let s = try? c.decode(String.self) { value = s; return }
-        if let n = try? c.decode(Int.self) { value = String(n); return }
-        if let b = try? c.decode(Bool.self) { value = String(b); return }
-        if let a = try? c.decode([AnyJSON].self) {
-            value = "[" + a.map(\.value).joined(separator: ",") + "]"; return
-        }
-        if let o = try? c.decode([String: AnyJSON].self) {
-            value = "{" + o.map { "\($0):\($1.value)" }.joined(separator: ",") + "}"
-            return
-        }
-        if c.decodeNil() { value = "null"; return }
+        if let s = try? c.decode(String.self) { self = .string(s); return }
+        if let b = try? c.decode(Bool.self) { self = .boolean(b); return }
+        if let n = try? c.decode(Double.self) { self = .number(n); return }
+        if c.decodeNil() { self = .null; return }
+        if let a = try? c.decode([AnyJSON].self) { self = .array(a); return }
+        if let o = try? c.decode([String: AnyJSON].self) { self = .object(o); return }
         throw DecodingError.dataCorruptedError(
             in: c, debugDescription: "unsupported JSON")
+    }
+
+    /// Canonical JSON rendering (integral doubles unpointed, keys sorted).
+    public var value: String {
+        switch self {
+        case let .string(s): return AnyJSON.quoted(s)
+        case let .number(n):
+            if n.isFinite, n == n.rounded(), abs(n) < 9_007_199_254_740_992 {
+                return String(Int64(n))
+            }
+            return String(n)
+        case let .boolean(b): return b ? "true" : "false"
+        case .null: return "null"
+        case let .array(a):
+            return "[" + a.map(\.value).joined(separator: ",") + "]"
+        case let .object(o):
+            let parts = o.keys.sorted().map { key -> String in
+                AnyJSON.quoted(key) + ":" + (o[key]?.value ?? "null")
+            }
+            return "{" + parts.joined(separator: ",") + "}"
+        }
+    }
+
+    private static func quoted(_ s: String) -> String {
+        var out = "\""
+        for scalar in s.unicodeScalars {
+            switch scalar {
+            case "\"": out += "\\\""
+            case "\\": out += "\\\\"
+            case "\n": out += "\\n"
+            case "\r": out += "\\r"
+            case "\t": out += "\\t"
+            default:
+                if scalar.value < 0x20 {
+                    out += String(format: "\\u%04x", scalar.value)
+                } else {
+                    out += String(scalar)
+                }
+            }
+        }
+        return out + "\""
     }
 }
 
 /// Decode success `T` or throw the envelope error.
+/// The Boolean `ok` discriminator is mandatory and read FIRST: `false`
+/// throws (typed detail when the envelope carries it, generic fallback
+/// otherwise), and a missing/wrong-type `ok` throws instead of attempting
+/// a success decode. (Before: bare `{ok:false}` fell through and decoded
+/// into all-optional payloads as success.)
 public func decodeOrThrow<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
-    if let err = try? JSONDecoder().decode(CoreError.self, from: data),
-       (try? JSONDecoder().decode(OkFlag.self, from: data))?.ok == false
-    {
-        throw CoreCallError.failed(err.message)
+    let decoder = JSONDecoder()
+    guard let flag = try? decoder.decode(OkFlag.self, from: data) else {
+        throw CoreCallError.failed("core answer has no Boolean 'ok'")
     }
-    return try JSONDecoder().decode(type, from: data)
+    if !flag.ok {
+        if let err = try? decoder.decode(CoreError.self, from: data) {
+            throw CoreCallError.failed(err.message)
+        }
+        throw CoreCallError.failed("core reported failure")
+    }
+    return try decoder.decode(type, from: data)
 }
 
 struct OkFlag: Decodable { let ok: Bool }
 
 public enum CoreCallError: Error, Sendable {
     case failed(String)
+    /// D4: the post failed and the verify read failed too — the send may
+    /// have landed. Carries the logical key so the caller can reconcile
+    /// or retry the SAME send instead of minting a fresh key.
+    case unknown(String, clientMessageID: String)
     case badUTF8
 }

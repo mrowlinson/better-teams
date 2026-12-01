@@ -38,9 +38,29 @@ public final class FileVersionsStore: ObservableObject {
         self.downloadFetcher = download
     }
 
+    /// A11: the demo dependency bundle — every fetcher fails closed
+    /// (demo flows re-present seeded versions before reaching them),
+    /// so a demo instance is offline by construction.
+    public struct DemoOffline: Error, Equatable {}
+
+    public static func demo() -> FileVersionsStore {
+        FileVersionsStore(
+            list: { _, _ in throw DemoOffline() },
+            restore: { _, _, _ in throw DemoOffline() },
+            download: { _, _, _, _ in throw DemoOffline() })
+    }
+
     /// Open one file's history: fetch via core, replace versions.
     /// Stale completions are dropped (fast file-switching lands newest).
     public func open(driveID: String, itemID: String, filename: String) {
+        // A11: demo open re-presents the seeded versions — never live.
+        if isDemo {
+            openGeneration += 1
+            savedPath = nil
+            restoredID = nil
+            state = versions.isEmpty ? .empty : .loaded
+            return
+        }
         self.driveID = driveID
         self.itemID = itemID
         self.filename = filename
@@ -66,6 +86,12 @@ public final class FileVersionsStore: ObservableObject {
     /// Fire-and-forget reload.
     public func refresh() {
         guard let d = driveID, let i = itemID, let name = filename else { return }
+        // A11: open() is already demo-safe, but spell it out — a demo
+        // refresh only re-presents, never fetches.
+        if isDemo {
+            state = versions.isEmpty ? .empty : .loaded
+            return
+        }
         open(driveID: d, itemID: i, filename: name)
     }
 
@@ -104,41 +130,58 @@ public final class FileVersionsStore: ObservableObject {
     }
 
     /// Save one old version's bytes to ~/Downloads. Demo mode fabricates
-    /// the path (no core, no file).
+    /// the path (no core, no file). The name is claimed exclusively
+    /// first (D13: no overwrite, no TOCTOU); a failed download removes
+    /// the empty claim.
     public func save(_ version: FileVersion) {
         guard let d = driveID, let i = itemID else { return }
-        let dest = Self.versionDownloadDestination(
-            filename: filename ?? "file", versionID: version.id)
         if isDemo {
-            savedPath = dest
+            savedPath = Self.versionDownloadDestination(
+                filename: filename ?? "file", versionID: version.id)
+            return
+        }
+        guard let claim = SaveDestinations.reserve(
+            dir: UserFolders.downloads(),
+            leaf: Self.versionedLeaf(filename: filename ?? "file", versionID: version.id))
+        else {
+            state = .error(Self.message(for: CoreCallError.failed("Couldn't reserve a save destination.")))
             return
         }
         guard !savingIDs.contains(version.id) else { return }
         savingIDs.insert(version.id)
         let fetcher = downloadFetcher
         let versionID = version.id
+        let dest = claim.url
         Task {
             defer { savingIDs.remove(versionID) }
             do {
                 let resp = try await Task.blocking {
-                    try fetcher(d, i, versionID, dest)
+                    try fetcher(d, i, versionID, dest.path)
                 }.value
+                SaveDestinations.reconcileClaim(dest, returnedPath: resp.path)
                 savedPath = resp.path
             } catch {
+                try? FileManager.default.removeItem(at: dest)
                 state = .error(Self.message(for: error))
             }
         }
     }
 
-    /// ~/Downloads/<base>-v<id>.<ext> (pure, testable). The id is
-    /// sanitized (no slashes) so hostile ids stay inside ~/Downloads.
-    public static func versionDownloadDestination(filename: String, versionID: String) -> String {
-        let safe = versionID.replacingOccurrences(of: "/", with: "_")
+    /// <base>-v<id>.<ext> leaf (unsanitized parts; sanitize at use).
+    public static func versionedLeaf(filename: String, versionID: String) -> String {
         let ns = filename as NSString
         let ext = ns.pathExtension
         let base = ext.isEmpty ? filename : ns.deletingPathExtension
-        let name = ext.isEmpty ? "\(base)-v\(safe)" : "\(base)-v\(safe).\(ext)"
-        return UserFolders.downloads().appendingPathComponent(name).path
+        return ext.isEmpty ? "\(base)-v\(versionID)" : "\(base)-v\(versionID).\(ext)"
+    }
+
+    /// ~/Downloads/<base>-v<id>.<ext> (pure, testable). D13: the whole
+    /// leaf is sanitized and proven contained, so a hostile filename or
+    /// id stays inside ~/Downloads (`../../y` maps to `.._.._y`).
+    public static func versionDownloadDestination(filename: String, versionID: String) -> String {
+        let leaf = versionedLeaf(filename: filename, versionID: versionID)
+        return SaveDestinations.containedURL(dir: UserFolders.downloads(), leaf: leaf)?.path
+            ?? UserFolders.downloads().appendingPathComponent("download").path
     }
 
     static func message(for error: Error) -> String {

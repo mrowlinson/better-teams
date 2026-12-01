@@ -30,11 +30,13 @@ public struct ShareOutlookDraft: Equatable, Sendable {
             body: MessageActions.copyText(for: message))
     }
 
-    /// Minimal address check: one @ with text on both sides and a dot
-    /// in the domain half.
+    /// Minimal address check: one @ with text on both sides, no
+    /// whitespace anywhere (the trim leaves internal whitespace), and
+    /// a dot in the domain half.
     public static func isValidAddress(_ raw: String) -> Bool {
         let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard t.filter({ $0 == "@" }).count == 1 else { return false }
+        guard t.rangeOfCharacter(from: .whitespacesAndNewlines) == nil else { return false }
         let parts = t.split(separator: "@", omittingEmptySubsequences: false)
         guard parts.count == 2, !parts[0].isEmpty else { return false }
         let domain = String(parts[1])
@@ -80,9 +82,14 @@ public struct ShareOutlookGraph: Sendable {
     }
 
     /// Sends one draft (explicit user action only — the sheet's Send).
-    /// A 403 is the missing-scope capability message (the Teams token
-    /// does not list Mail.Send); anything else throws user-facing text.
+    /// The transport boundary rechecks `canSend`: an invalid draft
+    /// never reaches the wire. A 403 is the missing-scope capability
+    /// message (the Teams token does not list Mail.Send); anything
+    /// else throws user-facing text.
     public func send(_ draft: ShareOutlookDraft) throws {
+        guard draft.canSend else {
+            throw CoreCallError.failed("share: add a valid recipient and message body.")
+        }
         do {
             try graph.request("POST", "/me/sendMail", json: draft.sendMailBody())
         } catch let e as CoreCallError {

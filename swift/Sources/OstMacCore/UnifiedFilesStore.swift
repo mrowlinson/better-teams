@@ -238,13 +238,10 @@ public final class UnifiedFilesStore: ObservableObject {
     }
 
     /// Demo save destination: a tmp subdir, never ~/Downloads (demo
-    /// fabrications must not litter the owner's real folders). Pure.
+    /// fabrications must not litter the owner's real folders). D13:
+    /// only the sanitized leaf lands there. Pure.
     public static func demoSaveDestination(filename: String) -> String {
-        let dir = (NSTemporaryDirectory() as NSString)
-            .appendingPathComponent("UnifiedFilesDemo")
-        try? FileManager.default.createDirectory(
-            atPath: dir, withIntermediateDirectories: true)
-        return (dir as NSString).appendingPathComponent(filename)
+        SaveDestinations.demoDestination(label: "UnifiedFilesDemo", for: filename)
     }
 
     /// Core-call failure message (nonisolated: TaskGroup legs call it
@@ -469,14 +466,28 @@ public final class UnifiedFilesStore: ObservableObject {
 
     /// Quick save to ~/Downloads/<name>, then run `after` (preview/share
     /// continuations). The view prefers `saveAs` (Save panel defaulting
-    /// there). Demo mode fabricates a placeholder file offline.
+    /// there). Demo mode fabricates a placeholder file offline. Live
+    /// quick saves claim the name exclusively first (D13: no overwrite,
+    /// no TOCTOU); a failed download removes the empty claim.
     public func save(_ row: UnifiedFileRow, after: ((UnifiedFileRow) -> Void)? = nil) {
-        saveAs(row, to: SharedFilesStore.downloadDestination(filename: row.file.name), after: after)
+        if isDemo {
+            saveAs(row, to: SharedFilesStore.downloadDestination(filename: row.file.name), after: after)
+            return
+        }
+        guard let claim = SaveDestinations.reserve(
+            dir: UserFolders.downloads(), leaf: row.file.name)
+        else {
+            state = .error(Self.message(for: CoreCallError.failed("Couldn't reserve a save destination.")))
+            return
+        }
+        download(row, to: claim.url.path, claim: claim.url, after: after)
     }
 
     /// Save to an explicit destination (the Save panel's pick). Needs
     /// drive_id; without it falls back to opening the pre-signed
     /// download_url in the browser (dest unused, no continuation).
+    /// D13: the explicit pick is honored verbatim (user-approved
+    /// destinations are never sanitized, relocated, or reserved).
     public func saveAs(
         _ row: UnifiedFileRow, to dest: String,
         after: ((UnifiedFileRow) -> Void)? = nil
@@ -493,6 +504,15 @@ public final class UnifiedFilesStore: ObservableObject {
             after?(row)
             return
         }
+        download(row, to: dest, claim: nil, after: after)
+    }
+
+    /// Shared drive-download leg. `claim` is the exclusively reserved
+    /// name (quick save): a failed download removes the empty claim.
+    private func download(
+        _ row: UnifiedFileRow, to dest: String, claim: URL?,
+        after: ((UnifiedFileRow) -> Void)?
+    ) {
         guard let drive = row.file.drive_id else {
             if let s = row.file.download_url, let url = URL(string: s) {
                 _ = openURLFn(url)
@@ -509,9 +529,11 @@ public final class UnifiedFilesStore: ObservableObject {
                 let resp = try await Task.blocking {
                     try fetcher(drive, file.id, dest)
                 }.value
+                if let claim { SaveDestinations.reconcileClaim(claim, returnedPath: resp.path) }
                 savedPaths[row.id] = resp.path
                 after?(row)
             } catch {
+                if let claim { try? FileManager.default.removeItem(at: claim) }
                 state = .error(Self.message(for: error))
             }
         }

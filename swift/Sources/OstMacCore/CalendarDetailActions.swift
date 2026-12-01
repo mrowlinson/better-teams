@@ -102,9 +102,11 @@ extension CalendarWeekStore {
 
     public func clearForwardError() { forwardError = nil }
 
+    /// One address rule, shared with the send boundary: exactly one
+    /// `@` (split drops empties, so `a@@b` passed), no whitespace
+    /// anywhere, and a dotted domain with non-empty labels.
     nonisolated static func looksLikeAddress(_ s: String) -> Bool {
-        let parts = s.split(separator: "@")
-        return parts.count == 2 && !parts[0].isEmpty && parts[1].contains(".") && !s.contains(" ")
+        ShareOutlookDraft.isValidAddress(s)
     }
 
     /// Recipients typed as "a@x.com; b@y.com" / commas / newlines.
@@ -172,28 +174,15 @@ extension CalendarWeekStore {
             }
         }
         let dir = downloadsFolder()
-        let dest = Self.freeDestination(dir: dir, name: file.fileName)
-        do {
-            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            try bytes.write(to: dest, options: .atomic)
-        } catch {
+        // D13: sanitize the remote leaf, prove containment, and write
+        // through an exclusively claimed name (no TOCTOU, no overwrite).
+        guard let dest = SaveDestinations.reserveAndWrite(
+            dir: dir, leaf: file.fileName, bytes: bytes)
+        else {
             attachmentErrors[file.id] = "Couldn\u{2019}t save \u{201C}\(file.fileName)\u{201D}"
             return nil
         }
         savedAttachments[file.id] = dest
-        return dest
-    }
-
-    /// First free "name.ext", "name 2.ext", … in `dir`.
-    nonisolated static func freeDestination(dir: URL, name: String) -> URL {
-        var dest = dir.appendingPathComponent(name)
-        let base = dest.deletingPathExtension().lastPathComponent
-        let ext = dest.pathExtension
-        var n = 1
-        while FileManager.default.fileExists(atPath: dest.path) {
-            n += 1
-            dest = dir.appendingPathComponent(ext.isEmpty ? "\(base) \(n)" : "\(base) \(n).\(ext)")
-        }
         return dest
     }
 

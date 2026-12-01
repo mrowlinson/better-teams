@@ -37,26 +37,27 @@ public struct WebinarDraft: Sendable {
 }
 
 /// Fields PATCHed onto a draft webinar. Nil fields are omitted.
+/// Title and description only: Graph v1.0 update does not list
+/// `audience` among updatable properties, so audience is chosen at
+/// create time (`WebinarDraft`) and never edited here.
 public struct WebinarPatch: Sendable {
     public var title: String?
     public var description: String?
-    public var audience: WebinarAudience?
 
-    public init(title: String?, description: String?, audience: WebinarAudience?) {
+    public init(title: String?, description: String?) {
         self.title = title
         self.description = description
-        self.audience = audience
     }
 
     public var isEmpty: Bool {
-        title == nil && description == nil && audience == nil
+        title == nil && description == nil
     }
 
     public var body: [String: Any] {
         var b: [String: Any] = [:]
         if let title { b["displayName"] = title }
-        if let description { b["description"] = description }
-        if let audience { b["audience"] = audience.rawValue }
+        // Graph `itemBody`, not a bare string.
+        if let description { b["description"] = ["content": description, "contentType": "text"] }
         return b
     }
 

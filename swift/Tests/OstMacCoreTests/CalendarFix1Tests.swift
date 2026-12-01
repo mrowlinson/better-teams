@@ -16,14 +16,14 @@ final class CalendarFix1Tests: XCTestCase {
         let hall = "<p>Company update.</p><hr><h2>Microsoft Teams town hall</h2><p>Join now</p>"
         XCTAssertEqual(CalendarEventDraft.stripTeamsBlock(hall), "<p>Company update.</p>")
         let plain = "The product team walks through Q4. Microsoft Teams webinar Join on your computer"
-        XCTAssertEqual(CalendarEventDraft.stripTeamsBlock(plain), "The product team walks through Q4. ")
+        XCTAssertEqual(CalendarEventDraft.stripTeamsBlock(plain), plain, "plain prose is not a structural block")
         let opening = "Microsoft Teams webinar: the product team walks through Q4."
         XCTAssertEqual(CalendarEventDraft.stripTeamsBlock(opening), opening)
     }
 
     func testMeetingBodyUnchanged() {
         let html = "<p>Sync</p><hr><h2>Microsoft Teams meeting</h2><p>Join</p>"
-        XCTAssertEqual(CalendarEventDraft.stripTeamsBlock(html), "<p>Sync</p><hr><h2>")
+        XCTAssertEqual(CalendarEventDraft.stripTeamsBlock(html), "<p>Sync</p>", "cut at the rule, never mid-tag")
         XCTAssertEqual(CalendarEventDraft.stripTeamsBlock("<p>No block</p>"), "<p>No block</p>")
     }
 

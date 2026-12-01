@@ -48,9 +48,10 @@ final class MeetingsTests: XCTestCase {
         XCTAssertEqual(first.organizer, "Doe, Jane")
         XCTAssertTrue(first.isOnline)
         XCTAssertTrue(first.isJoinable)
-        // Routes through ChatMessage rules (local + locale clock; exact
-        // pins live in FidTimeTests with explicit zone/locale).
-        XCTAssertEqual(first.displayStart, ChatMessage.shortTime("2024-05-06T09:00:00.0000000"))
+        // displayStart reads the stamp as local wall time (never UTC
+        // shifted); exact wall-clock pins live in ReviewCal2Tests with
+        // explicit zone/locale.
+        XCTAssertEqual(first.displayStart, MeetingItem.shortWallTime("2024-05-06T09:00:00.0000000"))
         let second = response.meetings[1]
         XCTAssertFalse(second.isOnline)
         XCTAssertFalse(second.isJoinable)

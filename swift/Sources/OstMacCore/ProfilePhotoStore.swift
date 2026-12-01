@@ -54,7 +54,11 @@ public final class ProfilePhotoStore {
 
     public let directory: ContactDirectory
     private let fetcher: Fetcher
-    private let cacheDir: URL?
+    private var cacheDir: URL?
+    /// S2: disk writes stamped with the owning account. A reset (switch)
+    /// bumps this; inflight fetches from the old account land after the
+    /// bump and are dropped instead of stored under the new account.
+    private var accountGeneration = 0
     private var slots: [String: PhotoSlot] = [:]
     private var metas: [String: Meta] = [:]
     /// LIFO: last requested = first fetched.
@@ -75,13 +79,74 @@ public final class ProfilePhotoStore {
         }
     }
 
-    /// Live store: ~/Library/Caches/<bundle>/ProfilePhotos, Graph fetcher.
+    /// Live store: ~/Library/Caches/<bundle>/ProfilePhotos/<account>,
+    /// Graph fetcher. The per-account subfolder keeps one account's
+    /// avatars (and 404 markers) from ever rendering for another.
+    public nonisolated static func live(
+        directory: ContactDirectory, profile: String
+    ) -> ProfilePhotoStore {
+        let dir = profileCacheDir(profile: profile)
+        return ProfilePhotoStore(
+            directory: directory, cacheDir: dir,
+            fetcher: GraphPhotoFetcher.fetch)
+    }
+
+    /// Live store for the active profile.
     public nonisolated static func live(directory: ContactDirectory) -> ProfilePhotoStore {
+        live(directory: directory, profile: CoreLocal.activeProfileID())
+    }
+
+    /// Account-scoped on-disk photo cache (same computation `live`
+    /// stores into; removal uses it too).
+    public nonisolated static func profileCacheDir(profile: String) -> URL? {
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
         let bundle = Bundle.main.bundleIdentifier ?? "BetterTeams"
-        let dir = caches.appendingPathComponent(bundle).appendingPathComponent("ProfilePhotos")
-        return ProfilePhotoStore(directory: directory, cacheDir: dir, fetcher: GraphPhotoFetcher.fetch)
+        return caches.appendingPathComponent(bundle)
+            .appendingPathComponent("ProfilePhotos")
+            .appendingPathComponent(safeProfileDir(profile))
+    }
+
+    /// Filesystem-safe per-profile folder name (stable per profile,
+    /// never empty, never a path).
+    nonisolated static func safeProfileDir(_ profile: String) -> String {
+        let norm = TomlConfig.normalize(profile)
+        var out = ""
+        out.reserveCapacity(norm.count)
+        for scalar in norm.lowercased().unicodeScalars {
+            out.append(CharacterSet.alphanumerics.contains(scalar) ? Character(scalar) : "-")
+        }
+        while out.contains("--") { out = out.replacingOccurrences(of: "--", with: "-") }
+        out = out.trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+        if out.isEmpty { out = "default" }
+        return String(out.prefix(64))
+    }
+
+    /// Delete one account's on-disk photo cache (account removal).
+    /// Missing folder = success (nil).
+    @discardableResult
+    public nonisolated static func removeCache(profile: String) -> Bool {
+        guard let dir = profileCacheDir(profile: profile) else { return true }
+        guard FileManager.default.fileExists(atPath: dir.path) else { return true }
+        return (try? FileManager.default.removeItem(at: dir)) != nil
+    }
+
+    /// Re-point at a new account (switch): new cache folder, memory and
+    /// in-flight results from the old account dropped. Config and the
+    /// fetch counter persist (Diagnostics).
+    public func resetForAccount(profile: String) {
+        accountGeneration += 1
+        cacheDir = Self.profileCacheDir(profile: profile)
+        if let cacheDir {
+            try? FileManager.default.createDirectory(
+                at: cacheDir, withIntermediateDirectories: true)
+        }
+        slots.removeAll()
+        metas.removeAll()
+        memory.removeAll()
+        pending.removeAll()
+        resolving.removeAll()
+        aliases.removeAll()
     }
 
     /// Demo store: generated abstract images for the canned people.
@@ -166,23 +231,32 @@ public final class ProfilePhotoStore {
             let userKey = String(key.dropFirst(3))
             let etag = metas[key].flatMap { $0.none ? nil : $0.etag }
             let fetcher = self.fetcher
+            let gen = accountGeneration
             Task { [weak self] in
                 let outcome = await Task.blocking(priority: .utility) { () -> (PhotoFetchResult?, Data?) in
                     guard let r = try? fetcher(userKey, etag) else { return (nil, nil) }
                     let small = r.status == 200 ? Self.downscale(r.data) : nil
                     return (r, small)
                 }.value
-                self?.complete(key: key, result: outcome.0, image: outcome.1)
+                self?.complete(key: key, result: outcome.0, image: outcome.1, generation: gen)
             }
         }
     }
 
-    private func complete(key: String, result: PhotoFetchResult?, image data: Data?) {
+    private func complete(key: String, result: PhotoFetchResult?, image data: Data?, generation: Int) {
         running.remove(key)
         defer { pump() }
+        // S2: landed after an account reset — dropped, never stored
+        // under the new account.
+        guard generation == accountGeneration else { return }
         guard let result else { return }  // transport error: keep what we have, retry next appear
         let t = now()
         switch result.status {
+        case 401:
+            // Bad token (the fetcher already cleared the matching cache
+            // entry): keep the previous meta so the next appear retries
+            // with a fresh token instead of a 6-hour "no photo" marker.
+            return
         case 200:
             guard let data, let img = NSImage(data: data) else { return }
             let meta = Meta(etag: result.etag, fetchedAt: t, maxAge: result.maxAge ?? defaultMaxAge, none: false)
@@ -276,36 +350,105 @@ public final class ProfilePhotoStore {
 /// keychain per row. Never logs the token or URL.
 enum GraphPhotoFetcher {
     private static let lock = NSLock()
-    private static var cached: (token: String, at: Date)?
+    /// S2: cached tokens are bound to the profile that loaded them —
+    /// account B never receives account A's token, and a 401 only
+    /// clears the entry whose token failed (a newer token fetched
+    /// meanwhile survives). Small map (one entry per signed-in
+    /// account); the oldest entry goes past the cap.
+    private static var cached: [(profile: String, token: String, at: Date)] = []
+    /// Entries kept (account lists are tiny; the cap is backstop only).
+    static var cacheCap = 8
+    /// Cache TTL (5 minutes); shrinkable in tests.
+    static var tokenTTL: TimeInterval = 300
+    /// Clock seam (tests pin expiry without waiting).
+    static var now: () -> Date = { Date() }
+    /// Own session (never .shared): the redirect delegate revalidates
+    /// before the photo Bearer token is forwarded (S1).
+    private static let session: URLSession = URLSession(
+        configuration: .default,
+        delegate: CredentialedRedirectDelegate(), delegateQueue: nil)
 
     static func token() throws -> String {
-        lock.lock()
-        if let c = cached, Date().timeIntervalSince(c.at) < 300 { lock.unlock(); return c.token }
-        lock.unlock()
+        let profile = CoreLocal.activeProfileID()
         let ctx = try CoreReads.production()
-        let t = try CoreReads.graphToken(profile: CoreLocal.activeProfileID(), code: "photo", ctx: ctx)
-        lock.lock(); cached = (t, Date()); lock.unlock()
+        return try token(profile: profile) {
+            try CoreReads.graphToken(
+                profile: profile, code: "photo", ctx: ctx)
+        }
+    }
+
+    /// Profile-keyed token over an injected loader (same cache the
+    /// live path uses; tests drive it without the keychain).
+    static func token(
+        profile: String, load: () throws -> String
+    ) throws -> String {
+        let name = TomlConfig.normalize(profile)
+        lock.lock()
+        if let c = cached.first(where: { $0.profile == name }),
+           now().timeIntervalSince(c.at) < tokenTTL
+        {
+            lock.unlock()
+            return c.token
+        }
+        lock.unlock()
+        let t = try load()
+        lock.lock()
+        cached.removeAll { $0.profile == name }
+        if cached.count >= cacheCap { cached.removeFirst() }
+        cached.append((name, t, now()))
+        lock.unlock()
         return t
     }
 
+    /// 401 handling: clear only the entry whose token failed. Newer
+    /// tokens (another profile, or a refresh that landed first) are kept.
+    static func noteUnauthorized(token: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        cached.removeAll { $0.token == token }
+    }
+
+    /// Drop every cached token (switch, sign-out).
+    static func invalidateAll() {
+        invalidate(profile: nil)
+    }
+
+    /// Drop one profile's cached token (switch/removal), or all.
+    static func invalidate(profile: String? = nil) {
+        lock.lock()
+        defer { lock.unlock() }
+        if let profile {
+            cached.removeAll {
+                $0.profile == TomlConfig.normalize(profile)
+            }
+        } else {
+            cached.removeAll()
+        }
+    }
+
     @Sendable static func fetch(userKey: String, etag: String?) throws -> PhotoFetchResult {
-        guard let url = URL(string: CoreReads.graphBase + ContactReads.userPath(userKey) + "/photo/$value") else {
+        guard let url = try? CredentialedOrigin.validated(
+            CoreReads.graphBase + ContactReads.userPath(userKey) + "/photo/$value",
+            for: .graph)
+        else {
             return PhotoFetchResult(status: 404)
         }
+        let tok = try token()
         var req = URLRequest(url: url)
-        req.setValue("Bearer \(try token())", forHTTPHeaderField: "Authorization")
+        req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization")
         if let etag { req.setValue(etag, forHTTPHeaderField: "If-None-Match") }
         req.cachePolicy = .reloadIgnoringLocalCacheData
         let request = req
+        let session = Self.session
         let result = try SyncBridge.run {
-            let (data, resp) = try await URLSession.shared.data(for: request)
+            let (data, resp) = try await session.data(for: request)
             let http = resp as? HTTPURLResponse
             return PhotoFetchResult(
                 status: http?.statusCode ?? 0, data: data,
                 etag: http?.value(forHTTPHeaderField: "ETag"),
                 maxAge: http?.value(forHTTPHeaderField: "Cache-Control").flatMap(parseMaxAge))
         }
-        if result.status == 401 { lock.lock(); cached = nil; lock.unlock() }
+        if result.status == 401 { noteUnauthorized(token: tok) }
         return result
     }
 

@@ -25,8 +25,27 @@ public enum DeviceAuth {
         let clientID: String
         let createdAt: UInt64
         let expiresIn: UInt64
-        let interval: UInt64
+        var interval: UInt64
         let profile: String
+        /// Per-profile logout generation, stamped by `Sessions.insert`. A
+        /// completion whose epoch no longer matches was superseded by a
+        /// logout (or a newer login) and must not persist tokens.
+        let epoch: UInt64
+
+        init(
+            deviceCode: String, tokenURL: String, clientID: String,
+            createdAt: UInt64, expiresIn: UInt64, interval: UInt64,
+            profile: String, epoch: UInt64 = 0
+        ) {
+            self.deviceCode = deviceCode
+            self.tokenURL = tokenURL
+            self.clientID = clientID
+            self.createdAt = createdAt
+            self.expiresIn = expiresIn
+            self.interval = interval
+            self.profile = profile
+            self.epoch = epoch
+        }
     }
 
     /// Process-wide pending map. Lock-guarded like the Rust Mutex; ids
@@ -35,12 +54,27 @@ public enum DeviceAuth {
         private static let lock = NSLock()
         private static var map: [String: Pending] = [:]
         private static var counter: UInt64 = 1
+        /// In-flight poll network calls, for per-session single-flight.
+        private static var inFlight: Set<String> = []
+        /// Logout/login generation per normalized profile. Bumped on
+        /// every drop so completions started before it abort at commit.
+        private static var epoch: [String: UInt64] = [:]
+
+        /// True when the session's device code has lapsed (overflow-safe).
+        static func expired(_ p: Pending, now: UInt64) -> Bool {
+            now >= p.createdAt && now - p.createdAt > p.expiresIn
+        }
 
         static func insert(_ p: Pending, now: UInt64) -> String {
             lock.lock(); defer { lock.unlock() }
             let id = "dc-\(now)-\(counter)"
             counter += 1
-            map[id] = p
+            map[id] = Pending(
+                deviceCode: p.deviceCode, tokenURL: p.tokenURL,
+                clientID: p.clientID, createdAt: p.createdAt,
+                expiresIn: p.expiresIn, interval: p.interval,
+                profile: p.profile, epoch: epoch[p.profile] ?? 0
+            )
             return id
         }
 
@@ -49,18 +83,114 @@ public enum DeviceAuth {
             return map[id]
         }
 
+        /// Commit-time validation: the session must still exist with the
+        /// same device code and the same profile epoch it started with.
+        /// Anything else means a logout/drop (or a newer login) superseded
+        /// the in-flight copy.
+        static func validate(_ id: String, against p: Pending) -> Pending? {
+            lock.lock(); defer { lock.unlock() }
+            guard let cur = map[id],
+                  cur.deviceCode == p.deviceCode,
+                  cur.epoch == p.epoch
+            else { return nil }
+            return cur
+        }
+
+        /// Single-flight: nil while another poll for this session awaits
+        /// the network; the caller must return pending without firing.
+        static func beginPoll(_ id: String) -> Pending? {
+            lock.lock(); defer { lock.unlock() }
+            guard map[id] != nil, !inFlight.contains(id) else { return nil }
+            inFlight.insert(id)
+            return map[id]
+        }
+
+        static func endPoll(_ id: String) {
+            lock.lock(); defer { lock.unlock() }
+            inFlight.remove(id)
+        }
+
+        /// RFC 8628 §3.5 backoff: +5s on this and subsequent polls.
+        /// Saturates at `maxInterval` instead of overflowing.
+        static func noteBackoff(_ id: String) -> UInt64? {
+            lock.lock(); defer { lock.unlock() }
+            guard var cur = map[id] else { return nil }
+            let (next, overflow) = cur.interval.addingReportingOverflow(5)
+            cur.interval = min(overflow ? UInt64.max : next, maxInterval)
+            map[id] = cur
+            return cur.interval
+        }
+
         static func remove(_ id: String) {
             lock.lock(); defer { lock.unlock() }
             map.removeValue(forKey: id)
+            inFlight.remove(id)
+        }
+
+        /// Drop entries whose device code lapsed. Runs at the top of start
+        /// and poll so abandoned sessions (e.g. after a cancelled UI that
+        /// never removed its entry) cannot accumulate.
+        static func prune(now: UInt64) {
+            lock.lock(); defer { lock.unlock() }
+            for (id, p) in map where expired(p, now: now) {
+                map.removeValue(forKey: id)
+                inFlight.remove(id)
+            }
         }
 
         /// Sign-out path (was the `retain` in `sign_out_json_for`).
-        /// Normalizes like the Rust `target` compare.
+        /// Normalizes like the Rust `target` compare. Bumps the profile
+        /// epoch so in-flight copies abort at commit time.
         static func drop(profile: String) {
             let target = TomlConfig.normalize(profile)
             lock.lock(); defer { lock.unlock() }
             map = map.filter { $0.value.profile != target }
+            inFlight = inFlight.filter { map[$0] != nil }
+            let (next, overflow) = (epoch[target] ?? 0).addingReportingOverflow(1)
+            epoch[target] = overflow ? UInt64.max : next
         }
+    }
+
+    /// Cap for backed-off poll intervals (server-sent interval + 5s per
+    /// slow_down/timeout). The device-code expiry deadline bounds the loop
+    /// regardless; this only keeps a hostile interval out of the sleep.
+    static let maxInterval: UInt64 = 3600
+
+    /// Clamp a server interval into a sane poll cadence.
+    static func clampedInterval(_ v: UInt64) -> UInt64 {
+        min(max(v, 1), maxInterval)
+    }
+
+    /// Checked UInt64 → Int for wire values. Falls back instead of
+    /// trapping on absurd server values.
+    static func checkedInt(_ v: UInt64, fallback: Int) -> Int {
+        v <= UInt64(Int.max) ? Int(v) : fallback
+    }
+
+    /// Strict application/x-www-form-urlencoded encoding: every byte
+    /// outside the unreserved set is %XX (RFC 3986 §2.3). In particular a
+    /// literal `+` in a value becomes `%2B` (never a bare `+`, which a
+    /// server would decode as a space). Generic URL query builders must
+    /// not be used here.
+    static func formEncode(_ pairs: [(String, String)]) -> Data {
+        func enc(_ s: String) -> String {
+            var out = ""
+            out.reserveCapacity(s.utf8.count)
+            for b in s.utf8 {
+                switch b {
+                case 0x41 ... 0x5A, 0x61 ... 0x7A, 0x30 ... 0x39,
+                     0x2D, 0x5F, 0x2E, 0x7E:
+                    out.append(Character(UnicodeScalar(b)))
+                case 0x20:
+                    out += "%20"
+                default:
+                    out += String(format: "%%%02X", b)
+                }
+            }
+            return out
+        }
+        return Data(pairs.map { "\(enc($0.0))=\(enc($0.1))" }
+            .joined(separator: "&").utf8)
     }
 
     // MARK: - Production defaults
@@ -80,15 +210,14 @@ public enum DeviceAuth {
         now: @Sendable @escaping () -> UInt64 = { TokenStatus.nowSecs() }
     ) async throws -> DeviceStart {
         let target = TomlConfig.normalize(profile)
+        Sessions.prune(now: now())
         guard let url = URL(string: AuthEndpoints.deviceCodeURL) else {
             throw CoreCallError.failed("device_start: bad devicecode URL")
         }
-        var comps = URLComponents()
-        comps.queryItems = [
-            URLQueryItem(name: "client_id", value: AuthEndpoints.clientID),
-            URLQueryItem(name: "scope", value: AuthEndpoints.deviceCodeScope),
-        ]
-        let body = Data((comps.percentEncodedQuery ?? "").utf8)
+        let body = formEncode([
+            ("client_id", AuthEndpoints.clientID),
+            ("scope", AuthEndpoints.deviceCodeScope),
+        ])
         let resp: TokenHTTPResponse
         do {
             resp = try await fetcher.post(
@@ -124,8 +253,10 @@ public enum DeviceAuth {
         let deviceCode = try get("device_code")
         let userCode = try get("user_code")
         let verificationURI = try get("verification_uri")
+        // Checked conversions: absurd server values fall back instead of
+        // trapping, and the cadence is clamped before it reaches a sleep.
         let expiresIn = u64(obj["expires_in"]) ?? 900
-        let interval = u64(obj["interval"]) ?? 5
+        let interval = clampedInterval(u64(obj["interval"]) ?? 5)
         let started = now()
         let id = Sessions.insert(
             Pending(
@@ -145,8 +276,8 @@ public enum DeviceAuth {
             verification_uri: verificationURI,
             user_code: userCode,
             message: obj["message"] as? String ?? "",
-            expires_in: Int(expiresIn),
-            interval: Int(interval)
+            expires_in: checkedInt(expiresIn, fallback: 900),
+            interval: checkedInt(interval, fallback: 5)
         )
     }
 
@@ -158,56 +289,85 @@ public enum DeviceAuth {
         fetcher: any TokenRefreshFetcher,
         now: @Sendable @escaping () -> UInt64 = { TokenStatus.nowSecs() }
     ) async throws -> DevicePoll {
-        guard let p = Sessions.get(session) else {
+        let seen = now()
+        guard Sessions.get(session) != nil else {
             throw CoreCallError.failed("no_session: unknown or finished session")
         }
-        let at = now()
-        if at > p.createdAt + p.expiresIn {
+        // Our own expiry keeps its error (prune would otherwise report it
+        // as unknown); other lapsed sessions are collected here.
+        if let ours = Sessions.get(session), Sessions.expired(ours, now: seen) {
             Sessions.remove(session)
             throw CoreCallError.failed(
                 "device_expired: device code expired; start again"
             )
         }
+        Sessions.prune(now: seen)
+        // Single-flight: a second poll for the same session while one is
+        // already awaiting the network returns pending without firing.
+        guard let p = Sessions.beginPoll(session) else {
+            let cur = Sessions.get(session)?.interval ?? 5
+            return DevicePoll(
+                ok: true, status: "pending",
+                interval: checkedInt(cur, fallback: 5), tokens: nil
+            )
+        }
+        defer { Sessions.endPoll(session) }
         guard let url = URL(string: p.tokenURL) else {
             Sessions.remove(session)
             throw CoreCallError.failed("device_poll: bad token URL")
         }
-        var comps = URLComponents()
-        comps.queryItems = [
-            URLQueryItem(
-                name: "grant_type",
-                value: "urn:ietf:params:oauth:grant-type:device_code"
-            ),
-            URLQueryItem(name: "device_code", value: p.deviceCode),
-            URLQueryItem(name: "client_id", value: p.clientID),
-        ]
-        let form = Data((comps.percentEncodedQuery ?? "").utf8)
-        // Transport AND parse failures are retryable (Rust maps both to
-        // pending) — only an error code is fatal.
-        let obj: [String: Any]
+        let form = formEncode([
+            ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+            ("device_code", p.deviceCode),
+            ("client_id", p.clientID),
+        ])
+        // Transport and parse failures are transient: pending with a
+        // backed-off interval (connection-timeout frequency reduction).
+        // Only a terminal error code fails the flow.
+        let resp: TokenHTTPResponse?
         do {
-            let resp = try await fetcher.post(
+            resp = try await fetcher.post(
                 url: url,
                 headers: ["Content-Type": "application/x-www-form-urlencoded"],
                 body: form
             )
-            guard let parsed = try? JSONSerialization.jsonObject(
-                with: bodyData(resp)
-            ) as? [String: Any] else {
-                return DevicePoll(
-                    ok: true, status: "pending",
-                    interval: Int(p.interval), tokens: nil
-                )
-            }
-            obj = parsed
         } catch {
+            let backoff = Sessions.noteBackoff(session) ?? p.interval
             return DevicePoll(
                 ok: true, status: "pending",
-                interval: Int(p.interval), tokens: nil
+                interval: checkedInt(backoff, fallback: 5), tokens: nil
             )
         }
-        // Rust: any string-typed access_token completes (even empty).
-        if let tok = obj["access_token"] as? String {
+        guard let parsed = try? JSONSerialization.jsonObject(
+            with: bodyData(resp!)
+        ) as? [String: Any] else {
+            let backoff = Sessions.noteBackoff(session) ?? p.interval
+            return DevicePoll(
+                ok: true, status: "pending",
+                interval: checkedInt(backoff, fallback: 5), tokens: nil
+            )
+        }
+        let obj = parsed
+        // The device code can lapse while the poll awaited the network:
+        // re-check with a fresh clock before anything may complete.
+        if Sessions.expired(p, now: now()) {
+            Sessions.remove(session)
+            throw CoreCallError.failed(
+                "device_expired: device code expired; start again"
+            )
+        }
+        let okStatus = (200 ... 299).contains(resp!.status)
+        // Strict success: HTTP success AND a nonblank token. A blank token
+        // is absence, never a credential (it must not reach signed_in).
+        if okStatus, let tok = obj["access_token"] as? String, !tok.isEmpty {
+            // Commit-time validation: a logout/drop (or a newer login for
+            // the same profile) during the await supersedes this copy, so
+            // it must not persist anything.
+            guard Sessions.validate(session, against: p) != nil else {
+                throw CoreCallError.failed(
+                    "no_session: superseded by logout or newer login"
+                )
+            }
             try await complete(
                 pending: p, session: session, body: obj, accessToken: tok,
                 store: store, fetcher: fetcher, now: now
@@ -219,12 +379,33 @@ public enum DeviceAuth {
         }
         let code = obj["error"] as? String ?? "unknown"
         switch code {
-        case "authorization_pending", "slow_down":
+        case "authorization_pending":
+            let cur = Sessions.get(session)?.interval ?? p.interval
             return DevicePoll(
                 ok: true, status: "pending",
-                interval: Int(p.interval), tokens: nil
+                interval: checkedInt(cur, fallback: 5), tokens: nil
+            )
+        case "slow_down":
+            // RFC 8628 §3.5: +5s on this and subsequent polls.
+            let next = Sessions.noteBackoff(session) ?? p.interval
+            return DevicePoll(
+                ok: true, status: "pending",
+                interval: checkedInt(next, fallback: 5), tokens: nil
             )
         default:
+            // Transient HTTP failures (5xx/429) without a token stay
+            // pending with backoff; terminal error codes fail the flow.
+            // A non-success status carrying a token is malformed, never a
+            // completion.
+            let transient = resp!.status == 429
+                || (500 ... 599).contains(resp!.status)
+            if transient {
+                let backoff = Sessions.noteBackoff(session) ?? p.interval
+                return DevicePoll(
+                    ok: true, status: "pending",
+                    interval: checkedInt(backoff, fallback: 5), tokens: nil
+                )
+            }
             Sessions.remove(session)
             throw CoreCallError.failed("device_poll: \(code): \(rawBody(obj))")
         }
@@ -232,6 +413,10 @@ public enum DeviceAuth {
 
     /// Save AAD tokens + best-effort derived fan-out (Rust: save_to +
     /// `let _ = refresh_for`). Write-through failure is loud (`token_save`).
+    /// The new token set is built FRESH from this exchange: a prior
+    /// principal's refresh/derived tokens are never merged in. If the
+    /// exchange (or the later refresh) is incomplete, the profile holds
+    /// only what this login proved — never a mixed-principal set.
     private static func complete(
         pending p: Pending,
         session: String,
@@ -242,7 +427,7 @@ public enum DeviceAuth {
         now: @Sendable @escaping () -> UInt64
     ) async throws {
         let at = now()
-        var slots = store.load(profile: p.profile)
+        var slots = TokenSlots()
         slots.accessToken = StoredTokenValue(
             token: accessToken, now: at, expiresIn: u64(body["expires_in"])
         )

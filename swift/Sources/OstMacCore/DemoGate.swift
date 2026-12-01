@@ -48,102 +48,227 @@ public enum DemoFixture {
         }
     }
 
-    /// True when any string (or dictionary key) inside `value` is a
-    /// fixture id.
-    public static func containsFixture(_ value: Any) -> Bool {
-        switch value {
-        case let s as String:
-            return isFixtureID(s)
-        case let a as [Any]:
-            return a.contains { containsFixture($0) }
-        case let d as [String: Any]:
-            return d.contains { isFixtureID($0.key) || containsFixture($0.value) }
-        default:
-            return false
+    /// True for a fixtures identity value: a whole id with no
+    /// whitespace that is fixture-shaped (`isFixtureID`) or one of
+    /// the fixture ids the shape check misses — the exact `demo`
+    /// root and the special churn meeting id (`DemoData.isDemoID`
+    /// covers both). Free text (`demo-day notes`, a `demo-plan`
+    /// template title) never matches: identity fields only.
+    public static func isIdentityFixture(_ s: String) -> Bool {
+        guard !s.isEmpty, !s.contains(where: { $0.isWhitespace }) else { return false }
+        return isFixtureID(s) || DemoData.isDemoID(s)
+    }
+
+    // MARK: - A12 versioned live-fixture migration
+
+    /// Current migration version. Bump when the known-keys table or
+    /// an identity rule changes; the migration re-runs once per
+    /// version. History: v1 replaces the generic scan-all scrub,
+    /// which deleted real content (any nested `demo-` string dropped
+    /// a whole row) and missed exact fixture ids.
+    public static let liveFixtureMigrationVersion = 1
+    static let migrationVersionKey = "om.liveFixtureMigration"
+    static let migrationBackupKeyPrefix = "om.liveFixtureBackup."
+    static func backupKey(for key: String) -> String {
+        "\(migrationBackupKeyPrefix)v\(liveFixtureMigrationVersion).\(key)"
+    }
+
+    enum LiveMigrationRule: Sendable {
+        /// A bare stored id: remove the key when the value is a fixture.
+        case bareID
+        /// A plist id array: strip fixture ids, keep the rest.
+        case idArray
+        /// A JSON/plist row array: drop rows whose identity field is
+        /// a fixture id; rows are otherwise preserved byte-for-byte
+        /// (unrelated text never drops a row).
+        case rowArray(idFields: [String])
+        /// A JSON nav snapshot: strip fixture ids from `path` arrays
+        /// only; every other value is preserved.
+        case navPaths
+    }
+
+    struct LiveMigrationSpec: Sendable {
+        /// Base key; matches the key itself and per-account suffixed
+        /// variants (`base` + `.` + account id).
+        let baseKey: String
+        let rule: LiveMigrationRule
+    }
+
+    /// Known keys that may hold stale demo ids from old demo runs
+    /// (before demo moved to in-memory defaults). Unknown keys are
+    /// never touched. Extend with a version bump, never silently.
+    static let liveMigrationSpecs: [LiveMigrationSpec] = [
+        .init(baseKey: ActivityStore.defaultsKey, rule: .rowArray(idFields: ["chatID", "id"])),
+        .init(baseKey: SavedMessages.defaultsKey, rule: .rowArray(idFields: ["chatID", "id"])),
+        .init(baseKey: UserPinStore.defaultsKey, rule: .idArray),
+        .init(baseKey: "bt.nav", rule: .navPaths),
+        .init(baseKey: "selectedChatID", rule: .bareID),
+    ]
+
+    static func migrationSpec(for key: String) -> LiveMigrationSpec? {
+        liveMigrationSpecs.first {
+            key == $0.baseKey || key.hasPrefix($0.baseKey + ".")
         }
     }
 
-    /// Scrub demo fixtures from live defaults. Keys named for demo or
-    /// evidence runs are left alone (live never reads them). Returns the
-    /// keys it rewrote or removed.
+    /// Versioned, run-once migration over known keys and identity
+    /// fields only. Backs up each present known key before rewriting
+    /// it (recoverable), then stamps the version. Returns the keys
+    /// it rewrote or removed.
     @discardableResult
-    public static func scrubLive(_ defaults: UserDefaults) -> [String] {
+    public static func migrateLiveFixtures(_ defaults: UserDefaults) -> [String] {
+        if defaults.integer(forKey: migrationVersionKey) >= liveFixtureMigrationVersion { return [] }
+        defer { defaults.set(liveFixtureMigrationVersion, forKey: migrationVersionKey) }
         var touched: [String] = []
-        for (key, value) in defaults.dictionaryRepresentation() {
-            let lower = key.lowercased()
-            if lower.contains("demo") || lower.hasPrefix("evidence.") || key.hasPrefix("NS")
-                || key.hasPrefix("Apple") || key.hasPrefix("com.apple.")
-            { continue }
-            switch scrubbed(stored: value) {
-            case .unchanged:
-                continue
-            case .remove:
+        for key in defaults.dictionaryRepresentation().keys.sorted() {
+            guard let spec = migrationSpec(for: key),
+                  let value = defaults.object(forKey: key),
+                  let clean = scrubbedKnownValue(value, rule: spec.rule),
+                  !plistEqual(clean, value)
+            else { continue }
+            // Recoverable backup: the pre-migration value, kept once.
+            if defaults.object(forKey: backupKey(for: key)) == nil {
+                defaults.set(value, forKey: backupKey(for: key))
+            }
+            if clean is NSNull {
                 defaults.removeObject(forKey: key)
-            case .replace(let v):
-                defaults.set(v, forKey: key)
+            } else {
+                defaults.set(clean, forKey: key)
             }
             touched.append(key)
         }
         return touched.sorted()
     }
 
-    enum Outcome {
-        case unchanged
-        case remove
-        case replace(Any)
-    }
-
-    /// One stored defaults value: JSON `Data`/`String` payloads are
-    /// decoded, scrubbed and re-encoded; plist arrays/dictionaries are
-    /// scrubbed in place; a bare fixture-id string is removed.
-    static func scrubbed(stored value: Any) -> Outcome {
-        switch value {
-        case let data as Data:
-            // Cheap byte probe first: launch-time cost stays a scan.
-            guard data.range(of: Data("demo-".utf8)) != nil,
-                  let json = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]),
-                  containsFixture(json)
-            else { return .unchanged }
-            let clean = scrub(json)
-            guard let clean, let out = try? JSONSerialization.data(withJSONObject: clean, options: [.fragmentsAllowed])
-            else { return .remove }
-            return .replace(out)
-        case let s as String:
-            if isFixtureID(s) { return .remove }
-            guard s.contains("demo-"), s.first == "{" || s.first == "[", let data = s.data(using: .utf8),
-                  let json = try? JSONSerialization.jsonObject(with: data), containsFixture(json)
-            else { return .unchanged }
-            guard let clean = scrub(json), let out = try? JSONSerialization.data(withJSONObject: clean),
-                  let text = String(data: out, encoding: .utf8)
-            else { return .remove }
-            return .replace(text)
-        case is [Any], is [String: Any]:
-            guard containsFixture(value) else { return .unchanged }
-            guard let clean = scrub(value) else { return .remove }
-            return .replace(clean)
-        default:
-            return .unchanged
+    /// Scrub one known-key value; nil-wrapped `NSNull` = remove the
+    /// key. Returns nil when the value is already clean (byte-identical
+    /// keys are never rewritten, so `touched` stays exact).
+    static func scrubbedKnownValue(_ value: Any, rule: LiveMigrationRule) -> Any? {
+        switch rule {
+        case .bareID:
+            guard let s = value as? String, isIdentityFixture(s) else { return nil }
+            return NSNull()
+        case .idArray:
+            guard let a = value as? [String] else { return nil }
+            let clean = a.filter { !isIdentityFixture($0) }
+            return clean.count == a.count ? nil : clean
+        case .rowArray(let idFields):
+            return scrubbedRowArray(value, idFields: idFields)
+        case .navPaths:
+            return scrubbedNavPaths(value)
         }
     }
 
-    /// Scrub one decoded value; nil = the value itself is a fixture.
-    /// Arrays drop every element that carries a fixture (a demo row or
-    /// id); dictionaries drop fixture keys and fixture-id values and
-    /// recurse into nested containers.
-    static func scrub(_ value: Any) -> Any? {
-        switch value {
+    /// Drop rows whose identity field is a fixture id. JSON
+    /// `Data`/`String` payloads decode, scrub, and re-encode (the
+    /// original bytes are kept when nothing changes); plist arrays
+    /// scrub in place.
+    static func scrubbedRowArray(_ value: Any, idFields: [String]) -> Any? {
+        if let data = value as? Data {
+            guard let json = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]),
+                  let rows = json as? [Any]
+            else { return nil }
+            let clean = rows.filter { !rowIsFixture($0, idFields: idFields) }
+            guard clean.count != rows.count else { return nil }
+            return (try? JSONSerialization.data(withJSONObject: clean, options: [.fragmentsAllowed])) ?? data
+        }
+        if let s = value as? String, let data = s.data(using: .utf8),
+           let json = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]),
+           let rows = json as? [Any]
+        {
+            let clean = rows.filter { !rowIsFixture($0, idFields: idFields) }
+            guard clean.count != rows.count else { return nil }
+            guard let out = try? JSONSerialization.data(withJSONObject: clean, options: [.fragmentsAllowed]),
+                  let text = String(data: out, encoding: .utf8)
+            else { return nil }
+            return text
+        }
+        if let rows = value as? [Any] {
+            let clean = rows.filter { !rowIsFixture($0, idFields: idFields) }
+            guard clean.count != rows.count else { return nil }
+            return clean
+        }
+        return nil
+    }
+
+    /// True when one of the row's identity fields holds a fixture
+    /// id (activity rows: the thread `chatID` and the stable row `id`;
+    /// threadless demo rows carry the fixture in `id`). Rows without
+    /// those fields (or non-string values) are real — identity fields
+    /// only, never nested text.
+    static func rowIsFixture(_ row: Any, idFields: [String]) -> Bool {
+        guard let d = row as? [String: Any] else { return false }
+        return idFields.contains {
+            guard let id = d[$0] as? String else { return false }
+            return isIdentityFixture(id)
+        }
+    }
+
+    /// Strip fixture ids from `path` arrays in a nav snapshot; every
+    /// other value passes through untouched.
+    static func scrubbedNavPaths(_ value: Any) -> Any? {
+        let data: Data? = {
+            if let d = value as? Data { return d }
+            if let s = value as? String { return s.data(using: .utf8) }
+            return nil
+        }()
+        guard let data,
+              let json = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])
+        else { return nil }
+        let (clean, changed) = scrubbedNavJSON(json)
+        guard changed else { return nil }
+        guard let out = try? JSONSerialization.data(withJSONObject: clean, options: [.fragmentsAllowed]) else { return nil }
+        if value is String {
+            return String(data: out, encoding: .utf8) ?? out
+        }
+        return out
+    }
+
+    static func scrubbedNavJSON(_ json: Any) -> (Any, Bool) {
+        switch json {
         case let s as String:
-            return isFixtureID(s) ? nil : s
+            return (s, false) // bare strings are judged by the caller
         case let a as [Any]:
-            return a.filter { !containsFixture($0) }
-        case let d as [String: Any]:
-            var out: [String: Any] = [:]
-            for (k, v) in d where !isFixtureID(k) {
-                if let clean = scrub(v) { out[k] = clean }
+            var changed = false
+            let clean = a.map { (e: Any) -> Any in
+                let (c, ch) = scrubbedNavJSON(e)
+                changed = changed || ch
+                return c
             }
-            return out
+            return (clean, changed)
+        case let d as [String: Any]:
+            var changed = false
+            var out: [String: Any] = [:]
+            for (k, v) in d {
+                if k == "path", let ids = v as? [String] {
+                    let clean = ids.filter { !isIdentityFixture($0) }
+                    changed = changed || clean.count != ids.count
+                    out[k] = clean
+                } else {
+                    let (c, ch) = scrubbedNavJSON(v)
+                    changed = changed || ch
+                    out[k] = c
+                }
+            }
+            return (out, changed)
         default:
-            return value
+            return (json, false)
+        }
+    }
+
+    /// Plist structural equality (byte-identical keys stay untouched).
+    static func plistEqual(_ lhs: Any, _ rhs: Any) -> Bool {
+        switch (lhs, rhs) {
+        case (let l as String, let r as String): return l == r
+        case (let l as Data, let r as Data): return l == r
+        case (let l as [Any], let r as [Any]):
+            guard l.count == r.count else { return false }
+            return zip(l, r).allSatisfy(plistEqual)
+        case (let l as [String: Any], let r as [String: Any]):
+            guard Set(l.keys) == Set(r.keys) else { return false }
+            return l.keys.allSatisfy { plistEqual(l[$0]!, r[$0]!) }
+        case (let l as NSNumber, let r as NSNumber): return l == r
+        default: return false
         }
     }
 }

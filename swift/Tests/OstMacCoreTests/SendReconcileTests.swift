@@ -17,6 +17,11 @@ private final class FakeService: @unchecked Sendable {
     var failPosts = 0
     var landsAnyway = false
     var nameIDs = true
+    /// D4: when set, every verify read throws (unreadable page).
+    var findError: Error?
+    /// Verify reads served (D4: proves a retry re-verified).
+    var findCalls: Int { lock.lock(); defer { lock.unlock() }; return _findCalls }
+    private var _findCalls = 0
     var gate: DispatchSemaphore?
     private var next = 100
 
@@ -48,6 +53,8 @@ private final class FakeService: @unchecked Sendable {
             },
             find: { [self] _, cmid in
                 lock.lock(); defer { lock.unlock() }
+                _findCalls += 1
+                if let e = findError { throw e }
                 return landed[cmid]
             })
     }
@@ -266,6 +273,118 @@ final class SendReconcileTests: XCTestCase {
         XCTAssertEqual(c[0].0.count, 19)
         XCTAssertFalse(c[0].1)
         XCTAssertTrue(c[1].1, "retry verifies first")
+    }
+
+    /// D4: a failed verify read is not proof of absence — a timed-out
+    /// post plus an unreadable page must report unknown, never failed.
+    func testPostErrorWithFailingVerifyIsUnknownNotFailed() {
+        let t = SendTransport(
+            post: { _ in throw URLError(.timedOut) },
+            find: { _, _ in throw URLError(.networkConnectionLost) })
+        let outcome = SendPipeline.run(
+            OutgoingSend(chatID: "c", text: "x", clientMessageID: "k1"), transport: t)
+        switch outcome {
+        case .failed:
+            XCTFail("a failed verify read must not count as absence")
+        default:
+            break
+        }
+    }
+
+    /// D4: the kept distinction — a readable page without the row still
+    /// reports a genuine absence as failed.
+    func testPostErrorWithMissStaysFailed() {
+        let t = SendTransport(
+            post: { _ in throw URLError(.timedOut) },
+            find: { _, _ in nil })
+        let outcome = SendPipeline.run(
+            OutgoingSend(chatID: "c", text: "x", clientMessageID: "k1"), transport: t)
+        guard case .failed = outcome else {
+            return XCTFail("a verified miss must stay failed, got \(outcome)")
+        }
+    }
+
+    /// D4: a retry whose verify read fails must not re-post blindly (a
+    /// duplicate post) and must not claim a verified absence either.
+    func testVerifyFirstWithFailingVerifyNeverReposts() {
+        var posts = 0
+        let t = SendTransport(
+            post: { _ in posts += 1; return "S1" },
+            find: { _, _ in throw URLError(.networkConnectionLost) })
+        let outcome = SendPipeline.run(
+            OutgoingSend(chatID: "c", text: "x", clientMessageID: "k1"),
+            transport: t, verifyFirst: true)
+        XCTAssertEqual(posts, 0, "unknown verify must not re-post")
+        if case .failed = outcome {
+            XCTFail("unknown verify must not count as absence")
+        }
+    }
+
+    /// D4: the logical (idempotency) key is stable end-to-end — a caller
+    /// retry passes the receipt's key back instead of minting a fresh one
+    /// per invocation, so the server dedupes by key (no second copy).
+    func testPostVerifiedKeepsCallerKeyEndToEnd() throws {
+        var keys: [String] = []
+        let t = SendTransport(
+            post: { r in keys.append(r.clientMessageID); return "S1" },
+            find: { _, _ in nil })
+        let first = try SendPipeline.postVerified(chatID: "c", text: "hi", transport: t)
+        XCTAssertEqual(first.serverID, "S1")
+        XCTAssertEqual(first.clientMessageID.count, 19)
+        XCTAssertEqual(keys, [first.clientMessageID])
+        let second = try SendPipeline.postVerified(
+            chatID: "c", text: "hi", clientMessageID: first.clientMessageID, transport: t)
+        XCTAssertEqual(second.clientMessageID, first.clientMessageID)
+        XCTAssertEqual(keys, [first.clientMessageID, first.clientMessageID])
+    }
+
+    /// D4: postVerified surfaces a failed read as unknown (carrying the
+    /// key for reconcile/retry), not as a verified absence.
+    func testPostVerifiedUnknownCarriesKey() {
+        let t = SendTransport(
+            post: { _ in throw URLError(.timedOut) },
+            find: { _, _ in throw URLError(.networkConnectionLost) })
+        do {
+            _ = try SendPipeline.postVerified(chatID: "c", text: "x", transport: t)
+            XCTFail("must throw on unknown")
+        } catch let CoreCallError.unknown(_, cmid) {
+            XCTAssertEqual(cmid.count, 19)
+        } catch {
+            XCTFail("must throw unknown, got \(error)")
+        }
+    }
+
+    /// D4 (store): an unreadable verify page marks the bubble failed with
+    /// the unknown state (Retry stays), and the retry re-verifies first —
+    /// no second post while the read is down; it settles without a second
+    /// post once the read recovers onto the landed row.
+    @MainActor
+    func testUnknownVerifyMarksBubbleAndRetryReverifies() async {
+        let svc = FakeService()
+        svc.failPosts = 1 // timed out and did NOT land
+        svc.findError = URLError(.networkConnectionLost)
+        let s = store(svc)
+        s.send(text: "test")
+        let localID = s.messages[0].id
+        await settle(s) { s.failedIDs.contains(localID) }
+        XCTAssertTrue(s.error?.contains("status unknown") ?? false, "got: \(s.error ?? "nil")")
+        XCTAssertEqual(svc.postCount, 1)
+        // Retry while the read is still down: verify-first, no re-post.
+        let finds = svc.findCalls
+        XCTAssertEqual(finds, 1, "first attempt verified once")
+        s.retry(id: localID)
+        await settle(s) { svc.findCalls > finds }
+        XCTAssertEqual(svc.postCount, 1, "unknown verify must not re-post")
+        XCTAssertTrue(s.failedIDs.contains(localID))
+        // The first post lands late and the read recovers: the retry
+        // settles via verify with no second post.
+        svc.findError = nil
+        _ = svc.land(svc.posts[0])
+        s.retry(id: localID)
+        await settle(s) { !s.messages[0].id.hasPrefix("pending-") }
+        XCTAssertEqual(svc.postCount, 1)
+        XCTAssertEqual(svc.landedCount, 1)
+        XCTAssertTrue(s.failedIDs.isEmpty)
     }
 
     /// A live push that lands while a poll GET is in flight: the stale

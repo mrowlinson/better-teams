@@ -396,6 +396,7 @@ final class RecordingsTests: XCTestCase {
         let saved = await waitFor({ m.savedPath != nil })
         XCTAssertTrue(saved)
         XCTAssertTrue(m.savedPath?.hasSuffix("/Downloads/a.mp4") ?? false)
+        if let p = m.savedPath { try? FileManager.default.removeItem(atPath: p) }
     }
 
     func testSaveWithoutDriveErrors() async throws {

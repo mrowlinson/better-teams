@@ -41,6 +41,35 @@ public final class PopOutStore: ObservableObject {
         didSet { for s in stores.values { s.historyCache = historyCache } }
     }
 
+    /// Owning account (d1-accounts, A5): every cached store was opened
+    /// under this account. Set by `resetForAccount`; a mismatch means
+    /// the registry still holds another account's windows.
+    public private(set) var owningAccountID: String?
+
+    /// d1-accounts (A5): close every window, flush each cached store to
+    /// the OUTGOING cache, then drop all cached state and repoint at the
+    /// new account's cache. The old `didSet` repoint alone left A's
+    /// messages, chat IDs, drafts and sends in stores that B then read
+    /// and persisted — never point a populated store at another user's
+    /// disk. Stores flush via their own `resetForAccount` (persists to
+    /// the still-attached old cache, bumps generation to invalidate
+    /// in-flight work, clears identity-bound rows).
+    public func resetForAccount(accountID: String, historyCache: MessageHistoryCache?) {
+        for s in stores.values { s.resetForAccount(displayName: nil) }
+        stores.removeAll()
+        drafts.removeAll()
+        poppedIDs.removeAll()
+        owningAccountID = accountID
+        self.historyCache = historyCache
+    }
+
+    /// Visible windows' stores only (A5): closed windows stay cached for
+    /// instant re-pop but must never be polled — a closed A window would
+    /// otherwise issue reads and persist into B.
+    public func visibleStores() -> [ConversationStore] {
+        poppedIDs.compactMap { stores[$0] }
+    }
+
     /// Pure visible set: the main-open chat plus every popped chat.
     nonisolated public static func visibleChatIDs(
         open: String?, popped: Set<String>

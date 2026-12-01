@@ -301,6 +301,32 @@ final class AuthTests: XCTestCase {
         XCTAssertEqual(vm.state, .unknown)
     }
 
+    func testCancelRemovesCoreSession() async {
+        // A live core session behind the VM's code state must die with the
+        // UI flow, or it could complete late after the user walked away.
+        let now: UInt64 = 1_700_000_000
+        let session = DeviceAuth.Sessions.insert(
+            DeviceAuth.Pending(
+                deviceCode: "dc-cancel-1", tokenURL: AuthEndpoints.tokenURL,
+                clientID: AuthEndpoints.clientID, createdAt: now,
+                expiresIn: 900, interval: 5, profile: "cancel-vm"),
+            now: now)
+        let d = DeviceStart(
+            ok: true, session: session,
+            verification_uri: "https://example.com/device",
+            user_code: "WXYZ-9999", message: "m",
+            expires_in: 900, interval: 5)
+        let vm = AuthViewModel(start: { d })
+        await vm.signIn()
+        guard case .code = vm.state else {
+            DeviceAuth.Sessions.drop(profile: "cancel-vm")
+            return XCTFail("expected code, got \(vm.state)")
+        }
+        vm.cancel()
+        XCTAssertNil(DeviceAuth.Sessions.get(session))
+        DeviceAuth.Sessions.drop(profile: "cancel-vm")
+    }
+
     func testCancelReturnsToOrigin() async {
         let d = Self.start()
         let vm = AuthViewModel(

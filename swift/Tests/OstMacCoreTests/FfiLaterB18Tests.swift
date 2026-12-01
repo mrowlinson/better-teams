@@ -461,6 +461,248 @@ final class FfiLaterB18Tests: XCTestCase {
         DeviceAuth.Sessions.drop(profile: "b18-save")
     }
 
+    // MARK: - S5 atomic completion (review-sec2)
+
+    private func seedPriorPrincipal(
+        _ store: MemoryTokenStore, profile: String
+    ) throws {
+        var prior = TokenSlots()
+        prior.refreshToken = "FIXTURE-PRIOR-RT"
+        prior.skypeToken = StoredTokenValue(
+            token: "FIXTURE-PRIOR-SKYPE", expiresAt: 1_800_003_600
+        )
+        prior.graphToken = StoredTokenValue(
+            token: "FIXTURE-PRIOR-GRAPH", expiresAt: 1_800_003_600
+        )
+        try store.save(prior, profile: profile)
+    }
+
+    func testCompleteDropsPriorPrincipalOnIncompleteExchange() async throws {
+        let store = MemoryTokenStore()
+        try seedPriorPrincipal(store, profile: "b18-nomerge")
+        // Exchange carries no refresh token: the prior principal's RT and
+        // derived tokens must not survive.
+        let fetcher = completingFetcher(refreshToken: nil)
+        let d = try await start(
+            profile: "b18-nomerge", store: store, fetcher: fetcher
+        )
+        let p = try await poll(session: d.session, store: store, fetcher: fetcher)
+        XCTAssertEqual(p.status, "complete")
+        let slots = store.load(profile: "b18-nomerge")
+        XCTAssertEqual(slots.accessToken?.token, "aad-1")
+        XCTAssertNil(slots.refreshToken)
+        XCTAssertNil(slots.skypeToken)
+        XCTAssertNil(slots.graphToken)
+    }
+
+    func testCompleteDropsPriorDerivedOnFailedFanOut() async throws {
+        let store = MemoryTokenStore()
+        try seedPriorPrincipal(store, profile: "b18-nofan")
+        // New RT arrives but every derived grant fails: the saved set must
+        // hold only what this login proved, not the prior derived tokens.
+        let fetcher = completingFetcher(
+            refreshToken: "rt-new", derivedStatus: 500
+        )
+        let d = try await start(
+            profile: "b18-nofan", store: store, fetcher: fetcher
+        )
+        let p = try await poll(session: d.session, store: store, fetcher: fetcher)
+        XCTAssertEqual(p.status, "complete")
+        let slots = store.load(profile: "b18-nofan")
+        XCTAssertEqual(slots.accessToken?.token, "aad-1")
+        XCTAssertEqual(slots.refreshToken, "rt-new")
+        XCTAssertNil(slots.skypeToken)
+        XCTAssertNil(slots.graphToken)
+    }
+
+    func testLogoutDuringPollAbortsCompletion() async throws {
+        let store = MemoryTokenStore()
+        let fetcher = StubDeviceFetcher { [self] url, _ in
+            if url.absoluteString == AuthEndpoints.deviceCodeURL {
+                return self.json(self.startBody())
+            }
+            // Logout lands while the poll awaits the network.
+            DeviceAuth.Sessions.drop(profile: "b18-race")
+            return self.json(
+                "{\"access_token\": \"aad-1\", \"refresh_token\": \"rt-1\", \"expires_in\": 3600}"
+            )
+        }
+        let d = try await start(
+            profile: "b18-race", store: store, fetcher: fetcher
+        )
+        do {
+            _ = try await poll(session: d.session, store: store, fetcher: fetcher)
+            XCTFail("expected superseded/no_session throw")
+        } catch {
+            XCTAssertTrue(failedMessage(error).hasPrefix("no_session:"))
+        }
+        XCTAssertFalse(store.load(profile: "b18-race").hasAnything)
+    }
+
+    func testAbandonedSessionsPruned() async throws {
+        let store = MemoryTokenStore()
+        let shortFetcher = StubDeviceFetcher { [self] _, _ in
+            self.json(self.startBody(
+                extra: "\"expires_in\": 2", omit: ["expires_in"]
+            ))
+        }
+        let a = try await start(
+            profile: "b18-abandon", store: store, fetcher: shortFetcher
+        )
+        now += 3 // A lapses with nobody polling it (abandoned).
+        let startFetcher = StubDeviceFetcher { [self] _, _ in
+            self.json(self.startBody())
+        }
+        // A new start prunes the abandoned entry.
+        _ = try await start(
+            profile: "b18-other", store: store, fetcher: startFetcher
+        )
+        do {
+            _ = try await poll(
+                session: a.session, store: store, fetcher: startFetcher
+            )
+            XCTFail("expected throw")
+        } catch {
+            XCTAssertTrue(failedMessage(error).hasPrefix("no_session:"))
+        }
+        DeviceAuth.Sessions.drop(profile: "b18-other")
+    }
+
+    // MARK: - S6 polling backoff + strict success (review-sec2)
+
+    func testSlowDownBacksOffPerIteration() async throws {
+        let store = MemoryTokenStore()
+        let (d, fetcher) = try await pendingStart(
+            profile: "b18-backoff", store: store, code: "slow_down"
+        )
+        let p1 = try await poll(session: d.session, store: store, fetcher: fetcher)
+        XCTAssertEqual(p1.status, "pending")
+        XCTAssertEqual(p1.interval, 10)
+        let p2 = try await poll(session: d.session, store: store, fetcher: fetcher)
+        XCTAssertEqual(p2.status, "pending")
+        XCTAssertEqual(p2.interval, 15)
+        DeviceAuth.Sessions.drop(profile: "b18-backoff")
+    }
+
+    func testEmptyAccessTokenIsNotSuccess() async throws {
+        let store = MemoryTokenStore()
+        let startFetcher = StubDeviceFetcher { [self] _, _ in
+            self.json(self.startBody())
+        }
+        let d = try await start(
+            profile: "b18-empty", store: store, fetcher: startFetcher
+        )
+        let badFetcher = StubDeviceFetcher { _, _ in
+            self.json("{\"access_token\": \"\"}")
+        }
+        do {
+            _ = try await poll(
+                session: d.session, store: store, fetcher: badFetcher
+            )
+            XCTFail("expected throw")
+        } catch {
+            XCTAssertTrue(failedMessage(error).hasPrefix("device_poll:"))
+        }
+        // Malformed success is terminal: the session is consumed.
+        do {
+            _ = try await poll(
+                session: d.session, store: store, fetcher: badFetcher
+            )
+            XCTFail("expected throw")
+        } catch {
+            XCTAssertTrue(failedMessage(error).hasPrefix("no_session:"))
+        }
+        XCTAssertFalse(store.load(profile: "b18-empty").hasAnything)
+    }
+
+    func testNonSuccessStatusDoesNotComplete() async throws {
+        let store = MemoryTokenStore()
+        let startFetcher = StubDeviceFetcher { [self] _, _ in
+            self.json(self.startBody())
+        }
+        let d = try await start(
+            profile: "b18-badstatus", store: store, fetcher: startFetcher
+        )
+        let badFetcher = StubDeviceFetcher { _, _ in
+            TokenHTTPResponse(
+                status: 400, data: Data("{\"access_token\": \"aad-evil\"}".utf8)
+            )
+        }
+        do {
+            _ = try await poll(
+                session: d.session, store: store, fetcher: badFetcher
+            )
+            XCTFail("expected throw")
+        } catch {
+            XCTAssertTrue(failedMessage(error).hasPrefix("device_poll:"))
+        }
+        XCTAssertFalse(store.load(profile: "b18-badstatus").hasAnything)
+    }
+
+    func testServerErrorIsTransient() async throws {
+        let store = MemoryTokenStore()
+        let startFetcher = StubDeviceFetcher { [self] _, _ in
+            self.json(self.startBody())
+        }
+        let d = try await start(
+            profile: "b18-5xx", store: store, fetcher: startFetcher
+        )
+        let flakyFetcher = StubDeviceFetcher { _, _ in
+            TokenHTTPResponse(
+                status: 500, data: Data("{\"error\": \"server_busy\"}".utf8)
+            )
+        }
+        let p = try await poll(
+            session: d.session, store: store, fetcher: flakyFetcher
+        )
+        XCTAssertEqual(p.status, "pending")
+        XCTAssertEqual(p.interval, 10)
+        // Session survives a transient failure.
+        let p2 = try await poll(
+            session: d.session, store: store, fetcher: flakyFetcher
+        )
+        XCTAssertEqual(p2.status, "pending")
+        DeviceAuth.Sessions.drop(profile: "b18-5xx")
+    }
+
+    func testPlusInDeviceCodeIsFormEncoded() async throws {
+        let store = MemoryTokenStore()
+        let fetcher = StubDeviceFetcher { [self] url, _ in
+            if url.absoluteString == AuthEndpoints.deviceCodeURL {
+                return self.json(self.startBody(deviceCode: "dc+code 1&="))
+            }
+            return self.json("{\"error\": \"authorization_pending\"}")
+        }
+        let d = try await start(
+            profile: "b18-plus", store: store, fetcher: fetcher
+        )
+        let p = try await poll(session: d.session, store: store, fetcher: fetcher)
+        XCTAssertEqual(p.status, "pending")
+        let pollCall = fetcher.calls.first {
+            $0.url == AuthEndpoints.tokenURL
+        }
+        XCTAssertNotNil(pollCall)
+        // Literal + must not survive encoding (a server decodes bare +
+        // as a space); space/&/= have their % forms.
+        XCTAssertTrue(pollCall!.body.contains("device_code=dc%2Bcode%201%26%3D"))
+        XCTAssertFalse(pollCall!.body.contains("dc+code"))
+        DeviceAuth.Sessions.drop(profile: "b18-plus")
+    }
+
+    func testHugeIntervalIsClamped() async throws {
+        let store = MemoryTokenStore()
+        let fetcher = StubDeviceFetcher { [self] _, _ in
+            self.json(self.startBody(
+                extra: "\"interval\": 9999999999", omit: ["interval"]
+            ))
+        }
+        let d = try await start(
+            profile: "b18-huge", store: store, fetcher: fetcher
+        )
+        XCTAssertEqual(d.interval, 3600)
+        DeviceAuth.Sessions.drop(profile: "b18-huge")
+    }
+
     // MARK: - Sign-out drop
 
     func testDropProfileKeepsOthers() async throws {

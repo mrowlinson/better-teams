@@ -9,10 +9,11 @@
 //
 // Keys are opaque meeting ids: a live thread id
 // (`19:meeting_*@thread.v2`, popped from the Meeting window) or a
-// calendar meeting id (popped from an upcoming row, pre-thread — the
-// chat store adopts its thread on first sight, same as the main
-// panel). Fan-in matches the store's adopted thread id OR the key
-// itself, so both key shapes take live updates without cross-talk.
+// calendar meeting id (popped from an upcoming row, pre-thread —
+// bound explicitly via `bind` from the meeting's join link, never by
+// event arrival; unbound keys stay empty). Fan-in matches the key,
+// the store's claimed thread id, or the verified binding, so bound
+// windows take live updates without cross-talk.
 //
 //   let pops = MeetingPopOutStore()
 //   if pops.pop(key: id, subject: name) { openWindow(value: MeetingPopoutValue(key: id)) }
@@ -47,8 +48,12 @@ public final class MeetingPopOutStore: ObservableObject {
     private var names: [String: String] = [:]
     /// Per-meeting draft cache (continuous save, close-proof).
     private var drafts: [String: String] = [:]
-    private let makeChat: () -> MeetingChatStore
-    private let makeRoster: () -> MeetingRosterStore
+    private var makeChat: () -> MeetingChatStore
+    private var makeRoster: () -> MeetingRosterStore
+    /// Owning account (d1-accounts, A5): cached chat/roster stores were
+    /// created under this account. File/meeting pop-out keys carry no
+    /// account, so the whole registry is dropped on switch instead.
+    public private(set) var owningAccountID: String?
 
     public init(
         makeChat: @escaping () -> MeetingChatStore = { MeetingChatStore() },
@@ -56,6 +61,30 @@ public final class MeetingPopOutStore: ObservableObject {
     ) {
         self.makeChat = makeChat
         self.makeRoster = makeRoster
+    }
+
+    /// d1-accounts (A5): point future stores at the new account's
+    /// persistence namespace (the default `makeChat` writes the legacy
+    /// store; per-account factories write per-account dirs).
+    public func repoint(
+        makeChat: @escaping () -> MeetingChatStore,
+        makeRoster: @escaping () -> MeetingRosterStore
+    ) {
+        self.makeChat = makeChat
+        self.makeRoster = makeRoster
+    }
+
+    /// d1-accounts (A5): close every window and drop all cached
+    /// chat/roster stores, names and drafts. Keys carry no account, so
+    /// nothing is kept across accounts — re-pop rebuilds under the new
+    /// owner via the repointed factories.
+    public func resetForAccount(accountID: String) {
+        poppedKeys.removeAll()
+        chatStores.removeAll()
+        rosterStores.removeAll()
+        names.removeAll()
+        drafts.removeAll()
+        owningAccountID = accountID
     }
 
     /// Pop a meeting: true when newly popped, false when already popped
@@ -130,21 +159,36 @@ public final class MeetingPopOutStore: ObservableObject {
         drafts.removeValue(forKey: key)
     }
 
-    /// Live-event fan-out: routes to every popped meeting whose key or
-    /// adopted thread id matches. True when at least one visible
-    /// pop-out consumed the event (caller refreshes Seen state).
-    /// Pre-thread (calendar-id) keys adopt their thread on first
-    /// sight via `ingestIfMeeting` — but only when the key itself is
-    /// NOT already a *different* meeting thread (a popped thread
-    /// never adopts another thread's traffic), and only ONE adopter
-    /// per event (sorted-first, deterministic): without a
-    /// calendar→thread map the thread is unattributable, so a second
-    /// unclaimed key stays empty rather than mirroring the wrong
-    /// meeting.
+    /// Verified calendar→thread mappings (join-link resolution via
+    /// `bind`, never event arrival). An unclaimed key with no mapping
+    /// stays unbound: the window shows no thread rather than the wrong
+    /// meeting's.
+    private var bindings: [String: String] = [:]
+
+    /// Record a verified calendar→thread mapping (resolved from the
+    /// meeting's own join link / verified metadata). No-op on blank
+    /// keys or non-thread ids.
+    public func bind(key: String, threadID: String) {
+        let k = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        let t = threadID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !k.isEmpty, MeetingSignal.isMeetingThread(t) else { return }
+        bindings[k] = t
+    }
+
+    /// Verified thread bound to a calendar key (nil when unbound).
+    public func boundThread(for key: String) -> String? {
+        bindings[key]
+    }
+
+    /// Live-event fan-out: routes to every popped meeting whose key,
+    /// claimed thread id, or verified binding matches. True when at
+    /// least one visible pop-out consumed the event (caller refreshes
+    /// Seen state). D15: event arrival NEVER maps a calendar key to a
+    /// thread — unclaimed keys without a verified `bind` stay empty,
+    /// even when the event names a real meeting thread.
     @discardableResult
     public func ingest(realtime message: RealtimeMessage) -> Bool {
         var consumed = false
-        var adopted = false
         for key in poppedKeys.sorted() {
             guard let s = chatStores[key] else { continue }
             if key == message.chatID || s.threadID == message.chatID {
@@ -156,14 +200,12 @@ public final class MeetingPopOutStore: ObservableObject {
                 else { continue }
                 s.ingestIfMeeting(realtime: message)
                 consumed = true
-            } else if !adopted,
-                      s.threadID == nil,
-                      !MeetingSignal.isMeetingThread(key),
-                      MeetingSignal.isMeetingThread(message.chatID)
-            {
+            } else if let bound = bindings[key], bound == message.chatID {
+                // Verified mapping: open the store on exactly this
+                // thread (a store already claimed by another thread
+                // keeps it — ingestIfMeeting no-ops the mismatch).
                 s.ingestIfMeeting(realtime: message)
                 consumed = true
-                adopted = true
             }
         }
         return consumed

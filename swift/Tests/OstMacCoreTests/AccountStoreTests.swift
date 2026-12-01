@@ -304,7 +304,11 @@ final class AccountStoreTests: XCTestCase {
         // Every namespaced key is distinct from every other.
         let keys = AccountCaches.keys(for: other)
         XCTAssertEqual(Set(keys).count, keys.count)
-        XCTAssertTrue(keys.allSatisfy { $0.hasSuffix(".\(other)") })
+        // A7: derived per-account keys carry one extra suffix segment.
+        XCTAssertTrue(keys.allSatisfy {
+            $0.hasSuffix(".\(other)") || $0.hasSuffix(".\(other).dismissed")
+                || $0.hasSuffix(".\(other).badgeSeen")
+        })
     }
 
     func testSanitizedIDsStayFlat() {

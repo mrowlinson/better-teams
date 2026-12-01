@@ -12,15 +12,22 @@ protocol CalendarHTTP: Sendable {
 }
 
 /// URLSession-backed sync request (semaphore bridge; production use).
+/// Own session (never .shared): the delegate revalidates every redirect
+/// before a credential is forwarded (S1).
 struct URLSessionCalendarHTTP: CalendarHTTP {
+    private let session: URLSession = URLSession(
+        configuration: .default,
+        delegate: CredentialedRedirectDelegate(), delegateQueue: nil)
+
     func send(_ method: String, url: URL, headers: [String: String], body: Data?) throws -> ReadHTTPResponse {
         var req = URLRequest(url: url)
         req.httpMethod = method
         req.httpBody = body
         for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
         let request = req
+        let session = self.session
         return try SyncBridge.run {
-            let (data, resp) = try await URLSession.shared.data(for: request)
+            let (data, resp) = try await session.data(for: request)
             return ReadHTTPResponse(status: (resp as? HTTPURLResponse)?.statusCode ?? 0, data: data)
         }
     }
@@ -306,8 +313,8 @@ public struct CalendarGraph: Sendable {
     }
 
     /// Configure a draft webinar (`PATCH
-    /// `/solutions/virtualEvents/webinars/{id}`): title, description
-    /// and audience. Nil patch fields are omitted; an empty patch is a
+    /// `/solutions/virtualEvents/webinars/{id}`): title and
+    /// description. Nil patch fields are omitted; an empty patch is a
     /// no-op. Publishing stays in Teams.
     public func updateWebinar(id: String, patch: WebinarPatch) throws {
         guard !patch.isEmpty else { return }

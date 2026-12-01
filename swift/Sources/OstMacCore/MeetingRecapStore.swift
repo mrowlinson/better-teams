@@ -297,10 +297,21 @@ public final class MeetingRecapViewModel: ObservableObject {
                         return try TeamsTranscriptJSON.parseStrict(data)
                     }
                     if let t = fallback, let drive = t.drive_id, !drive.isEmpty {
-                        let dest = FileManager.default.temporaryDirectory
-                            .appendingPathComponent("recap-\(t.id.replacingOccurrences(of: "/", with: "_")).vtt").path
+                        // D13: private unique temp file, removed after
+                        // the read (only when this stack created it).
+                        let dest = SaveDestinations.privateTempFile(
+                            label: "om-recap-transcript",
+                            leaf: "recap-\(t.id).vtt")?.path
+                            ?? FileManager.default.temporaryDirectory
+                            .appendingPathComponent("om-recap-fallback.vtt").path
                         let path = try download(drive, t.id, dest)
-                        let data = try Data(contentsOf: URL(fileURLWithPath: path))
+                        let fileURL = URL(fileURLWithPath: path)
+                        defer {
+                            if SaveDestinations.isOwnedTempFile(fileURL, label: "om-recap-transcript") {
+                                SaveDestinations.removeTempFile(fileURL)
+                            }
+                        }
+                        let data = try Data(contentsOf: fileURL)
                         return try TeamsTranscriptJSON.parseStrict(data)
                     }
                     return nil

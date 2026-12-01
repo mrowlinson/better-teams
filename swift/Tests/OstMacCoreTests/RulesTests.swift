@@ -333,12 +333,13 @@ final class RulesTests: XCTestCase {
 
     func testRuleDecodeTolerance() throws {
         // Legacy kind maps, missing enabled/scope fall back.
-        let r = try decodeOrThrow(NotifyRule.self, from: Data(#"{"kind":"skip-own"}"#.utf8))
+        // Bare DTO (no envelope): plain decode, not the envelope gate.
+        let r = try JSONDecoder().decode(NotifyRule.self, from: Data(#"{"kind":"skip-own"}"#.utf8))
         XCTAssertEqual(r.kind, NotifyRule.skipMyMessages)
         XCTAssertTrue(r.enabled)
         XCTAssertEqual(r.scope, "")
         // Unknown kinds round-trip.
-        let custom = try decodeOrThrow(
+        let custom = try JSONDecoder().decode(
             NotifyRule.self, from: Data(#"{"kind":"my-future","value":"v","enabled":false,"scope":"A"}"#.utf8))
         XCTAssertEqual(custom.kind, "my-future")
         XCTAssertFalse(custom.enabled)

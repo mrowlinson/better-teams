@@ -309,10 +309,16 @@ final class MeetingChatTests: XCTestCase {
         XCTAssertEqual(merged.map(\.id), ["h1", "pending-1"])
     }
 
-    func testFileNameSanitizes() {
-        XCTAssertEqual(MeetingChatStore.fileName(for: "19:meeting_x@thread.v2"), "19_meeting_x_thread_v2.json")
-        XCTAssertEqual(MeetingChatStore.fileName(for: ""), "meeting.json")
-        XCTAssertTrue(MeetingChatStore.fileName(for: String(repeating: "a", count: 500)).count <= 125)
+    /// D14: digest names — stable, 64-hex + .json, fixed width for any
+    /// input (no punctuation-strip collisions).
+    func testFileNameIsStableDigest() {
+        let a = MeetingChatStore.fileName(for: "19:meeting_x@thread.v2")
+        XCTAssertEqual(a, MeetingChatStore.fileName(for: "19:meeting_x@thread.v2"))
+        XCTAssertTrue(a.hasSuffix(".json"))
+        XCTAssertEqual(a.count, 64 + ".json".count)
+        XCTAssertTrue(a.dropLast(".json".count).allSatisfy { $0.isHexDigit })
+        XCTAssertEqual(MeetingChatStore.fileName(for: ""), MeetingChatStore.fileName(for: ""))
+        XCTAssertEqual(MeetingChatStore.fileName(for: String(repeating: "a", count: 500)).count, 64 + ".json".count)
     }
 
     func testHeaderTitleFallback() {
@@ -391,5 +397,137 @@ final class MeetingChatTests: XCTestCase {
         XCTAssertFalse(MeetingChatStore.migrateLegacyDirectory(under: base))
         XCTAssertEqual(try Data(contentsOf: fresh.appendingPathComponent("n.json")), Data("n".utf8))
         XCTAssertEqual(try Data(contentsOf: legacy.appendingPathComponent("l.json")), Data("l".utf8))
+    }
+
+    // MARK: - D14 regressions (fail pre-fix)
+
+    /// Punctuation-strip names collide: distinct threads share a file.
+    func testFileNameNoCollision() {
+        XCTAssertNotEqual(
+            MeetingChatStore.fileName(for: "19:meeting_a/b@thread.v2"),
+            MeetingChatStore.fileName(for: "19:meeting_a:b@thread.v2"))
+    }
+
+    /// Merged rows order by time, not by history-first-then-cache.
+    func testMergeOrdersByVerifiedTime() {
+        let old = ChatMessage(
+            id: "old", sender: "A", timestamp: "2026-09-23T10:00:00Z", content: "old")
+        let new = ChatMessage(
+            id: "new", sender: "A", timestamp: "2026-09-23T10:01:00Z", content: "new")
+        let merged = MeetingChatStore.merge(history: [new], keeping: [old])
+        XCTAssertEqual(merged.map(\.id), ["old", "new"])
+    }
+
+    // MARK: - D14 digest payload (round-trip, verify, migrate)
+
+    /// Digest write → verified read round-trips.
+    func testSnapshotRoundTrip() throws {
+        let dir = try scratchAppSupport()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let rows = [ChatMessage(id: "m1", sender: "A", timestamp: "", content: "hi")]
+        MeetingChatStore.saveToDirectory(dir, threadID: meetA, messages: rows)
+        XCTAssertTrue(FileManager.default.fileExists(
+            atPath: dir.appendingPathComponent(MeetingChatStore.fileName(for: meetA)).path))
+        XCTAssertEqual(MeetingChatStore.loadFromDirectory(dir, threadID: meetA), rows)
+    }
+
+    /// A digest file carrying another thread's id never loads (in-payload
+    /// verify), and a tampered file reads as empty rather than foreign.
+    func testSnapshotVerifiesThreadID() throws {
+        let dir = try scratchAppSupport()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let rows = [ChatMessage(id: "m1", sender: "A", timestamp: "", content: "hi")]
+        MeetingChatStore.saveToDirectory(dir, threadID: meetA, messages: rows)
+        XCTAssertTrue(MeetingChatStore.loadFromDirectory(dir, threadID: meetB).isEmpty)
+        // A legacy-format array accidentally sitting at the digest name
+        // is not a verified snapshot either.
+        try JSONEncoder().encode(rows).write(
+            to: dir.appendingPathComponent(MeetingChatStore.fileName(for: meetB)))
+        XCTAssertTrue(MeetingChatStore.loadFromDirectory(dir, threadID: meetB).isEmpty)
+    }
+
+    /// Pre-D14 strip-named files still load (migration read); the next
+    /// persist upgrades them to the digest form.
+    func testLegacyFileMigrates() throws {
+        let dir = try scratchAppSupport()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let rows = [ChatMessage(id: "m1", sender: "A", timestamp: "", content: "hi")]
+        try JSONEncoder().encode(rows).write(
+            to: dir.appendingPathComponent(MeetingChatStore.legacyFileName(for: meetA)))
+        XCTAssertEqual(MeetingChatStore.loadFromDirectory(dir, threadID: meetA), rows)
+        MeetingChatStore.saveToDirectory(dir, threadID: meetA, messages: rows)
+        XCTAssertTrue(FileManager.default.fileExists(
+            atPath: dir.appendingPathComponent(MeetingChatStore.fileName(for: meetA)).path))
+        MeetingChatStore.deleteFromDirectory(dir, threadID: meetA)
+        XCTAssertTrue(MeetingChatStore.loadFromDirectory(dir, threadID: meetA).isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(
+            atPath: dir.appendingPathComponent(MeetingChatStore.fileName(for: meetA)).path))
+        XCTAssertFalse(FileManager.default.fileExists(
+            atPath: dir.appendingPathComponent(MeetingChatStore.legacyFileName(for: meetA)).path))
+    }
+
+    /// Merge drops stale snapshot rows the history supersedes (only
+    /// newly arrived ids survive), newest page never re-grows old rows.
+    func testMergeDropsStaleSnapshotRows() {
+        let history = [ChatMessage(
+            id: "h1", sender: "A", timestamp: "2026-09-23T10:00:00Z", content: "new")]
+        let keeping = [
+            ChatMessage(
+                id: "stale", sender: "A", timestamp: "2026-09-20T10:00:00Z", content: "old"),
+            ChatMessage(
+                id: "live", sender: "A", timestamp: "2026-09-23T10:00:30Z", content: "fresh"),
+        ]
+        let merged = MeetingChatStore.merge(
+            history: history, keeping: keeping, liveIDs: ["live"])
+        XCTAssertEqual(merged.map(\.id), ["h1", "live"])
+    }
+
+    /// A failed send must persist the optimistic row's removal, or the
+    /// dead row reappears on the next open.
+    func testFailedSendPersistsRemoval() async {
+        let (box, store) = memory()
+        store.sendTransport = SendTransport(
+            post: { _ in throw CoreCallError.failed("boom") },
+            find: { _, _ in nil })
+        store.open(threadID: meetA)
+        store.send(text: "x")
+        XCTAssertEqual(box.snapshots[meetA]?.count, 1) // optimistic persist
+        var settled = false
+        for _ in 0 ..< 200 {
+            if store.messages.isEmpty { settled = true; break }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertTrue(settled, "send never completed")
+        XCTAssertEqual(box.snapshots[meetA]?.count, 0) // removal persisted
+    }
+
+    /// A send completion landing after clear() must not touch the store
+    /// (no wrong-thread error banner or resurrected rows).
+    func testClearInvalidatesPendingSend() async {
+        let (box, store) = memory()
+        let entered = LockedBox(false)
+        let gate = DispatchSemaphore(value: 0)
+        store.sendTransport = SendTransport(
+            post: { _ in
+                entered.mutate { $0 = true }
+                gate.wait()
+                throw CoreCallError.failed("boom")
+            },
+            find: { _, _ in nil })
+        store.open(threadID: meetA)
+        store.send(text: "x")
+        var started = false
+        for _ in 0 ..< 200 {
+            if entered.value { started = true; break }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertTrue(started, "send never started")
+        store.clear()
+        XCTAssertNil(store.error)
+        gate.signal()
+        try? await Task.sleep(nanoseconds: 500_000_000)
+        XCTAssertNil(store.error)
+        XCTAssertTrue(store.messages.isEmpty)
+        XCTAssertTrue((box.snapshots[meetA] ?? []).isEmpty)
     }
 }

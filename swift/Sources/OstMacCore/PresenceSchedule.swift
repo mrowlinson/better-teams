@@ -95,6 +95,10 @@ public final class PresenceScheduleStore: ObservableObject {
     /// the applier holds the write (counted) without arming applied
     /// state — the transition re-fires on lift. Nil = live.
     public var ghost: GhostStore?
+    /// C6 privacy gate (SET-10, S3): when broadcast is off, the applier
+    /// holds the write like ghost (no applied arming, no budget spend —
+    /// the window re-fires on re-enable). Nil = live.
+    public var privacy: PrivacyStore?
     /// Truth-lock gate (top10-presence): when set and true, the applier
     /// holds the write like ghost (no applied arming, no budget spend —
     /// the CURRENT window fires when the lock lifts). Nil = live.
@@ -206,8 +210,11 @@ public final class PresenceScheduleStore: ObservableObject {
 
     /// Fire one scheduled set (off-main fetch, echo adopted on main).
     /// Attempt bookkeeping lands synchronously (tests + tick-bursts
-    /// never double-fire); the result completes async.
+    /// never double-fire); the result completes async. S3: the privacy
+    /// toggle is enforced here (the last write), not just in the UI —
+    /// a held window re-fires on re-enable.
     private func fire(entry: PresenceScheduleEntry, now: Date) {
+        if let privacy, !privacy.broadcastPresence { return }
         inflight = true
         appliedEntryID = entry.id
         let fetcher = setFetcher

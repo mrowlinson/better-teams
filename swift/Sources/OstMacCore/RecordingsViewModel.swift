@@ -93,6 +93,11 @@ public final class RecordingsViewModel: ObservableObject {
     /// Last full list (search restores it without refetching).
     private var listed: [RecordingItem] = []
     private var generation = 0
+    /// Owning account (d1-accounts, A6): the account whose list `listed`
+    /// / `items` show. Set by `resetForAccount`; `load` captures it (with
+    /// the generation and cache) and publishes only when all three still
+    /// match — a late A response must never populate B's snapshot or rows.
+    public private(set) var owningAccountID: String?
 
     public init(
         listFetcher: @escaping ListFetcher = { try RecordingsCore.list() },
@@ -127,19 +132,46 @@ public final class RecordingsViewModel: ObservableObject {
         return true
     }
 
+    /// d1-accounts (A6): drop rows, invalidate in-flight loads, and pin
+    /// the VM to the new account. `load` publishes only for the pinned
+    /// account (see below); without this a late A response populates B.
+    public func resetForAccount(accountID: String) {
+        owningAccountID = accountID
+        generation += 1
+        listed = []
+        items = []
+        isSearchResults = false
+        isSearching = false
+        searchError = nil
+        lastQuery = ""
+        selectedID = nil
+        playback = .idle
+        player = nil
+        state = .loading
+    }
+
     /// Fetch the list. Search hits showing stay until cleared.
     public func load() async {
         state = .loading
+        // A6: capture (account, generation, cache) before the fetch and
+        // verify before ALL publication/persistence. `attachSectionCache`
+        // may replace `snapshots` mid-flight; publishing A's rows (or
+        // saving them into B's snapshot) after a switch is the bug.
         let fetcher = listFetcher
+        let account = owningAccountID
+        let gen = generation
+        let cache = snapshots
         do {
             let response = try await Task.blocking { try fetcher() }.value
+            guard gen == generation, account == owningAccountID, cache === snapshots else { return }
             listed = response.recordings
-            snapshots?.save(response.recordings.map(\.withoutDownloadURL), key: Self.snapshotKey)
+            cache?.save(response.recordings.map(\.withoutDownloadURL), key: Self.snapshotKey)
             if !isSearchResults {
                 items = listed
             }
             state = listed.isEmpty && !isSearchResults ? .empty : .loaded
         } catch {
+            guard gen == generation, account == owningAccountID else { return }
             state = .error(Self.message(for: error))
         }
     }
@@ -283,24 +315,35 @@ public final class RecordingsViewModel: ObservableObject {
     }
 
     /// Save the recording via the files download (Save panel default
-    /// mirrors the Shared tab: `~/Downloads/<name>`).
+    /// mirrors the Shared tab: `~/Downloads/<name>`). The name is
+    /// claimed exclusively first (D13: no overwrite, no TOCTOU); a
+    /// failed download removes the empty claim.
     public func save(_ item: RecordingItem) {
         guard item.drive_id != nil else {
             actionError = "No drive id for this recording."
             return
         }
+        guard let claim = SaveDestinations.reserve(
+            dir: UserFolders.downloads(), leaf: item.name)
+        else {
+            actionError = "Couldn't reserve a save destination."
+            return
+        }
         actionError = nil
         savedPath = nil
         let fetcher = downloadFetcher
+        let dest = claim.url
         Task {
             do {
                 let path = try await Task.blocking {
                     try fetcher(
                         item.drive_id ?? "", item.id,
-                        Self.downloadsDest(for: item))
+                        dest.path)
                 }.value
+                SaveDestinations.reconcileClaim(dest, returnedPath: path)
                 savedPath = path
             } catch {
+                try? FileManager.default.removeItem(at: dest)
                 actionError = Self.message(for: error)
             }
         }
@@ -322,6 +365,13 @@ public final class RecordingsViewModel: ObservableObject {
         timeObserver = nil
         playheadMs = nil
         player = nil
+        // D13: remove the private play-cache file after use — but only
+        // one this store downloaded into its own temp dir (stream URLs,
+        // demo clips, and fetcher-chosen paths are never touched).
+        if let url = playURL, url.isFileURL,
+           SaveDestinations.isOwnedTempFile(url, label: "om-recordings-play") {
+            SaveDestinations.removeTempFile(url)
+        }
         playURL = nil
         playTitle = nil
         playback = .idle
@@ -347,20 +397,23 @@ public final class RecordingsViewModel: ObservableObject {
         return URL(fileURLWithPath: path)
     }
 
-    /// Temp destination for play-to-cache downloads.
+    /// Temp destination for play-to-cache downloads. D13: a private,
+    /// unique per-call file (fresh 0700 subdir), so sensitive bytes
+    /// never sit in a shared predictable path. The caller deletes it
+    /// after use (`stopPlayer` removes the resolved play file).
     public nonisolated static func playDest(for item: RecordingItem) -> String {
-        let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("om-recordings-play", isDirectory: true)
-        try? FileManager.default.createDirectory(
-            at: dir, withIntermediateDirectories: true)
-        let safe = item.id.replacingOccurrences(of: "/", with: "_")
-        return dir.appendingPathComponent("\(safe)-\(item.name)").path
+        let leaf = "\(item.id)-\(item.name)"
+        return SaveDestinations.privateTempFile(
+            label: "om-recordings-play", leaf: leaf)?.path
+            ?? FileManager.default.temporaryDirectory
+            .appendingPathComponent("om-recordings-play-fallback").path
     }
 
-    /// Save destination mirroring the Shared tab default.
+    /// Save destination mirroring the Shared tab default (D13:
+    /// sanitized leaf, proven contained in ~/Downloads).
     public nonisolated static func downloadsDest(for item: RecordingItem) -> String {
-        UserFolders.downloads()
-            .appendingPathComponent(item.name).path
+        SaveDestinations.containedURL(dir: UserFolders.downloads(), leaf: item.name)?.path
+            ?? UserFolders.downloads().appendingPathComponent("download").path
     }
 
     public nonisolated static func message(for error: Error) -> String {

@@ -7,7 +7,8 @@ import XCTest
 @MainActor
 final class RepliesTests: XCTestCase {
     func testDecodeCarriesReplyTo() throws {
-        let msg = try decodeOrThrow(
+        // Bare DTO (no envelope): plain decode, not the envelope gate.
+        let msg = try JSONDecoder().decode(
             ChatMessage.self,
             from: Data(
                 #"{"id":"m2","sender":"B","timestamp":"t","content":"On it!","reply_to":"m1"}"#.utf8))
@@ -16,7 +17,8 @@ final class RepliesTests: XCTestCase {
     }
 
     func testDecodeOldPayloadReplyToNil() throws {
-        let msg = try decodeOrThrow(
+        // Bare DTO (no envelope): plain decode, not the envelope gate.
+        let msg = try JSONDecoder().decode(
             ChatMessage.self,
             from: Data(
                 #"{"id":"m1","sender":"A","timestamp":"t","content":"hi"}"#.utf8))

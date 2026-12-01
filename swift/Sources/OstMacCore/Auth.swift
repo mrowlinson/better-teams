@@ -272,6 +272,12 @@ public final class AuthViewModel: ObservableObject {
         copied = true
     }
 
+    /// Delay before the next poll iteration. Seeded from the start
+    /// response, then updated from every pending response so backoff
+    /// (slow_down / timeouts) actually slows the loop. The test override
+    /// wins while set (tests drive pollOnce manually).
+    private(set) var currentPollDelay: TimeInterval = 5
+
     /// Single poll step. The loop calls it; tests call it directly.
     /// pending -> polling(+1); complete -> refreshStatus; fatal -> error.
     public func pollOnce() async {
@@ -284,6 +290,13 @@ public final class AuthViewModel: ObservableObject {
                 stopPolling()
                 await refreshStatus()
             } else {
+                if pollIntervalOverride == nil, let iv = p.interval {
+                    // Per-iteration cadence (RFC 8628 §3.5): the server's
+                    // latest interval — including slow_down backoff — sets
+                    // the next sleep. Clamped so a hostile value cannot
+                    // stall the loop past the code's own expiry handling.
+                    currentPollDelay = min(max(TimeInterval(iv), 1), 300)
+                }
                 state = .polling(info, attempts: attempts + 1)
             }
         } catch {
@@ -293,8 +306,18 @@ public final class AuthViewModel: ObservableObject {
         }
     }
 
-    /// Leave code/polling, back to wherever sign-in started.
+    /// Leave code/polling, back to wherever sign-in started. The Swift
+    /// pending session is removed so a cancelled flow cannot complete
+    /// late (abandoned entries are also pruned by start/poll).
     public func cancel() {
+        switch state {
+        case let .code(info):
+            DeviceAuth.Sessions.remove(info.session)
+        case let .polling(info, _):
+            DeviceAuth.Sessions.remove(info.session)
+        default:
+            break
+        }
         stopPolling()
         copied = false
         state = stateBeforeSignIn ?? .signedOut
@@ -455,9 +478,13 @@ public final class AuthViewModel: ObservableObject {
     private func startPolling(_ info: AuthCodeInfo) {
         stopPolling()
         state = .polling(info, attempts: 0)
-        let delay = pollIntervalOverride ?? TimeInterval(max(info.interval, 5))
-        pollTask = Task {
+        // Seed cadence from the start response (RFC 8628 §3.5: never poll
+        // faster than the server's interval); each pending response then
+        // re-seeds it via pollOnce.
+        currentPollDelay = TimeInterval(max(info.interval, 5))
+        pollTask = Task { @MainActor in
             while !Task.isCancelled {
+                let delay = self.pollIntervalOverride ?? self.currentPollDelay
                 try? await Task.sleep(for: .seconds(delay))
                 if Task.isCancelled { break }
                 await self.pollOnce()

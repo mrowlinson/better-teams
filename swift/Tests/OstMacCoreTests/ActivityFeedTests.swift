@@ -115,31 +115,43 @@ final class ActivityFeedTests: XCTestCase {
         XCTAssertNil(store.lastError, "a good read clears the notice")
     }
 
-    /// Root cause pin: an old demo run left fixture rows in the live
-    /// defaults. The scrub drops them (and a demo selection) and keeps
-    /// real rows and unrelated keys byte-for-byte.
+    /// Root cause pin (A12): an old demo run left fixture rows in the
+    /// live defaults. The versioned migration drops them (and a demo
+    /// selection) by identity field, keeps real rows — including a
+    /// `demo-plan` template title — and unrelated keys byte-for-byte.
+    /// Unknown keys are never touched; every rewrite is backed up and
+    /// the run stamps its version (run-once).
     func testScrubDropsPersistedDemoRowsOnly() throws {
         let gate = try XCTUnwrap(DemoGate.launch(args: ["--demo"]))
         let demoRows = ActivityStore.demo(gate).items
         XCTAssertFalse(demoRows.isEmpty)
-        let real = ActivityFeed.parse(page([message(id: "1", type: "mentionInChat")]))
+        var real = ActivityFeed.parse(page([message(id: "1", type: "mentionInChat")]))
+        real[0].snippet = "demo-plan"
         defaults.set(try JSONEncoder().encode(real + demoRows), forKey: ActivityStore.defaultsKey)
-        let nav = #"{"activity":{"path":["mention:demo-showcase:sc-1"]},"chat":{"path":["19:abc@thread.v2"]}}"#
+        let nav = #"{"selection":{"chat":{"path":["19:abc@thread.v2","mention:demo-showcase:sc-1"]}},"section":"chat"}"#
         defaults.set(Data(nav.utf8), forKey: "bt.nav.default")
-        defaults.set("demo-2", forKey: "om.lastChat")
+        defaults.set("demo", forKey: "selectedChatID")
         defaults.set("demo-day notes", forKey: "draft.keep")
-        defaults.set(["19:abc@thread.v2"], forKey: "pins.keep")
+        defaults.set(["19:abc@thread.v2", "demo-2"], forKey: "omUserPinsV1")
+        defaults.set("demo-2", forKey: "other.keep")
 
-        let touched = DemoFixture.scrubLive(defaults)
-        XCTAssertEqual(Set(touched), [ActivityStore.defaultsKey, "bt.nav.default", "om.lastChat"])
+        let touched = DemoFixture.migrateLiveFixtures(defaults)
+        XCTAssertEqual(
+            Set(touched),
+            [ActivityStore.defaultsKey, "bt.nav.default", "selectedChatID", "omUserPinsV1"])
         XCTAssertEqual(ActivityStore(defaults: defaults).items.map(\.id), real.map(\.id))
+        XCTAssertEqual(
+            ActivityStore(defaults: defaults).items.first?.snippet, "demo-plan",
+            "a demo-plan title on a real thread must survive")
         let navOut = try XCTUnwrap(defaults.data(forKey: "bt.nav.default"))
         XCTAssertFalse(String(decoding: navOut, as: UTF8.self).contains("demo-"))
         XCTAssertTrue(String(decoding: navOut, as: UTF8.self).contains("19:abc@thread.v2"))
-        XCTAssertNil(defaults.object(forKey: "om.lastChat"))
+        XCTAssertNil(defaults.object(forKey: "selectedChatID"))
+        XCTAssertEqual(defaults.stringArray(forKey: "omUserPinsV1"), ["19:abc@thread.v2"])
         XCTAssertEqual(defaults.string(forKey: "draft.keep"), "demo-day notes", "text with spaces is not an id")
-        XCTAssertEqual(defaults.stringArray(forKey: "pins.keep"), ["19:abc@thread.v2"])
-        XCTAssertEqual(DemoFixture.scrubLive(defaults), [], "idempotent")
+        XCTAssertEqual(defaults.string(forKey: "other.keep"), "demo-2", "unknown keys are never touched")
+        XCTAssertNotNil(defaults.object(forKey: DemoFixture.backupKey(for: ActivityStore.defaultsKey)))
+        XCTAssertEqual(DemoFixture.migrateLiveFixtures(defaults), [], "run-once via version stamp")
     }
 
     func testFixtureIDShapes() {

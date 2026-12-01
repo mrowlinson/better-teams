@@ -201,8 +201,8 @@ public enum MeetingChatUnmute {
             guard let ctx = try? CoreReads.production() else { return }
             _ = run(activity, chatID: chatID, profile: profile, ctx: ctx, cache: .shared) { id, body in
                 let (skype, slots) = try CoreReads.skypeToken(profile: profile, code: "meeting_chat_alerts", ctx: ctx)
-                guard let url = URL(string: ReadSync.propertyURL(base: CoreReads.chatServiceURL(slots),
-                                                                 chatID: id, name: "alerts")) else {
+                guard let url = ReadSync.validatedPropertyURL(base: CoreReads.chatServiceURL(slots),
+                                                              chatID: id, name: "alerts") else {
                     throw CoreCallError.failed("meeting_chat_alerts: bad chat id")
                 }
                 let resp = try URLSessionCalendarHTTP().send(

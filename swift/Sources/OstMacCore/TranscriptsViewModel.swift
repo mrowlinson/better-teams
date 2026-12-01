@@ -98,6 +98,10 @@ public final class TranscriptsViewModel: ObservableObject {
     /// Last full list (search restores it without refetching).
     private var listed: [TranscriptItem] = []
     private var generation = 0
+    /// Owning account (d1-accounts, A6): same contract as
+    /// `RecordingsViewModel.owningAccountID` — `load` publishes only
+    /// when the captured (account, generation, cache) still match.
+    public private(set) var owningAccountID: String?
 
     public init(
         listFetcher: @escaping ListFetcher = { try TranscriptsCore.list() },
@@ -132,19 +136,41 @@ public final class TranscriptsViewModel: ObservableObject {
         return true
     }
 
+    /// d1-accounts (A6): drop rows, invalidate in-flight loads, and pin
+    /// the VM to the new account (RecordingsViewModel parity).
+    public func resetForAccount(accountID: String) {
+        owningAccountID = accountID
+        generation += 1
+        listed = []
+        items = []
+        isSearchResults = false
+        isSearching = false
+        searchError = nil
+        lastQuery = ""
+        selectedID = nil
+        state = .loading
+    }
+
     /// Fetch the list. Search hits showing stay until cleared.
     public func load() async {
         state = .loading
+        // A6: capture (account, generation, cache) before the fetch and
+        // verify before ALL publication/persistence (Recordings parity).
         let fetcher = listFetcher
+        let account = owningAccountID
+        let gen = generation
+        let cache = snapshots
         do {
             let response = try await Task.blocking { try fetcher() }.value
+            guard gen == generation, account == owningAccountID, cache === snapshots else { return }
             listed = response.transcripts
-            snapshots?.save(response.transcripts, key: Self.snapshotKey)
+            cache?.save(response.transcripts, key: Self.snapshotKey)
             if !isSearchResults {
                 items = listed
             }
             state = listed.isEmpty && !isSearchResults ? .empty : .loaded
         } catch {
+            guard gen == generation, account == owningAccountID else { return }
             state = .error(Self.message(for: error))
         }
     }
@@ -265,24 +291,35 @@ public final class TranscriptsViewModel: ObservableObject {
     }
 
     /// Save the transcript `.vtt` via the files download (Save panel
-    /// default mirrors the Shared tab: `~/Downloads/<name>`).
+    /// default mirrors the Shared tab: `~/Downloads/<name>`). The name
+    /// is claimed exclusively first (D13: no overwrite, no TOCTOU); a
+    /// failed download removes the empty claim.
     public func save(_ item: TranscriptItem) {
         guard item.drive_id != nil else {
             actionError = "No drive id for this transcript."
             return
         }
+        guard let claim = SaveDestinations.reserve(
+            dir: UserFolders.downloads(), leaf: item.name)
+        else {
+            actionError = "Couldn't reserve a save destination."
+            return
+        }
         actionError = nil
         savedPath = nil
         let fetcher = downloadFetcher
+        let dest = claim.url
         Task {
             do {
                 let path = try await Task.blocking {
                     try fetcher(
                         item.drive_id ?? "", item.id,
-                        Self.downloadsDest(for: item))
+                        dest.path)
                 }.value
+                SaveDestinations.reconcileClaim(dest, returnedPath: path)
                 savedPath = path
             } catch {
+                try? FileManager.default.removeItem(at: dest)
                 actionError = Self.message(for: error)
             }
         }
@@ -290,7 +327,9 @@ public final class TranscriptsViewModel: ObservableObject {
 
     /// Download VTT bytes to temp and parse turns. Pure except the
     /// injected download. Throws when the drive id is missing, the
-    /// bytes are unreadable, or no cues parse.
+    /// bytes are unreadable, or no cues parse. D13: the temp file is
+    /// removed after the parse — but only when it is one this stack
+    /// created (fetcher-chosen paths are never touched).
     public nonisolated static func downloadTurns(
         for item: TranscriptItem,
         download: @escaping DownloadFetcher
@@ -299,6 +338,12 @@ public final class TranscriptsViewModel: ObservableObject {
             throw CoreCallError.failed("No drive id for this transcript.")
         }
         let path = try download(drive, item.id, turnsDest(for: item))
+        let fileURL = URL(fileURLWithPath: path)
+        defer {
+            if SaveDestinations.isOwnedTempFile(fileURL, label: "om-transcripts-turns") {
+                SaveDestinations.removeTempFile(fileURL)
+            }
+        }
         let bytes: String
         do {
             bytes = try String(contentsOfFile: path, encoding: .utf8)
@@ -312,20 +357,21 @@ public final class TranscriptsViewModel: ObservableObject {
         return turns
     }
 
-    /// Temp destination for turns downloads.
+    /// Temp destination for turns downloads. D13: a private, unique
+    /// per-call file (fresh 0700 subdir). Removed after the parse —
+    /// see `downloadTurns`.
     public nonisolated static func turnsDest(for item: TranscriptItem) -> String {
-        let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("om-transcripts-turns", isDirectory: true)
-        try? FileManager.default.createDirectory(
-            at: dir, withIntermediateDirectories: true)
-        let safe = item.id.replacingOccurrences(of: "/", with: "_")
-        return dir.appendingPathComponent("\(safe)-\(item.name)").path
+        SaveDestinations.privateTempFile(
+            label: "om-transcripts-turns", leaf: "\(item.id)-\(item.name)")?.path
+            ?? FileManager.default.temporaryDirectory
+            .appendingPathComponent("om-transcripts-turns-fallback").path
     }
 
-    /// Save destination mirroring the Shared tab default.
+    /// Save destination mirroring the Shared tab default (D13:
+    /// sanitized leaf, proven contained in ~/Downloads).
     public nonisolated static func downloadsDest(for item: TranscriptItem) -> String {
-        UserFolders.downloads()
-            .appendingPathComponent(item.name).path
+        SaveDestinations.containedURL(dir: UserFolders.downloads(), leaf: item.name)?.path
+            ?? UserFolders.downloads().appendingPathComponent("download").path
     }
 
     public nonisolated static func message(for error: Error) -> String {

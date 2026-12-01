@@ -13,6 +13,7 @@
 // WKProcessPool: deprecated, and WebKit shares one process pool anyway.
 import AppKit
 import Combine
+import CryptoKit
 import WebKit
 
 // MARK: - Config (pure; unit-tested)
@@ -20,9 +21,22 @@ import WebKit
 public enum TeamsFrameConfig {
     public static let defaultURL = "https://teams.microsoft.com"
     /// Own persistent jar: Teams cookies survive relaunch, isolated from
-    /// the BrowserAuthView default store. Fixed UUID = stable across runs.
-    public static let dataStoreIdentifier = UUID(
-        uuidString: "3F2504E0-4F89-11D3-9A0C-0305E82C3301")!
+    /// the BrowserAuthView default store. S2: one jar per account — the
+    /// identifier derives from the normalized profile id (stable across
+    /// runs for the same account, distinct across accounts), so account
+    /// B never inherits account A's session.
+    public static func dataStoreIdentifier(for profile: String) -> UUID {
+        let hash = SHA256.hash(
+            data: Data(TomlConfig.normalize(profile).utf8))
+        var bytes = Array(hash.prefix(16))
+        bytes[6] = (bytes[6] & 0x0F) | 0x40
+        bytes[8] = (bytes[8] & 0x3F) | 0x80
+        return UUID(uuid: (
+            bytes[0], bytes[1], bytes[2], bytes[3],
+            bytes[4], bytes[5], bytes[6], bytes[7],
+            bytes[8], bytes[9], bytes[10], bytes[11],
+            bytes[12], bytes[13], bytes[14], bytes[15]))
+    }
     public static let keepAliveMinutesKey = "teamsFrameKeepAliveMinutes"
     public static let defaultKeepAliveMinutes = 15
 
@@ -145,6 +159,27 @@ public enum TeamsFrameEscapeDecision: Equatable {
     case yank
 }
 
+/// S2: binds an SSO bootstrap (or any account-scoped async work) to the
+/// account that started it. Each activation claims a token; a switch,
+/// reset or destroy claims again, invalidating every earlier token —
+/// including a timed-out bootstrap still copying cookies. Lock-guarded
+/// so the `isCurrent` closure is safe off the main actor.
+final class AccountGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var current = 0
+
+    func claim() -> Int {
+        lock.withLock {
+            current += 1
+            return current
+        }
+    }
+
+    func isCurrent(_ token: Int) -> Bool {
+        lock.withLock { token == current }
+    }
+}
+
 // MARK: - SSO bootstrap (one-way cookie copy; unit-tested filter)
 
 /// The frame's isolated data store starts fresh (login-walled) while the
@@ -179,36 +214,58 @@ public enum TeamsFrameSSO {
     /// Copy matching cookies from the shared default store into `target`.
     /// Returns the copied count; never throws (empty session → 0).
     @MainActor
-    public static func bootstrap(into target: WKWebsiteDataStore) async -> Int {
+    public static func bootstrap(
+        into target: WKWebsiteDataStore,
+        isCurrent: @Sendable @escaping () -> Bool = { true }
+    ) async -> Int {
         print("[teams-frame] sso bootstrap: reading default jar…")
         let all: [HTTPCookie] = await withCheckedContinuation { cont in
             WKWebsiteDataStore.default().httpCookieStore.getAllCookies {
                 cont.resume(returning: $0)
             }
         }
-        var copied = 0
-        for cookie in all where shouldCopyCookie(domain: cookie.domain) {
-            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-                target.httpCookieStore.setCookie(cookie) { cont.resume() }
-            }
-            copied += 1
-        }
+        let copied = await copyCookies(
+            all, isCurrent: isCurrent,
+            write: { cookie in
+                await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                    target.httpCookieStore.setCookie(cookie) { cont.resume() }
+                }
+            })
         print("[teams-frame] sso bootstrap: \(copied)/\(all.count) cookies copied")
         return copied
     }
 
+    /// Testable core: matching cookies in order, aborting the moment the
+    /// owning account is gone. Never throws. Pure aside from `write`.
+    static func copyCookies(
+        _ all: [HTTPCookie],
+        isCurrent: @Sendable () -> Bool,
+        write: (HTTPCookie) async -> Void
+    ) async -> Int {
+        var copied = 0
+        for cookie in all where shouldCopyCookie(domain: cookie.domain) {
+            guard isCurrent() else { break }
+            await write(cookie)
+            copied += 1
+        }
+        return copied
+    }
+
     /// Bootstrap with a timeout: the frame must never hang on cookie I/O
-    /// (a wedged cookie store would pin the window on the spinner). Late
-    /// completions still land their cookies; only the gate moves on.
+    /// (a wedged cookie store would pin the window on the spinner). A
+    /// timed-out bootstrap still aborts its late writes (S2) — only the
+    /// gate moves on; no cookie lands after logout or switch.
     @MainActor
     public static func bootstrapWithTimeout(
-        into target: WKWebsiteDataStore, seconds: Double
+        into target: WKWebsiteDataStore, seconds: Double,
+        isCurrent: @Sendable @escaping () -> Bool = { true }
     ) async -> (copied: Int, timedOut: Bool) {
         final class Box: @unchecked Sendable { var done = false }
         let box = Box()
         return await withCheckedContinuation { cont in
             Task { @MainActor in
-                let n = await TeamsFrameSSO.bootstrap(into: target)
+                let n = await TeamsFrameSSO.bootstrap(
+                    into: target, isCurrent: isCurrent)
                 if !box.done {
                     box.done = true
                     cont.resume(returning: (n, false))
@@ -221,6 +278,20 @@ public enum TeamsFrameSSO {
                     cont.resume(returning: (0, true))
                 }
             }
+        }
+    }
+
+    /// Delete one account's website data (cookies, storage) for its
+    /// per-profile store: account removal leaves nothing behind.
+    /// Unknown/missing profile data = success.
+    public static func removeAccountData(profile: String) async {
+        let store = WKWebsiteDataStore(
+            forIdentifier: TeamsFrameConfig.dataStoreIdentifier(
+                for: profile))
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            store.removeData(
+                ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(),
+                modifiedSince: .distantPast) { cont.resume() }
         }
     }
 }
@@ -378,12 +449,9 @@ public enum TeamsFrameDownloads {
     }
 
     /// Strip path separators / blank → safe save-panel filename.
+    /// D13: centralized in `SaveDestinations` (identical mapping).
     public static func sanitizedFilename(_ name: String) -> String {
-        let stripped = name
-            .replacingOccurrences(of: "/", with: "_")
-            .replacingOccurrences(of: "\0", with: "")
-        let trimmed = stripped.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? "download" : trimmed
+        SaveDestinations.sanitizeLeaf(name)
     }
 }
 
@@ -445,6 +513,11 @@ public final class TeamsFrameStore: ObservableObject {
     private var timer: Timer?
     private var launchURLApplied = false
     private let defaults: UserDefaults
+    /// S2: the account this store (and its website data) belongs to.
+    /// Nil until the first account binds via activate/resetForAccount.
+    public private(set) var accountID: String?
+    /// S2: invalidates stale SSO bootstraps on switch/reset/destroy.
+    private let gate = AccountGate()
 
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -503,8 +576,9 @@ public final class TeamsFrameStore: ObservableObject {
     /// The CLI launch URL applies once (first appear); later appears keep
     /// the user's switcher pick. The SSO bootstrap (one-way cookie copy)
     /// runs before the webview loads; the window gates creation on
-    /// `ssoReady`.
-    public func activate(launchURL: String? = nil) {
+    /// `ssoReady`. S2: the store is per-account — a different account
+    /// rebuilds it, and the bootstrap aborts when the account is gone.
+    public func activate(accountID: String, launchURL: String? = nil) {
         timer?.invalidate()
         timer = nil
         keepAliveArmed = false
@@ -515,19 +589,56 @@ public final class TeamsFrameStore: ObservableObject {
                 customURLString = launch
             }
         }
-        if dataStore == nil {
+        let token = gate.claim()
+        if dataStore == nil || self.accountID != accountID {
+            self.accountID = accountID
             dataStore = WKWebsiteDataStore(
-                forIdentifier: TeamsFrameConfig.dataStoreIdentifier)
+                forIdentifier: TeamsFrameConfig.dataStoreIdentifier(
+                    for: accountID))
         }
         if !alive { alive = true }
         print("[teams-frame] activate (keepAlive \(keepAliveMinutes) min)")
         if let ds = dataStore {
             ssoReady = false
+            let gate = gate
             Task { @MainActor [weak self] in
-                let result = await TeamsFrameSSO.bootstrapWithTimeout(into: ds, seconds: 5)
+                let result = await TeamsFrameSSO.bootstrapWithTimeout(
+                    into: ds, seconds: 5,
+                    isCurrent: { gate.isCurrent(token) })
+                // Late result after a switch/reset: dropped, never shown.
+                guard gate.isCurrent(token) else { return }
                 self?.ssoCookieCount = result.copied
                 self?.ssoReady = true
             }
+        }
+    }
+
+    /// Account switch (or sign-out with nil): drop the current store
+    /// reference, invalidate inflight bootstraps, bind the next account.
+    /// The next activate builds that account's own website data store.
+    public func resetForAccount(_ profileID: String?) {
+        _ = gate.claim()
+        timer?.invalidate()
+        timer = nil
+        keepAliveArmed = false
+        suspended = false
+        activeWebView?.stopLoading()
+        activeWebView = nil
+        dataStore = nil
+        popup = nil
+        ssoReady = false
+        ssoCookieCount = 0
+        accountID = profileID
+    }
+
+    /// Account removal: drop local refs when showing it, and delete its
+    /// website data (cookies, storage) so nothing survives the account.
+    public func forgetAccount(_ profileID: String) {
+        if accountID == profileID {
+            resetForAccount(nil)
+        }
+        Task {
+            await TeamsFrameSSO.removeAccountData(profile: profileID)
         }
     }
 
@@ -557,7 +668,9 @@ public final class TeamsFrameStore: ObservableObject {
 
     /// Instant destroy: log the footprint, nil the view inputs; the
     /// web processes exit with their views. Menu "Kill App Frame" lands here.
+    /// S2: also invalidates an inflight bootstrap (no late cookie writes).
     public func destroy() {
+        _ = gate.claim()
         if let mb = TeamsFrameFootprint.residentMB() {
             print(String(format: "[teams-frame] footprint before destroy: %.1f MB resident", mb))
         } else {

@@ -167,12 +167,25 @@ final class ShimLatch: @unchecked Sendable {
     }
 }
 
+/// Newest-page verify read (D4): a failed read is not proof of
+/// absence — the lookup only covers the newest page and can error
+/// while the send landed.
+public enum VerifyRead: Sendable, Equatable {
+    case found(ChatMessage)
+    case notFoundInWindow
+    case unknown(String)
+}
+
 /// How one delivery attempt settled.
 public enum SendOutcome: Sendable, Equatable {
     /// Posted. `serverID` when known; `row` when a verify read it back.
     case sent(serverID: String?, row: ChatMessage?, via: Via)
-    /// Not on the server as far as the verify read shows.
+    /// The verify read showed the send did not land.
     case failed(String)
+    /// The verify read itself failed: the send may or may not have
+    /// landed. Never re-posted blindly (a retry re-verifies first, on
+    /// the same client message id, under the server idempotency key).
+    case unknown(String)
 
     public enum Via: String, Sendable, Equatable {
         case post, verify
@@ -183,24 +196,59 @@ public enum SendPipeline {
     /// One blocking delivery attempt (call off-main). `verifyFirst`
     /// (retries): a copy that landed late settles without re-posting.
     /// Any POST error verifies before it can count as failed.
+    /// One verify read, with the miss/error distinction kept: only
+    /// `.notFoundInWindow` proves absence.
+    public static func verify(
+        _ r: OutgoingSend, transport: SendTransport
+    ) -> VerifyRead {
+        do {
+            if let row = try transport.find(r.chatID, r.clientMessageID) {
+                return .found(row)
+            }
+            return .notFoundInWindow
+        } catch {
+            return .unknown(String(describing: error))
+        }
+    }
+
     public static func run(
         _ r: OutgoingSend, transport: SendTransport, verifyFirst: Bool = false
     ) -> SendOutcome {
-        if verifyFirst, let row = try? transport.find(r.chatID, r.clientMessageID) {
-            return .sent(serverID: row.id, row: row, via: .verify)
+        if verifyFirst {
+            // Retry: a copy that landed late settles without re-posting.
+            // An unreadable page is not absence — report unknown rather
+            // than risk a duplicate post.
+            switch verify(r, transport: transport) {
+            case .found(let row):
+                return .sent(serverID: row.id, row: row, via: .verify)
+            case .notFoundInWindow:
+                break
+            case .unknown(let err):
+                return .unknown(err)
+            }
         }
         do {
             if let id = try transport.post(r) {
                 return .sent(serverID: id, row: nil, via: .post)
             }
             // 2xx without a named id: read it back once (best effort).
-            let row = try? transport.find(r.chatID, r.clientMessageID)
-            return .sent(serverID: row?.id, row: row, via: .post)
-        } catch {
-            if let row = try? transport.find(r.chatID, r.clientMessageID) {
-                return .sent(serverID: row.id, row: row, via: .verify)
+            // The POST succeeded, so this stays `.sent` either way.
+            if case .found(let row) = verify(r, transport: transport) {
+                return .sent(serverID: row.id, row: row, via: .post)
             }
-            return .failed(String(describing: error))
+            return .sent(serverID: nil, row: nil, via: .post)
+        } catch {
+            let postErr = String(describing: error)
+            switch verify(r, transport: transport) {
+            case .found(let row):
+                return .sent(serverID: row.id, row: row, via: .verify)
+            case .notFoundInWindow:
+                return .failed(postErr)
+            case .unknown:
+                // The post failed AND the read failed: the send may have
+                // landed. Report unknown, never failed.
+                return .unknown(postErr)
+            }
         }
     }
 }
@@ -240,21 +288,45 @@ public enum SendReconcile {
 }
 
 public extension SendPipeline {
+    /// What one verified non-bubble send settled to: the server id when
+    /// the answer named it, and always the logical (idempotency) key —
+    /// a retry or a reconcile passes it back so the same logical send is
+    /// never posted twice.
+    struct PostReceipt: Sendable, Equatable {
+        public let serverID: String?
+        public let clientMessageID: String
+
+        public init(serverID: String?, clientMessageID: String) {
+            self.serverID = serverID
+            self.clientMessageID = clientMessageID
+        }
+    }
+
     /// Surfaces without a bubble (quick send, contact card, notification
     /// reply, scheduled, forward): ONE idempotent post, verified on error
     /// (a post whose answer was lost counts as sent, so nobody re-sends a
-    /// copy). Throws only when the verify read shows it did not land.
-    /// Blocking: call off-main. Returns the server id when known.
+    /// copy). Throws only when the verify read shows it did not land
+    /// (`.failed`) or the read itself failed (`.unknown` — the send may
+    /// have landed; the receipt's key lets the caller reconcile or retry
+    /// the SAME logical send). Blocking: call off-main.
+    /// `clientMessageID`: pass the receipt's key back on retry — a fresh
+    /// key per call would defeat the server idempotency key and post a
+    /// second copy. Nil mints one (first attempt).
     @discardableResult
     static func postVerified(
-        chatID: String, text: String, transport: SendTransport = .live
-    ) throws -> String? {
-        let r = OutgoingSend(chatID: chatID, text: text, clientMessageID: SendReconcile.newClientMessageID())
+        chatID: String, text: String, clientMessageID: String? = nil,
+        transport: SendTransport = .live
+    ) throws -> PostReceipt {
+        let r = OutgoingSend(
+            chatID: chatID, text: text,
+            clientMessageID: clientMessageID ?? SendReconcile.newClientMessageID())
         switch run(r, transport: transport) {
         case .sent(let id, _, _):
-            return id
+            return PostReceipt(serverID: id, clientMessageID: r.clientMessageID)
         case .failed(let err):
             throw CoreCallError.failed(err)
+        case .unknown(let err):
+            throw CoreCallError.unknown(err, clientMessageID: r.clientMessageID)
         }
     }
 }

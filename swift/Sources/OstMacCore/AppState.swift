@@ -50,9 +50,10 @@ public final class AppState: ObservableObject {
     /// demo recap; live reads the meeting chat and the organizer's files.
     public private(set) lazy var meetingRecaps: MeetingRecapStore = isDemo
         ? MeetingRecapStore(transport: MeetingRecapDemoTransport(), download: { _, _, dest in
-            let tmp = FileManager.default.temporaryDirectory.path
-            let out = dest.hasPrefix(tmp) ? dest
-                : (tmp as NSString).appendingPathComponent((dest as NSString).lastPathComponent)
+            // D13: demo fabrications land in an owned temp dir built from
+            // the sanitized leaf only — never the caller's path, never a
+            // string-prefix containment check.
+            let out = SaveDestinations.demoDestination(label: "BetterTeamsDemo", for: dest)
             try TranscriptsDemo.sampleVTT.write(toFile: out, atomically: true, encoding: .utf8)
             return out
         })
@@ -114,7 +115,9 @@ public final class AppState: ObservableObject {
     /// Files/People sections search through this store. Demo runs
     /// substring-over-fixtures (offline); live hits Graph via core.
     public let filePeople: FilePeopleSearchStore
-    public let shared = SharedFilesStore()
+    /// A11: the Shared bundle — demo gets the offline bundle (every
+    /// network fetcher fails closed), live the real one.
+    public let shared: SharedFilesStore
     /// Uploads + downloads (Files ▸ Downloads, Transfers popover; p3c).
     public let transfers: TransferStore
     public let feed = RealtimeFeed()
@@ -213,6 +216,23 @@ public final class AppState: ObservableObject {
     /// True between an account switch/add and its quiet reload landing
     /// (keeps the gate open across the `.unknown` repoint beat).
     @Published public var switchingAccount = false
+    /// d1-accounts (A4/A6): lightweight session token — the account
+    /// every personal cache is currently scoped to, plus a generation
+    /// bumped on every switch/launch scoping. Async work captures
+    /// (account, generation) and verifies before ALL publication or
+    /// persistence; personal-cache readers are rebuilt from the token
+    /// before they run. Deliberately device-wide preferences
+    /// (quietHours, focusSync, privacy, teamsFrame, density, snooze,
+    /// rules, loginItems) stay outside it.
+    private var accountSessionID: String = AccountProfile.defaultID
+    private var accountGeneration: UInt64 = 0
+    /// Scope token for history-index writes (A6): the account whose
+    /// offline index `localSearch` currently holds, with the session
+    /// generation. `conv.onHistory`/`onDelete` hops capture it at fire
+    /// time and drop the batch when a switch landed mid-hop.
+    private func historyScope() -> (String, UInt64) {
+        (searchIndexAccountID, accountGeneration)
+    }
     /// Screen-share owner, created on first A/V use (top10-menubar:
     /// no media objects at launch — the ScreenShareModel init notes
     /// into ColdStart, so the launch log proves zero).
@@ -291,6 +311,22 @@ public final class AppState: ObservableObject {
     private let openChatPoller = OpenChatPoller()
     private var openChatPollTimer: Timer?
     private var openChatFocusObserver: NSObjectProtocol?
+    /// A10: signed-in generation. Bumped on sign-out, shutdown and
+    /// account switch; delayed launch work (teams sync start, feed
+    /// wiring) only lands when it still matches, so a stale Task can
+    /// never start the feed after sign-out.
+    private var sessionGeneration: UInt64 = 0
+    /// A10: teardown runs once (shutdown is idempotent; sign-out
+    /// shares the stop helper without tripping this flag).
+    private var shutDown = false
+    /// A10: notification authorization is requested once per launch
+    /// and never delays realtime startup.
+    private var notifAuthRequested = false
+    /// A10: observer tokens by owning center, so teardown can remove
+    /// exactly what init registered (a discarded `_ =` token leaks).
+    private var centerTokens: [NSObjectProtocol] = []
+    private var workspaceTokens: [NSObjectProtocol] = []
+    private var distributedTokens: [NSObjectProtocol] = []
     private var started = false
     private var contentOpened = false
     /// LAUNCHPERF: paint-phase snapshots restore exactly once per launch.
@@ -312,10 +348,24 @@ public final class AppState: ObservableObject {
         let demoGate = DemoGate.launch(args: args)
         let demo = demoGate != nil
         // DEMOLEAK: earlier demo runs persisted fixtures into the real
-        // defaults; a live launch drops them before any store loads.
-        if !demo { DemoFixture.scrubLive(.standard) }
+        // defaults; a live launch migrates them (versioned, backed up,
+        // known keys + identity fields only) before any store loads.
+        if !demo { DemoFixture.migrateLiveFixtures(.standard) }
         let store: UserDefaults = demo ? MemoryDefaults() : .standard
         storageDefaults = store
+        // gap-g2: every AccountStore profile flip serializes through
+        // the gate (window flip-flop ops queue behind the same lock);
+        // the gate seeds from the restored store (the one truth).
+        // d1-accounts (A4): restored BEFORE any personal cache reads,
+        // so launch construction uses the active account's namespaces
+        // (cold-launch-into-B paints B, never legacy/default data).
+        accounts = AccountStore(defaults: store, profileSet: { [profileGate] id in
+            try profileGate.setActive(id) { try RustCore.profileSet($0) }
+        })
+        profileGate.seed(accounts.activeID ?? AccountProfile.defaultID)
+        // The verified-restore account for every per-account namespace
+        // below. Default keeps each legacy key (migration-safe).
+        let initialAccount = accounts.activeID ?? AccountProfile.defaultID
         transfers = TransferStore(defaults: store)
         if demo { RichMediaCache.memoryOnly = true }
         // Demo never posts through the system center (feed is off in
@@ -326,28 +376,33 @@ public final class AppState: ObservableObject {
             ? ScheduledSendStore(path: Self.demoTempPath("scheduled.json"))
             : ScheduledSendStore()
         canned = CannedResponsesStore(defaults: store)
-        activity = demoGate.map { ActivityStore.demo($0) } ?? ActivityStore(defaults: store)
+        activity = demoGate.map { ActivityStore.demo($0) }
+            ?? ActivityStore(defaults: store, key: ActivityStore.key(for: initialAccount))
         ghost = GhostStore(defaults: store)
         // C6 privacy (SET-10): standalone toggles, same suite store.
         privacy = PrivacyStore(defaults: store)
         teamsFrame = TeamsFrameStore(defaults: store)
         density = DensityStore(defaults: store)
-        history = CallHistoryStore(defaults: store)
+        history = CallHistoryStore(defaults: store, key: CallHistoryStore.key(for: initialAccount))
         rules = demo ? RulesStore(path: Self.demoTempPath("rules.json")) : RulesStore()
         // CHATSYNC3 R1: last-read meeting-chat settings survive a relaunch
         // (next to rules.json), so launch never flips meeting-chat mutes.
         if !demo { MeetingChatSettingsCache.shared.persist(to: MeetingChatSettingsCache.defaultPath) }
-        meetingChat = demo ? MeetingChatStore.memoryOnly() : MeetingChatStore()
+        meetingChat = demo
+            ? MeetingChatStore.memoryOnly()
+            : MeetingChatStore(
+                load: { MeetingChatStore.fileLoad(threadID: $0, for: initialAccount) },
+                save: { MeetingChatStore.fileSave(threadID: $0, messages: $1, for: initialAccount) },
+                delete: { MeetingChatStore.fileDelete(threadID: $0, for: initialAccount) })
         meetingPopouts = demo
             ? MeetingPopOutStore(makeChat: { MeetingChatStore.memoryOnly() })
-            : MeetingPopOutStore()
-        // gap-g2: every AccountStore profile flip serializes through
-        // the gate (window flip-flop ops queue behind the same lock);
-        // the gate seeds from the restored store (the one truth).
-        accounts = AccountStore(defaults: store, profileSet: { [profileGate] id in
-            try profileGate.setActive(id) { try RustCore.profileSet($0) }
-        })
-        profileGate.seed(accounts.activeID ?? AccountProfile.defaultID)
+            : MeetingPopOutStore(
+                makeChat: {
+                    MeetingChatStore(
+                        load: { MeetingChatStore.fileLoad(threadID: $0, for: initialAccount) },
+                        save: { MeetingChatStore.fileSave(threadID: $0, messages: $1, for: initialAccount) },
+                        delete: { MeetingChatStore.fileDelete(threadID: $0, for: initialAccount) })
+                })
         // e2-attention: attention stores. `let`s without defaults must
         // land before any self use.
         quietHours = QuietHoursStore(defaults: store)
@@ -362,6 +417,12 @@ public final class AppState: ObservableObject {
         // (receipt sends, manual presence sets, scheduled sets).
         receipts.privacy = privacy
         presence.privacy = privacy
+        // S3: every automatic sender enforces the standalone toggles
+        // at its last write (view-driven receipts + retries, scheduled
+        // and truth-driven presence sets).
+        readSync.privacy = privacy
+        presenceSchedule.privacy = privacy
+        presenceTruth.privacy = privacy
         receipts.ghost = ghost
         readSync.ghost = ghost
         presence.ghost = ghost
@@ -381,14 +442,18 @@ public final class AppState: ObservableObject {
         }
         isDemo = demo
         // Demo never reads or writes the real saves or recents.
-        savedMessages = isDemo ? SavedMessageStore(defaults: nil) : SavedMessageStore()
+        savedMessages = isDemo
+            ? SavedMessageStore(defaults: nil)
+            : SavedMessageStore(key: SavedMessages.key(for: initialAccount))
         searchRecents = isDemo ? SearchRecentsStore(defaults: nil) : SearchRecentsStore()
         call = CallStore(demo: isDemo)
         chatRoster = ChatRosterStore(demo: isDemo)
         phone = PhoneStore(demo: isDemo)
         actionItems = ActionItemsStore()
         // §84: real mode reads Teams' own pins; demo keeps its seeds.
-        pinnedMessages = PinnedMessageStore(defaults: store, server: isDemo ? nil : LivePinnedServer())
+        pinnedMessages = PinnedMessageStore(
+            defaults: store, key: PinnedMessages.key(for: initialAccount),
+            server: isDemo ? nil : LivePinnedServer())
         if isDemo {
             // Demo builds: memory key store always, never the real
             // keychain (re-signed demo builds must not prompt); memory
@@ -400,7 +465,7 @@ public final class AppState: ObservableObject {
                 transport: canned, cliTransport: canned, onDeviceTransport: canned,
                 defaults: store, keyStore: CatchUpMemoryKeyStore())
             catchUp = cu
-            let fb = CatchUpFeedbackStore(defaults: store)
+            let fb = CatchUpFeedbackStore(defaults: store, key: CatchUpFeedbackStore.key(for: initialAccount))
             catchUpFeedback = fb
             catchUpDigest = CatchUpDigestStore(transport: canned, mode: { [weak cu] in cu?.mode ?? .off },
                                                defaults: store, feedback: fb)
@@ -408,7 +473,7 @@ public final class AppState: ObservableObject {
             demoCatchUpTransport = nil
             let cu = CatchUpStore()
             catchUp = cu
-            let fb = CatchUpFeedbackStore(defaults: store)
+            let fb = CatchUpFeedbackStore(defaults: store, key: CatchUpFeedbackStore.key(for: initialAccount))
             catchUpFeedback = fb
             catchUpDigest = CatchUpDigestStore(transport: OnDeviceCatchUpTransport(), mode: { [weak cu] in cu?.mode ?? .off },
                                                defaults: store, feedback: fb)
@@ -428,7 +493,9 @@ public final class AppState: ObservableObject {
         } else {
             autoSay = nil
         }
-        let initialBlocked = isDemo ? BlockedStore(defaults: nil) : BlockedStore()
+        let initialBlocked = isDemo
+            ? BlockedStore(defaults: nil)
+            : BlockedStore(key: BlockedStore.key(for: initialAccount))
         blocked = initialBlocked
         messageSearch = isDemo
             ? MessageSearchStore(searcher: { query, _, _ in
@@ -462,7 +529,7 @@ public final class AppState: ObservableObject {
             ? ContactsStore(peopleSearcher: { query, _ in
                 DemoData.peopleSearchResponse(for: query)
             }, defaults: store)
-            : ContactsStore()
+            : ContactsStore(pinKey: ContactsStore.pinKey(for: initialAccount))
         contacts.presence = presence
         if isDemo {
             contactCards = ContactStore.demo()
@@ -480,6 +547,9 @@ public final class AppState: ObservableObject {
         }
         let folderStore = FolderStore(defaults: store)
         var seedHistoryDemo = false
+        // A11: the Shared files bundle is chosen with the mode —
+        // demo instances carry only failing-closed offline fetchers.
+        shared = isDemo ? SharedFilesStore.demo() : SharedFilesStore()
         if isDemo {
             let seed = DemoData.chatsResponse()
             chats = ChatListViewModel(
@@ -496,6 +566,21 @@ public final class AppState: ObservableObject {
                     let channel = TeamChannel(channelId: "demo-channel-\(name)", name: name)
                     teamsLedger.addChannel(channel, teamID: teamID)
                     return ChannelCreateResponse(ok: true, channel: channel)
+                },
+                // A11: the demo bundle is complete — typed creates and
+                // archive/unarchive stay in the ledger (never live Rust).
+                typedCreator: { teamID, name, _, membershipType in
+                    let channel = TeamChannel(
+                        channelId: "demo-channel-\(name)", name: name,
+                        membershipType: membershipType)
+                    teamsLedger.addChannel(channel, teamID: teamID)
+                    return ChannelCreateResponse(ok: true, channel: channel)
+                },
+                channelArchiver: {
+                    teamsLedger.setChannelArchived($1, archived: true)
+                },
+                channelUnarchiver: {
+                    teamsLedger.setChannelArchived($1, archived: false)
                 },
                 joiner: { try DemoTeams.join($0, ledger: teamsLedger) },
                 teamCreator: { name, _ in DemoTeams.create(name, ledger: teamsLedger) },
@@ -557,11 +642,11 @@ public final class AppState: ObservableObject {
                 listFetcher: { TranscriptsDemo.response() },
                 searchFetcher: { TranscriptsDemo.searchResponse(for: $0) },
                 downloadFetcher: { _, _, dest in
-                    // Demo writes only under the temp dir: Save (dest in
-                    // ~/Downloads) lands in temp too, never the real folder.
-                    let tmp = FileManager.default.temporaryDirectory.path
-                    let out = dest.hasPrefix(tmp) ? dest
-                        : (tmp as NSString).appendingPathComponent((dest as NSString).lastPathComponent)
+                    // D13: demo fabrications land in an owned temp dir
+                    // built from the sanitized leaf only — Save (dest in
+                    // ~/Downloads) lands in temp too, never the real
+                    // folder, and never via a string-prefix check.
+                    let out = SaveDestinations.demoDestination(label: "BetterTeamsDemo", for: dest)
                     try TranscriptsDemo.sampleVTT.write(
                         toFile: out, atomically: true, encoding: .utf8)
                     return out
@@ -602,9 +687,21 @@ public final class AppState: ObservableObject {
             for c in DemoData.chats {
                 localSearch.index(chatID: c.id, messages: DemoData.messages(for: c.id))
             }
+            // A11: demo reacts land in the in-memory demo defaults —
+            // never the default account's real recents.
+            conv.recentsRecorder = { [store] emoji in
+                ReactionRecents.record(emoji, defaults: store, accountID: "demo")
+            }
             seedHistoryDemo = true // applied after init (two-phase)
         } else {
-            chats = ChatListViewModel(blocked: initialBlocked)
+            // Inline (not via makeChats: self methods are unavailable
+            // until every stored property is initialized).
+            chats = ChatListViewModel(
+                pins: UserPinStore(
+                    defaults: storageDefaults,
+                    key: UserPinStore.key(for: initialAccount)),
+                blocked: initialBlocked,
+                folders: FolderStore(accountID: initialAccount))
             teams = TeamsViewModel()
             reminders = RemindersViewModel()
             planner = PlannerViewModel(membersFetcher: { try RustCore.teamMembers(teamID: $0) })
@@ -753,7 +850,7 @@ public final class AppState: ObservableObject {
         // om-notif: banner click opens the chat; inline reply sends.
         // gap-g1: background banners carry their owning account — open
         // switches to it first, reply sends on it (never the active one).
-        _ = NotificationCenter.default.addObserver(
+        centerTokens.append(NotificationCenter.default.addObserver(
             forName: .omNotifOpenChat, object: nil, queue: nil
         ) { [weak self] note in
             guard let id = note.userInfo?["chatID"] as? String else { return }
@@ -761,8 +858,8 @@ public final class AppState: ObservableObject {
             Task { @MainActor [weak self] in
                 self?.openFromNotification(chatID: id, accountID: acct)
             }
-        }
-        _ = NotificationCenter.default.addObserver(
+        })
+        centerTokens.append(NotificationCenter.default.addObserver(
             forName: .omNotifReply, object: nil, queue: nil
         ) { [weak self] note in
             guard let id = note.userInfo?["chatID"] as? String,
@@ -772,13 +869,14 @@ public final class AppState: ObservableObject {
             Task { @MainActor [weak self] in
                 self?.sendFromNotification(chatID: id, text: text, accountID: acct)
             }
-        }
+        })
         // gap-g3: call-banner actions (Accept/Decline/click). Decline is
         // end() — CallStore counts an ended incoming ring as a decline.
-        // a9: every action carries its call id and acts only on the
-        // live slot it names; a stale banner is rejected with a loud
-        // note, never acted on the current slot.
-        _ = NotificationCenter.default.addObserver(
+        // a9 (review-acc3): every action carries its call id and acts
+        // only on the live slot it names; a stale banner is rejected
+        // with a loud note, never acted on the current slot. Stored
+        // (A10) so teardown removes them.
+        centerTokens.append(NotificationCenter.default.addObserver(
             forName: .omNotifAcceptCall, object: nil, queue: nil
         ) { [weak self] note in
             let id = note.userInfo?["callID"] as? String ?? ""
@@ -790,8 +888,8 @@ public final class AppState: ObservableObject {
                         body: "That call already ended.")
                 }
             }
-        }
-        _ = NotificationCenter.default.addObserver(
+        })
+        centerTokens.append(NotificationCenter.default.addObserver(
             forName: .omNotifAcceptCallVideo, object: nil, queue: nil
         ) { [weak self] note in
             let id = note.userInfo?["callID"] as? String ?? ""
@@ -803,8 +901,8 @@ public final class AppState: ObservableObject {
                         body: "That call already ended.")
                 }
             }
-        }
-        _ = NotificationCenter.default.addObserver(
+        })
+        centerTokens.append(NotificationCenter.default.addObserver(
             forName: .omNotifDeclineCall, object: nil, queue: nil
         ) { [weak self] note in
             let id = note.userInfo?["callID"] as? String ?? ""
@@ -816,34 +914,34 @@ public final class AppState: ObservableObject {
                         body: "That call already ended.")
                 }
             }
-        }
-        _ = NotificationCenter.default.addObserver(
+        })
+        centerTokens.append(NotificationCenter.default.addObserver(
             forName: .omNotifShowCall, object: nil, queue: nil
         ) { _ in
             Task { @MainActor in NSApp.activate(ignoringOtherApps: true) }
-        }
+        })
         // top10-presence: screen lock/sleep feed activity truth (Away
         // while locked is legitimate — and now labeled as such).
-        _ = NSWorkspace.shared.notificationCenter.addObserver(
+        workspaceTokens.append(NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.willSleepNotification, object: nil, queue: nil
         ) { [weak self] _ in
             Task { @MainActor [weak self] in self?.presenceTruth.noteSleep() }
-        }
-        _ = NSWorkspace.shared.notificationCenter.addObserver(
+        })
+        workspaceTokens.append(NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: nil
         ) { [weak self] _ in
             Task { @MainActor [weak self] in self?.presenceTruth.noteWake() }
-        }
-        _ = DistributedNotificationCenter.default().addObserver(
+        })
+        distributedTokens.append(DistributedNotificationCenter.default().addObserver(
             forName: NSNotification.Name("com.apple.screenIsLocked"), object: nil, queue: nil
         ) { [weak self] _ in
             Task { @MainActor [weak self] in self?.presenceTruth.noteScreenLock() }
-        }
-        _ = DistributedNotificationCenter.default().addObserver(
+        })
+        distributedTokens.append(DistributedNotificationCenter.default().addObserver(
             forName: NSNotification.Name("com.apple.screenIsUnlocked"), object: nil, queue: nil
         ) { [weak self] _ in
             Task { @MainActor [weak self] in self?.presenceTruth.noteScreenUnlock() }
-        }
+        })
         // d1-accounts: ordered switch stages (drain → flip → reset →
         // resume). Demo never switches (single canned identity).
         accounts.hooks = AccountSwitchHooks(
@@ -879,8 +977,17 @@ public final class AppState: ObservableObject {
                 // set (snapshot + roll-up stash dropped with it).
                 self?.bgPoller.drop(accountID: record.id)
                 self?.bgRollup.drop(accountID: record.id)
+                // S2: the removed account's sessions go too (cached
+                // photo token, photo disk folder, webview cookies).
+                // (Window-graph drop lives in the flush block above.)
+                GraphPhotoFetcher.invalidate(profile: record.id)
+                _ = ProfilePhotoStore.removeCache(profile: record.id)
+                self?.teamsFrame.forgetAccount(record.id)
             },
             emptied: { [weak self] in
+                // S2: signed out of every account — no session survives.
+                GraphPhotoFetcher.invalidateAll()
+                self?.teamsFrame.resetForAccount(nil)
                 Task { @MainActor [weak self] in
                     await self?.auth.refreshStatus()
                 }
@@ -1157,16 +1264,24 @@ public final class AppState: ObservableObject {
     /// batches + confirmed deletes flow into `localSearch`. The
     /// closures hop to MainActor (ConversationStore is unisolated).
     private func wireSearchIndex() {
+        // A6: each callback captures the index scope (account+generation)
+        // at fire time — conv's own generation check already passed, so
+        // the scope is current now — and drops the batch when a switch
+        // lands during the MainActor hop (A's history must never index
+        // into B's offline index or digest).
         conv.onHistory = { [weak self] chatID, msgs in
+            let scope = self?.historyScope()
             Task { @MainActor [weak self] in
-                self?.indexHistory(chatID: chatID, messages: msgs)
-                guard let self else { return }
+                guard let self, let scope, scope == self.historyScope() else { return }
+                self.indexHistory(chatID: chatID, messages: msgs)
                 self.catchUpDigest.ingest(chatID: chatID, chatName: self.displayName(for: chatID), messages: msgs)
             }
         }
         conv.onDelete = { [weak self] chatID, id in
+            let scope = self?.historyScope()
             Task { @MainActor [weak self] in
-                self?.dropIndexed(chatID: chatID, messageID: id)
+                guard let self, let scope, scope == self.historyScope() else { return }
+                self.dropIndexed(chatID: chatID, messageID: id)
             }
         }
         // §106: settled own sends + polled arrivals keep the chat row's
@@ -1224,7 +1339,10 @@ public final class AppState: ObservableObject {
         if openChatID != nil { conv.refresh(limit: 20, quiet: true) }
         // Popped-out chats are open chats too: same quiet, diffed poll;
         // their arrivals keep the chat list row current.
-        for store in popouts.stores.values where !store.loading && !store.refreshing {
+        // A5: visible windows only — a closed (cached, unpopped) window
+        // belongs to no screen and may belong to another account; polling
+        // it would issue reads and persist into the wrong account.
+        for store in popouts.visibleStores() where !store.loading && !store.refreshing {
             if store.onNewRows == nil {
                 store.onNewRows = { [weak self] chatID, rows in
                     Task { @MainActor [weak self] in self?.noteOpenChatRows(chatID: chatID, rows: rows) }
@@ -1278,10 +1396,16 @@ public final class AppState: ObservableObject {
     private func loadCatchUpTags() {
         guard !isDemo, !catchUpTagsLoading, !catchUpTagsLoaded,
               let userID = CatchUpTags.userID(fromMRI: resolvedOwnerMRI) else { return }
+        // A6: a pre-switch tag read landing post-switch must not publish
+        // the old account's tags (or clear the new account's) — verify
+        // the session before touching any of it.
+        let account = accountSessionID
+        let gen = accountGeneration
         catchUpTagsLoading = true
         Task { [weak self] in
             let result = await Task.blocking(priority: .utility) { CatchUpTags.load(userID: userID) }.value
-            guard let self else { return }
+            guard let self, self.accountSessionID == account,
+                  self.accountGeneration == gen else { return }
             switch result {
             case .success(let names):
                 self.catchUpTagNames = names
@@ -1305,6 +1429,10 @@ public final class AppState: ObservableObject {
     /// pages (never a read receipt), at most 4 pages of 50, stopping
     /// once a page reaches back past `since`. Utility priority.
     private func catchUpBackfill(chatID: String, since: Date) async -> [ChatMessage] {
+        // A6: a pre-switch backfill landing post-switch must not feed
+        // the new account's digest with the old account's history.
+        let account = accountSessionID
+        let gen = accountGeneration
         let runner = conv.coreRunner
         let acct = conv.accountID
         let pages = await Task.blocking(priority: .utility) { () -> [ChatMessage] in
@@ -1331,6 +1459,7 @@ public final class AppState: ObservableObject {
             }
             return out
         }.value
+        guard account == accountSessionID, gen == accountGeneration else { return [] }
         return ConversationStore.stampOwnership(pages, ownName: conv.ownDisplayName)
     }
 
@@ -1378,6 +1507,10 @@ public final class AppState: ObservableObject {
     /// namespaces; default keeps the legacy keys).
     private func makeChats(accountID: String, blocked: BlockedStore) -> ChatListViewModel {
         ChatListViewModel(
+            pins: isDemo
+                ? UserPinStore(defaults: storageDefaults)
+                : UserPinStore(
+                    defaults: storageDefaults, key: UserPinStore.key(for: accountID)),
             blocked: blocked,
             folders: FolderStore(accountID: accountID))
     }
@@ -1395,9 +1528,17 @@ public final class AppState: ObservableObject {
     /// identity-bound row. Sync; actor-cache resets kick Tasks.
     private func resetStoresForAccount(_ record: AccountRecord) {
         let id = record.id
+        // d1-accounts (A4/A6): pin the session token first, so every
+        // in-flight read started under the old account fails its
+        // capture-and-verify check before it can publish or persist.
+        accountSessionID = id
+        accountGeneration += 1
+        // A10: the old account's delayed launch work (teams sync,
+        // feed wiring) must not land on the new account.
+        sessionGeneration &+= 1
         openChatID = nil
         ownerMRI = nil
-        conv.resetForAccount(displayName: record.displayName)
+        conv.resetForAccount(displayName: record.displayName, userID: record.userID)
         chats.resetForAccount()
         let freshBlocked = isDemo
             ? BlockedStore(defaults: nil)
@@ -1414,12 +1555,49 @@ public final class AppState: ObservableObject {
         history = CallHistoryStore(defaults: storageDefaults, key: CallHistoryStore.key(for: id))
         wireHistory()
         meetingChat = makeMeetingChat(accountID: id)
+        // A4: activity/badge state is per-account (adoptFeed merges must
+        // never cross accounts); notes/file-search/contacts/shared rows
+        // are dropped so the new account never paints the old one's.
+        activity.resetForAccount(key: ActivityStore.key(for: id))
+        notes.resetForAccount(accountID: id)
+        filePeople.clear()
+        contacts.resetForAccount(pinKey: ContactsStore.pinKey(for: id))
+        shared.resetForAccount()
+        messageSearch.clear() // gap-g6g7: stale hits never cross accounts
+        copilot.newChat() // A4: the Copilot thread belongs to one account
+        catchUp.reset() // A4: summary session state is per-account
+        catchUpDigest.resetForAccount() // A4: threads/entries are per-account
+        catchUpFeedback.resetForAccount( // A4: dismissals reference chats
+            key: CatchUpFeedbackStore.key(for: id))
+        catchUpTagsLoading = false // A6: stale tag reads must not publish
+        catchUpTagsLoaded = false
+        catchUpTagNames = []
         switchSearchIndex(to: id) // gap-g6g7: per-account offline index
         if !isDemo { conv.historyCache = .disk(for: id) } // histload
-        popouts.historyCache = conv.historyCache
+        // A5: close pop-outs, flush each store to the OUTGOING cache,
+        // then repoint at the new account (never repoint populated
+        // stores); meeting/file registries are keyed without accounts,
+        // so they are dropped and rebuilt under the new owner.
+        popouts.resetForAccount(accountID: id, historyCache: conv.historyCache)
+        meetingPopouts.repoint(
+            makeChat: {
+                MeetingChatStore(
+                    load: { MeetingChatStore.fileLoad(threadID: $0, for: id) },
+                    save: { MeetingChatStore.fileSave(threadID: $0, messages: $1, for: id) },
+                    delete: { MeetingChatStore.fileDelete(threadID: $0, for: id) })
+            },
+            makeRoster: { MeetingRosterStore() })
+        meetingPopouts.resetForAccount(accountID: id)
+        filePopouts.resetForAccount(accountID: id)
+        // A6: pin every snapshotted VM to the new account BEFORE the
+        // cache instances are swapped below — stale flights captured
+        // the old (account, generation, cache) and must drop.
+        recordings.resetForAccount(accountID: id)
+        transcripts.resetForAccount(accountID: id)
+        teams.resetForAccount(accountID: id)
+        planner.resetForAccount(accountID: id)
+        shifts.resetForAccount(accountID: id)
         if !isDemo { attachSectionCache(accountID: id) } // NOLOAD
-        messageSearch.clear() // gap-g6g7: stale hits never cross accounts
-        teams.resetForAccount()
         chats.restoreSnapshot() // new account's last-good chat list
         teams.restoreSnapshot() // NOLOAD: new account's last-good list
         presence.clear()
@@ -1434,6 +1612,12 @@ public final class AppState: ObservableObject {
         mentions.markAllRead()
         receipts.clear()
         ghost.clear() // f1-ghost: counters clear, toggles persist
+        // S2: identity-bound sessions re-point at the new account (photo
+        // token cache cleared, photo disk folder re-pointed, frame store
+        // rebound to the account's own website data).
+        GraphPhotoFetcher.invalidateAll()
+        photos.resetForAccount(profile: id)
+        teamsFrame.resetForAccount(id)
         Task {
             await RichMediaCache.shared.resetForAccount(id)
             await LinkPreviewCache.shared.resetForAccount()
@@ -1518,6 +1702,12 @@ public final class AppState: ObservableObject {
     /// background tab refreshes, then realtime resumes on the new
     /// profile (feed.start drains stale backlog silently).
     private func quietRefreshAfterSwitch() {
+        // A6: the post-switch task captures the session it was started
+        // for — a second switch (or sign-out) mid-reload must not start
+        // the feed for a stale account, and every refresh below is
+        // already VM-scoped (each VM drops superseded work itself).
+        let account = accountSessionID
+        let gen = accountGeneration
         Task {
             await chats.loadQuietly()
             await teams.loadQuietly()
@@ -1538,6 +1728,7 @@ public final class AppState: ObservableObject {
                 shifts.refresh()
             }
             if !isDemo {
+                guard account == accountSessionID, gen == accountGeneration else { return }
                 feed.start()
             }
             refreshFeedStatus()
@@ -1566,6 +1757,18 @@ public final class AppState: ObservableObject {
             await auth.refreshStatus()
             signedIn = auth.isSignedIn
             accounts.refreshAll()
+            // A4: cold-launch directly into a nondefault account must
+            // run the same store-rebuild path as a switch. Init already
+            // constructed every per-account namespace from the restored
+            // active ID, but only the rebuild pins the session token,
+            // drops any legacy-keyed rows, and scopes the registries —
+            // without it the first paint reads the previous install's
+            // stores, not just the post-refresh screen.
+            if let active = accounts.activeID,
+               let record = accounts.accounts.first(where: { $0.id == active })
+            {
+                resetStoresForAccount(record)
+            }
         }
         await openContentIfAllowed()
         // top10-menubar: launch timeline close + media-deferral proof.
@@ -1594,6 +1797,10 @@ public final class AppState: ObservableObject {
     private func openContentIfAllowed() async {
         guard !contentOpened, isDemo || auth.state.allowsContent else { return }
         contentOpened = true
+        // A10: stale-session token. Every delayed continuation below
+        // re-checks it, so a sign-out/shutdown/switch that lands
+        // mid-launch parks the feed and sync instead of starting them.
+        let gen = sessionGeneration
         let launchStart = DispatchTime.now().uptimeNanoseconds
         // NOLOAD: section loads run concurrently — none waits on
         // another. Critical first (paint from cache, then chats
@@ -1605,8 +1812,11 @@ public final class AppState: ObservableObject {
             guard let self else { return }
             await self.teams.load()
             Log.content("teams", ms: Log.ms(since: launchStart), cached: false)
-            self.teamsSync.start()
-            Task { await self.teams.refreshOwnership() }
+            if !self.isDemo {
+                guard gen == self.sessionGeneration, self.signedIn == true else { return }
+                self.teamsSync.start()
+                Task { await self.teams.refreshOwnership() }
+            }
             // CHANNELMODBADGE (demo only): backfill moderation through
             // the existing read path so channel rows render the badge
             // from the demo fixtures (Shipping moderated, the rest not).
@@ -1683,14 +1893,12 @@ public final class AppState: ObservableObject {
         // after the open above so launch catch-up delivers into the
         // open chat (own-bubble) instead of racing it.
         refreshFeedStatus()
-        stateTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in self?.tick() }
-        }
+        startStateTimer()
         // LAUNCHPERF: revalidation + live wiring run behind the usable
         // mark (content.open fired in the paint phase above), never
         // ahead of it.
         Task { @MainActor [weak self] in
-            await self?.revalidateContent(launchStart: launchStart, refreshList: painted)
+            await self?.revalidateContent(launchStart: launchStart, refreshList: painted, gen: gen)
         }
     }
 
@@ -1743,7 +1951,10 @@ public final class AppState: ObservableObject {
     /// server-side falls back to the fresh first chat), then wires the
     /// live subsystems (presence, notifs, feed, background polls) that the
     /// mark must never wait on.
-    private func revalidateContent(launchStart: UInt64, refreshList: Bool) async {
+    /// A10: `gen` is the session captured when this pass was
+    /// scheduled — a sign-out/shutdown/switch since then parks the
+    /// live wiring below instead of starting the feed post-sign-out.
+    private func revalidateContent(launchStart: UInt64, refreshList: Bool, gen: UInt64) async {
         if refreshList {
             await chats.load()
             Log.content("chats", ms: Log.ms(since: launchStart), cached: false)
@@ -1751,6 +1962,7 @@ public final class AppState: ObservableObject {
                 _ = paintCachedContent()
             }
         }
+        guard gen == sessionGeneration, signedIn == true else { return }
         if !isDemo {
             startLivePresence() // own + people + 1:1 dots (unified presence)
             presence.refreshOwnSoon() // own dot; non-critical on failure
@@ -1782,8 +1994,11 @@ public final class AppState: ObservableObject {
             // Single shared response delegate (routes both banner
             // families; installed after Notifier.setup so it wins).
             notifs.attach()
-            await notifs.requestAuthorization()
+            // A10: the feed starts first; authorization is once per
+            // launch and never blocks realtime on the permission
+            // dialog.
             feed.start()
+            requestNotifAuthOnce()
             // gap-g1: background sweep over inactive accounts (first
             // sweep seeds silently — no launch banner storm).
             startBackgroundPoll()
@@ -1869,13 +2084,75 @@ public final class AppState: ObservableObject {
         }
     }
 
-    public func shutdown() {
-        searchIndexRebuild.cancel()
+    /// A10: stop every launch-machine loop (timers, sync, presence
+    /// polling) and flush dirty index data to the account that owns
+    /// it. Shared by shutdown and sign-out; safe to call twice.
+    private func stopLaunchMachinery() {
+        sessionGeneration &+= 1
         stateTimer?.invalidate()
         stateTimer = nil
         bgTimer?.invalidate()
         bgTimer = nil
+        openChatPollTimer?.invalidate()
+        openChatPollTimer = nil
+        if let focus = openChatFocusObserver {
+            NotificationCenter.default.removeObserver(focus)
+            openChatFocusObserver = nil
+        }
+        teamsSync.stop()
+        presence.stopPolling()
+        searchIndexRebuild.cancel()
+        searchIndexSaveTask?.cancel()
+        searchIndexSaveTask = nil
+        // Flush the dirty index to the account that wrote it (a pending
+        // debounced save belongs to searchIndexAccountID, never to
+        // whatever account loads next).
+        if !isDemo {
+            try? localSearch.saveDefault(for: searchIndexAccountID)
+        }
         feed.stop()
+    }
+
+    /// A10: request notification authorization once per launch
+    /// (fire-and-forget, so realtime startup never waits on the
+    /// permission dialog).
+    private func requestNotifAuthOnce() {
+        guard !notifAuthRequested else { return }
+        notifAuthRequested = true
+        Task { _ = await Notifier.shared.requestAuthorization() }
+    }
+
+    /// A10: the 2s sweep tick, started once (launch or re-sign-in).
+    private func startStateTimer() {
+        guard stateTimer == nil else { return }
+        stateTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.tick() }
+        }
+    }
+
+    /// A10: remove every observer registered in init, by owning
+    /// center. Idempotent.
+    private func removeLaunchObservers() {
+        for token in centerTokens {
+            NotificationCenter.default.removeObserver(token)
+        }
+        centerTokens = []
+        for token in workspaceTokens {
+            NSWorkspace.shared.notificationCenter.removeObserver(token)
+        }
+        workspaceTokens = []
+        let distributed = DistributedNotificationCenter.default()
+        for token in distributedTokens {
+            distributed.removeObserver(token)
+        }
+        distributedTokens = []
+    }
+
+    public func shutdown() {
+        guard !shutDown else { return }
+        shutDown = true
+        stopLaunchMachinery()
+        removeLaunchObservers()
     }
 
     /// Sidebar selection changed (nil = cleared).
@@ -1971,7 +2248,7 @@ public final class AppState: ObservableObject {
             conv.seek(messageID: hit.messageID)
             return
         }
-        pendingSeekMessageID = hit.messageID
+        pendingSeek = (hit.chatID, hit.messageID)
         jump(chatID: hit.chatID, chatName: displayName(for: hit.chatID))
     }
 
@@ -2104,9 +2381,11 @@ public final class AppState: ObservableObject {
     }
 
     /// Open (once) a meeting pop-out's backing stores: demo seeds the
-    /// canned thread + roster, live opens thread keys through core
-    /// (calendar-id keys adopt their thread on first sight). Cached
-    /// per key for the session — re-pop restores with no reload.
+    /// canned thread + roster, live opens thread keys through core.
+    /// D15: a calendar-id key resolves through the calendar row's own
+    /// join link (`chatThreadID`) — verified metadata, never event
+    /// arrival. Without a resolvable thread the window stays unbound.
+    /// Cached per key for the session — re-pop restores with no reload.
     public func openMeetingPopout(key: String) {
         let chat = meetingPopouts.chatStore(for: key)
         let roster = meetingPopouts.rosterStore(for: key)
@@ -2115,6 +2394,11 @@ public final class AppState: ObservableObject {
             // fan-out; harmless when core's meeting id differs — the
             // key match still routes).
             roster.adopt([], meetingID: key)
+        }
+        if !isDemo, !MeetingSignal.isMeetingThread(key),
+           let row = meetings.meetings.first(where: { $0.meetingId == key }),
+           let thread = row.chatThreadID {
+            meetingPopouts.bind(key: key, threadID: thread)
         }
         guard chat.threadID == nil else { return }
         if isDemo {
@@ -2128,8 +2412,6 @@ public final class AppState: ObservableObject {
         } else if MeetingSignal.isMeetingThread(key) {
             chat.open(threadID: key, chatName: meetingPopoutName(for: key))
         }
-        // Live calendar-id keys stay unclaimed until the first live
-        // meeting-thread event adopts them (registry fan-out).
     }
 
     // MARK: - File pop-outs (gap-g8)
@@ -2291,10 +2573,12 @@ public final class AppState: ObservableObject {
         handleResync()
     }
 
-    /// Armed message seek (om-ja-search): `jumpToMessage` sets it, `open`
-    /// consumes it (even on the guard exits, so a refused open never
-    /// leaks a stale seek into the next open).
-    private var pendingSeekMessageID: String?
+    /// Armed message seek (om-ja-search): `jumpToMessage` sets it with
+    /// its target chat, `open` consumes it only when opening that chat —
+    /// a pending seek never leaks into an unrelated selection. Scoped
+    /// seeks survive refused opens (demo/blocked guards) until their own
+    /// chat opens or a new jump supersedes them.
+    private var pendingSeek: (chatID: String, messageID: String)?
 
     /// File-hit pick (om-jb-filesearch): open the SharePoint page in
     /// the default browser (https only; hits without a URL no-op).
@@ -2502,14 +2786,21 @@ public final class AppState: ObservableObject {
     }
 
     private func open(chatID id: String, chatName: String?) {
-        let seek = pendingSeekMessageID
-        pendingSeekMessageID = nil
         // Demo threads never load outside the demo flags (a stale
         // demo-react default 404d the installed build); demo
         // selections never reach shared defaults either.
         guard isDemo || !DemoData.isDemoID(id) else { return }
         // Blocked threads never open (jump/direct paths fail closed).
         guard !blocked.isBlocked(chatID: id) else { return }
+        // D6: consume the armed seek only when its target chat actually
+        // opens. A refused open leaves it armed (it still belongs to
+        // that chat); any other selection opens plainly. Scoping (not
+        // clearing) is what keeps a stale seek out of the next open.
+        let seek: String? = {
+            guard let p = pendingSeek, p.chatID == id else { return nil }
+            pendingSeek = nil
+            return p.messageID
+        }()
         openChatID = id
         // top10-menubar: join-ready = first chat open (one-shot).
         if !ColdStart.hasMarked("chat.first-open") {
@@ -3083,18 +3374,28 @@ public final class AppState: ObservableObject {
                 }
             }
         }
-        Task { _ = await Notifier.shared.requestAuthorization() }
+        // A10: once per launch (revalidateContent shares the flag).
+        requestNotifAuthOnce()
     }
 
     /// Learn the owner MRI (`8:orgid:{oid}`) from Graph /me for
     /// MRI-preferred own/mention matching. Off-main (first call may hit
     /// network); the display-name backup covers messages until it lands.
     private func resolveOwnerMRI() {
+        // A6: capture the session and publish only for it — a
+        // pre-switch whoami landing post-switch must not stamp the new
+        // account with the old account's owner MRI.
+        let account = accountSessionID
+        let gen = accountGeneration
         Task.blocking { [weak self] in
             guard let me = try? RustCore.whoami(), !me.id.isEmpty else { return }
             let mri = "8:orgid:\(me.id)"
             guard let strongSelf = self else { return }
-            await MainActor.run { strongSelf.ownerMRI = mri }
+            await MainActor.run {
+                guard strongSelf.accountSessionID == account,
+                      strongSelf.accountGeneration == gen else { return }
+                strongSelf.ownerMRI = mri
+            }
         }
     }
 
@@ -3340,6 +3641,13 @@ public final class AppState: ObservableObject {
     /// the call slot FFI re-read runs only with a call in progress
     /// (incoming rings arrive via realtime ingest, not this poll).
     private func runBackgroundSweeps(visible: Bool) {
+        // A10: sweeps are authenticated work — a signed-out (or shut
+        // down) session only mirrors presentation state, never
+        // delivers, polls presence, or touches the call slot.
+        guard signedIn == true, !shutDown else {
+            refreshPresentation()
+            return
+        }
         quietHours.refresh() // om-quiet-hours: sweep expired DND (2s tick)
         focusSync.refresh() // e2-attention: re-poll Focus (assign-on-change)
         // e2-attention: scheduled presence sets (transitions only;
@@ -3473,12 +3781,24 @@ public final class AppState: ObservableObject {
                     feed.start()
                     startLivePresence()
                     presence.refreshOwnSoon()
+                    // A10: re-arm the launch machine a sign-out parked
+                    // (each start is idempotent; teams sync rejoins).
+                    startOpenChatPoll()
+                    startBackgroundPoll()
+                    teamsSync.start()
                 }
+                startStateTimer()
             } else {
                 Task { await openContentIfAllowed() }
             }
             refreshFeedStatus()
         case .signedOut, .signingOut, .expired, .refreshFailed, .error:
+            // A10: park the whole launch machine (timers, sync,
+            // presence, pending index flush) BEFORE clearing state, and
+            // mirror presentation only — the old refreshFeedStatus call
+            // here re-armed sweeps (scheduled delivery, call refresh)
+            // after sign-out.
+            stopLaunchMachinery()
             signedIn = false
             if s == .signingOut {
                 // Explicit sign-out: this account's list snapshots go
@@ -3497,7 +3817,7 @@ public final class AppState: ObservableObject {
             mentions.markAllRead() // om-mention-alerts: flags + dock clear on sign-out
             receipts.clear() // om-receipts: positions clear on sign-out
             ghost.clear() // f1-ghost: counters clear, toggles persist
-            refreshFeedStatus()
+            refreshPresentation()
         default:
             break
         }

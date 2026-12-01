@@ -61,7 +61,21 @@ public final class FilePopOutStore: ObservableObject {
     /// Composite-key separator (ids never contain newlines).
     public nonisolated static let separator = "\n"
 
+    /// Owning account (d1-accounts, A5): cached snapshots were popped
+    /// under this account. Composite keys carry no account, so the
+    /// whole registry is dropped on switch instead of re-keyed.
+    public private(set) var owningAccountID: String?
+
     public init() {}
+
+    /// d1-accounts (A5): close every window and drop all cached
+    /// snapshots. Keys are `chatID + fileID` with no account — keeping
+    /// them would show A's files (and refresh them from B's list) in B.
+    public func resetForAccount(accountID: String) {
+        poppedKeys.removeAll()
+        entries.removeAll()
+        owningAccountID = accountID
+    }
 
     /// Composite key for a chat + file pair. Blank chat or file ids
     /// still key (callers fall back to the key as the title).

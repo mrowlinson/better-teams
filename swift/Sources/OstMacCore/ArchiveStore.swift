@@ -129,6 +129,9 @@ public enum ArchiveStore {
     }
 
     /// Canonical bytes for one message (sorted keys, no whitespace).
+    /// D9: the versioned snapshot form — host-side flags (`isOwn`,
+    /// `edited`, `deleted`) round-trip instead of decoding back false.
+    /// Legacy wire lines still import (see `load`).
     public static func canonicalJSON(_ message: ChatMessage) throws -> Data {
         try canonicalJSON(message, encoder: canonicalEncoder())
     }
@@ -137,7 +140,10 @@ public enum ArchiveStore {
     /// instead of allocating one per message.
     static func canonicalJSON(_ message: ChatMessage, encoder: JSONEncoder) throws -> Data {
         do {
-            return try encoder.encode(message)
+            // D9: the versioned snapshot form — host-side flags (`isOwn`,
+            // `edited`, `deleted`) round-trip instead of decoding back
+            // false. Legacy wire lines still import (see `load`).
+            return try encoder.encode(StoredChatMessage(message))
         } catch {
             throw ArchiveStoreError.io("encode message \(message.id): \(error)")
         }
@@ -375,8 +381,6 @@ public enum ArchiveStore {
         else {
             throw ArchiveStoreError.corrupt("frame count \(frameCount) exceeds file size \(fileSize)")
         }
-
-        let decoder = JSONDecoder()
         var carry = Data() // partial line spanning a frame boundary
         var bytesIn = 0
         var messageCount = 0
@@ -417,6 +421,7 @@ public enum ArchiveStore {
             }
             bytesIn += plain.count
             // Split lines, carrying a partial tail into the next frame.
+            // D9: snapshot lines first, legacy wire lines behind them.
             var start = plain.startIndex
             for idx in plain.indices where plain[idx] == 0x0A {
                 carry.append(contentsOf: plain[start ..< idx])
@@ -427,7 +432,9 @@ public enum ArchiveStore {
                     throw ArchiveStoreError.corrupt("message count exceeds limit")
                 }
                 do {
-                    try visit(decoder.decode(ChatMessage.self, from: carry))
+                    // D9: snapshot lines first, legacy wire lines behind
+                    // them; bounds above still gate every allocation.
+                    try visit(ChatSnapshot.decodeLine(carry))
                 } catch let e as ArchiveStoreError {
                     throw e
                 } catch {

@@ -189,7 +189,7 @@ public final class ActivityStore: ObservableObject {
     public static let maxItems = 200
 
     private let defaults: UserDefaults
-    private let key: String
+    private var key: String
     /// Last-seen reaction totals per message (`chatID\0messageID`).
     /// Baseline on first sight (no item); deltas on own messages emit.
     private var reactionTotals: [String: Int] = [:]
@@ -798,6 +798,21 @@ public final class ActivityStore: ObservableObject {
         guard merged != items else { return }
         items = merged
         save()
+    }
+
+    /// d1-accounts (A4): drop every identity-bound row and re-key to
+    /// the new account's namespace (default keeps the legacy key, so
+    /// same-account calls are a no-op and per-account merges keep rows).
+    /// Without this, `adoptFeed` merges across accounts: A's rows stay
+    /// on screen (and on disk) after switching to B.
+    public func resetForAccount(key newKey: String) {
+        guard newKey != key else { return }
+        key = newKey
+        items = []
+        reactionTotals = [:]
+        badgeSeen = []
+        items = Self.load(defaults: defaults, key: newKey)
+        badgeSeen = Set(defaults.stringArray(forKey: Self.badgeSeenKey(for: newKey)) ?? [])
     }
 
     // MARK: - Persistence

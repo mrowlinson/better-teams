@@ -123,9 +123,18 @@ struct ChatsPane: View {
             }
             Section {
                 // C6 privacy remainder (SET-10): standalone toggles —
-                // no ghost master needed.
-                Toggle("Send read receipts", isOn: $privacy.sendReadReceipts)
-                Toggle("Broadcast my presence", isOn: $privacy.broadcastPresence)
+                // no ghost master needed. S3: each toggle gates automatic
+                // signals only at the last write; the (i) notes state the
+                // explicit-action exceptions instead of silently applying
+                // them (TEXTWALL: no inline explanatory text in Settings).
+                Toggle(isOn: $privacy.sendReadReceipts) {
+                    InfoLabel(title: "Send read receipts", subject: "read receipts",
+                              text: "Off stops automatic read receipts. Mark as read still sends a receipt.")
+                }
+                Toggle(isOn: $privacy.broadcastPresence) {
+                    InfoLabel(title: "Broadcast my presence", subject: "presence broadcast",
+                              text: "Off stops every presence write, including scheduled sets and manual locks. A lock still records; its write goes out when re-enabled.")
+                }
             } header: {
                 Text("Privacy")
             }

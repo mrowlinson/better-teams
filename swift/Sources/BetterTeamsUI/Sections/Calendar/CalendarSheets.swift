@@ -572,7 +572,7 @@ struct DuplicateEventSheet: View {
 /// New webinar (CAL2-4): a draft Teams webinar (title, time, audience).
 /// Graph virtual events create it unpublished; publishing stays in
 /// Teams. After the draft lands the sheet offers configure (title /
-/// description / audience PATCH) and the registration list.
+/// description PATCH) and the registration list.
 struct NewWebinarSheet: View {
     @ObservedObject var week: CalendarWeekStore
     @State private var title = ""
@@ -598,7 +598,7 @@ struct NewWebinarSheet: View {
                            error: week.createError, perform: create) {
             if let id = createdID {
                 WebinarConfigureView(week: week, webinarID: id, title: $title,
-                                     description: $description, audience: $audience, savedNote: $savedNote)
+                                     description: $description, savedNote: $savedNote)
                 Divider()
                 WebinarRegistrationsView(week: week, webinarID: id)
             } else {
@@ -638,13 +638,13 @@ struct NewWebinarSheet: View {
     }
 }
 
-/// Configure a draft webinar (PATCH title / description / audience).
+/// Configure a draft webinar (PATCH title / description; audience is
+/// chosen at create time — the update endpoint does not list it).
 private struct WebinarConfigureView: View {
     @ObservedObject var week: CalendarWeekStore
     let webinarID: String
     @Binding var title: String
     @Binding var description: String
-    @Binding var audience: WebinarAudience
     @Binding var savedNote: Bool
 
     var body: some View {
@@ -652,11 +652,6 @@ private struct WebinarConfigureView: View {
             TextField("Title", text: $title)
             TextField("Description", text: $description, axis: .vertical)
                 .lineLimit(2 ... 4)
-            Picker("Audience", selection: $audience) {
-                ForEach(WebinarAudience.allCases, id: \.self) { a in
-                    Text(a.label).tag(a)
-                }
-            }
         }
         .formStyle(.columns)
         HStack {
@@ -679,8 +674,7 @@ private struct WebinarConfigureView: View {
         savedNote = false
         Task {
             let patch = WebinarPatch(title: trimmed(title),
-                                     description: trimmed(description).isEmpty ? nil : trimmed(description),
-                                     audience: audience)
+                                     description: trimmed(description).isEmpty ? nil : trimmed(description))
             if await week.saveWebinar(id: webinarID, patch: patch) { savedNote = true }
         }
     }

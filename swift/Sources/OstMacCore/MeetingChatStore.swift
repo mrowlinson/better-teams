@@ -1,5 +1,6 @@
 // MeetingChatStore.swift — P4 split: verbatim move from MeetingChat.swift.
 import Combine
+import CryptoKit
 import Foundation
 
 /// Meeting-thread chat: live panel during the call, persisted thread
@@ -70,6 +71,10 @@ public final class MeetingChatStore: ObservableObject {
         didLoad = false
         openGeneration += 1
         let gen = openGeneration
+        // D14: rows present before the history request are the old
+        // persisted snapshot — only ids arriving after this point count
+        // as live at merge time.
+        let baseline = Set(messages.map(\.id))
         Task {
             let own: String? = try? await Task.blocking {
                 try RustCore.whoami().display_name
@@ -81,8 +86,11 @@ public final class MeetingChatStore: ObservableObject {
                     try RustCore.messages(chatID: threadID, limit: limit)
                 }.value
                 guard gen == self.openGeneration else { return }
+                let keeping = self.messages
+                let arrived = Set(keeping.map(\.id)).subtracting(baseline)
                 self.messages = Self.merge(
-                    history: self.stamped(resp.messages), keeping: self.messages)
+                    history: self.stamped(resp.messages), keeping: keeping,
+                    liveIDs: arrived)
                 self.didLoad = true
                 self.loading = false
                 self.persist()
@@ -175,22 +183,50 @@ public final class MeetingChatStore: ObservableObject {
             let outcome = await Task.blocking {
                 SendPipeline.run(request, transport: transport)
             }.value
+            // D14: a completion landing after clear()/open() belongs to a
+            // dead thread — drop it (no resurrected rows, no wrong-thread
+            // error banner).
+            guard self.threadID == id else { return }
             switch outcome {
             case .sent(let serverID, let row, _):
-                var settled = row ?? ChatMessage(
-                    id: serverID ?? SendReconcile.settledID(for: cmid),
-                    sender: self.ownDisplayName ?? local.sender, timestamp: local.timestamp,
-                    content: local.content, isOwn: true, clientMessageID: cmid)
-                settled.isOwn = true
+                // Copy the local row (id + sender settled, fields kept),
+                // never a partial rebuild — same D9 rule as the main
+                // timeline's confirmSent.
+                var settled: ChatMessage
+                if var r = row {
+                    r.isOwn = true
+                    settled = r
+                } else {
+                    settled = ChatMessage(
+                        id: serverID ?? SendReconcile.settledID(for: cmid),
+                        sender: self.ownDisplayName ?? local.sender,
+                        timestamp: local.timestamp, content: local.content,
+                        isOwn: true, raw: local.raw, edited: local.edited,
+                        reactions: local.reactions, reply_to: local.reply_to,
+                        deleted: local.deleted, clientMessageID: cmid,
+                        importance: local.importance, subject: local.subject,
+                        mentionEntities: local.mentionEntities,
+                        loopCards: local.loopCards)
+                }
                 if settled.clientMessageID == nil { settled.clientMessageID = cmid }
                 let next = SendReconcile.replacing(localID, with: settled, in: self.messages)
                 if next != self.messages { self.messages = next; self.persist() }
             case .failed(let err):
                 // Verified not delivered: the panel has no Retry row, so
                 // the local row goes (it must never pass as sent) and the
-                // banner reports the failure.
+                // banner reports the failure. D14: persist the removal —
+                // without it the dead row reappears on the next open.
                 self.messages.removeAll { $0.id == localID }
                 self.error = "send failed: \(err)"
+                self.persist()
+            case .unknown(let err):
+                // D4: the verify read failed too — the send may have
+                // landed. Same fail-closed handling as `.failed`, with
+                // the unknown state surfaced, never presented as absence.
+                // D14: persist the removal like `.failed`.
+                self.messages.removeAll { $0.id == localID }
+                self.error = "send status unknown: \(err)"
+                self.persist()
             }
         }
     }
@@ -211,17 +247,42 @@ public final class MeetingChatStore: ObservableObject {
         openGeneration += 1
     }
 
-    /// Pure merge: history order wins, live-only ids append (the live
-    /// bubble that landed before history never drops).
-    public static func merge(history: [ChatMessage], keeping live: [ChatMessage]) -> [ChatMessage] {
+    /// Pure merge: history plus the rows that arrived live after the
+    /// history request went out, ordered by verified time (unparseable
+    /// stamps sort last, stable). D14: `liveIDs` distinguishes newly
+    /// arrived rows from the old persisted snapshot — snapshot rows the
+    /// history supersedes drop instead of re-appending after the newest
+    /// page. Nil `liveIDs` keeps the legacy shape (every unknown
+    /// keeping row counts as live).
+    public static func merge(
+        history: [ChatMessage], keeping live: [ChatMessage],
+        liveIDs: Set<String>? = nil
+    ) -> [ChatMessage] {
         let known = Set(history.map(\.id))
         // §106: a local own row the history already carries (by client
         // message id) is settled — the history copy wins.
         let cmids = Set(history.compactMap(\.clientMessageID))
-        return history + live.filter {
+        var fresh = live.filter {
             !known.contains($0.id)
                 && !(SendReconcile.isLocalRow($0) && $0.clientMessageID.map(cmids.contains) == true)
         }
+        if let liveIDs {
+            fresh = fresh.filter { liveIDs.contains($0.id) }
+        }
+        return (history + fresh).enumerated().sorted { a, b in
+            let ta = ConversationStore.messageDate(a.element.timestamp)
+            let tb = ConversationStore.messageDate(b.element.timestamp)
+            if ta != tb {
+                // Nil (unverifiable) sorts after every real stamp.
+                switch (ta, tb) {
+                case (nil, nil): break
+                case (nil, _): return false
+                case (_, nil): return true
+                default: return ta! < tb!
+                }
+            }
+            return a.offset < b.offset
+        }.map(\.element)
     }
 
     private func ingestLive(_ message: RealtimeMessage) {
@@ -237,7 +298,7 @@ public final class MeetingChatStore: ObservableObject {
             return
         }
         var m = message.asChatMessage
-        m.isOwn = ownDisplayName.map { m.sender == $0 } ?? false
+        m.isOwn = ConversationStore.isOwnSender(m.sender, ownName: ownDisplayName)
         // §106: an own send's echo settles its local row in place.
         if !message.isEdit, let cmid = m.clientMessageID,
            let local = messages.first(where: { $0.clientMessageID == cmid }) {
@@ -327,8 +388,26 @@ public final class MeetingChatStore: ObservableObject {
         }
     }
 
-    /// Thread id → safe filename (alphanumerics kept, capped length).
+    /// Versioned on-disk snapshot: the thread id rides in the payload
+    /// so a load can prove the file belongs to the requested thread.
+    struct MeetingThreadSnapshot: Codable {
+        var version: Int
+        var threadID: String
+        // D9: stored (flag-preserving) form, not the wire DTO.
+        var messages: [StoredChatMessage]
+    }
+
+    /// Thread id → stable full-ID digest filename (D14: the old
+    /// punctuation-strip scheme collided — distinct threads shared one
+    /// file, e.g. `a/b` vs `a:b`).
     nonisolated public static func fileName(for threadID: String) -> String {
+        let digest = SHA256.hash(data: Data(threadID.utf8))
+        return digest.map { String(format: "%02x", $0) }.joined() + ".json"
+    }
+
+    /// Pre-D14 leaf (punctuation-strip), read only to migrate surviving
+    /// installs onto digest names; never written.
+    nonisolated static func legacyFileName(for threadID: String) -> String {
         let safe = threadID.unicodeScalars.map {
             CharacterSet.alphanumerics.contains($0) ? String($0) : "_"
         }.joined()
@@ -340,23 +419,56 @@ public final class MeetingChatStore: ObservableObject {
         fileLoad(threadID: threadID, for: AccountProfile.defaultID)
     }
 
-    /// Load one thread's snapshot from one account's namespace.
+    /// Load one thread's snapshot from one account's namespace. See
+    /// `loadFromDirectory` for the digest-verify + legacy-migration read.
     nonisolated public static func fileLoad(threadID: String, for accountID: String) -> [ChatMessage] {
         guard let dir = meetingsDirectory(for: accountID) else { return [] }
-        let url = dir.appendingPathComponent(fileName(for: threadID))
-        guard let data = try? Data(contentsOf: url) else { return [] }
-        return (try? JSONDecoder().decode([ChatMessage].self, from: data)) ?? []
+        return loadFromDirectory(dir, threadID: threadID)
+    }
+
+    /// Digest-verify + legacy-migration read from an explicit dir
+    /// (test seam: production passes the account namespace). The digest
+    /// file's in-payload id must match the requested thread, and rows
+    /// come back in the D9 stored form. Behind it: the D9 envelope
+    /// without an id (transitional), then legacy strip-named wire
+    /// arrays, which upgrade to the digest form on the next persist.
+    nonisolated static func loadFromDirectory(_ dir: URL, threadID: String) -> [ChatMessage] {
+        let digestURL = dir.appendingPathComponent(fileName(for: threadID))
+        if let data = try? Data(contentsOf: digestURL) {
+            if let snap = try? JSONDecoder().decode(MeetingThreadSnapshot.self, from: data),
+               snap.threadID == threadID {
+                return snap.messages.map(\.message)
+            }
+            if let messages = try? ChatSnapshot.decode(data) {
+                return messages
+            }
+        }
+        let legacyURL = dir.appendingPathComponent(legacyFileName(for: threadID))
+        guard let data = try? Data(contentsOf: legacyURL),
+              let messages = try? JSONDecoder().decode([ChatMessage].self, from: data)
+        else { return [] }
+        return messages
     }
 
     nonisolated public static func fileSave(threadID: String, messages: [ChatMessage]) {
         fileSave(threadID: threadID, messages: messages, for: AccountProfile.defaultID)
     }
 
-    /// Save one thread's snapshot into one account's namespace.
+    /// Save one thread's snapshot into one account's namespace (digest
+    /// name, id-verified payload of D9 stored rows — tombstones/edits/
+    /// own flags survive restart).
     nonisolated public static func fileSave(threadID: String, messages: [ChatMessage], for accountID: String) {
         guard let dir = meetingsDirectory(for: accountID) else { return }
+        saveToDirectory(dir, threadID: threadID, messages: messages)
+    }
+
+    /// Digest write to an explicit dir (test seam).
+    nonisolated static func saveToDirectory(_ dir: URL, threadID: String, messages: [ChatMessage]) {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        guard let data = try? JSONEncoder().encode(messages) else { return }
+        let snap = MeetingThreadSnapshot(
+            version: 1, threadID: threadID,
+            messages: messages.map { StoredChatMessage($0) })
+        guard let data = try? JSONEncoder().encode(snap) else { return }
         try? data.write(to: dir.appendingPathComponent(fileName(for: threadID)), options: .atomic)
     }
 
@@ -364,9 +476,16 @@ public final class MeetingChatStore: ObservableObject {
         fileDelete(threadID: threadID, for: AccountProfile.defaultID)
     }
 
-    /// Delete one thread's snapshot from one account's namespace.
+    /// Delete one thread's snapshot from one account's namespace
+    /// (digest name plus any surviving legacy sibling).
     nonisolated public static func fileDelete(threadID: String, for accountID: String) {
         guard let dir = meetingsDirectory(for: accountID) else { return }
+        deleteFromDirectory(dir, threadID: threadID)
+    }
+
+    /// Digest + legacy-sibling delete from an explicit dir (test seam).
+    nonisolated static func deleteFromDirectory(_ dir: URL, threadID: String) {
         try? FileManager.default.removeItem(at: dir.appendingPathComponent(fileName(for: threadID)))
+        try? FileManager.default.removeItem(at: dir.appendingPathComponent(legacyFileName(for: threadID)))
     }
 }

@@ -28,6 +28,21 @@ final class LiveDemoGuardTests: XCTestCase {
         let key = ActivityStore.defaultsKey
         let saved = std.object(forKey: key)
         defer { if let saved { std.set(saved, forKey: key) } else { std.removeObject(forKey: key) } }
+        // A12: the live-fixture migration is run-once per version —
+        // simulate a pre-migration domain so the launch migration
+        // under test actually runs (and restore the stamp after).
+        let stampKey = DemoFixture.migrationVersionKey
+        let savedStamp = std.object(forKey: stampKey)
+        defer {
+            if let savedStamp { std.set(savedStamp, forKey: stampKey) }
+            else { std.removeObject(forKey: stampKey) }
+        }
+        std.removeObject(forKey: stampKey)
+        for backup in std.dictionaryRepresentation().keys.filter({
+            $0.hasPrefix(DemoFixture.migrationBackupKeyPrefix)
+        }) {
+            std.removeObject(forKey: backup)
+        }
         std.set(try JSONEncoder().encode(ActivityStore.demo(gate).items), forKey: key)
 
         let previous = MessageNotifications.systemBackend

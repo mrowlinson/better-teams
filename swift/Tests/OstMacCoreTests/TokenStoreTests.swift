@@ -418,4 +418,80 @@ final class TokenStoreTests: XCTestCase {
         try mem.clear(profile: "m")
         XCTAssertFalse(mem.load(profile: "m").hasAnything)
     }
+
+    // MARK: - S4 fail-closed reconciliation (review-sec2)
+
+    private func seededBlob(profile: String) throws
+        -> (MemoryTokenStore, TokenSlots)
+    {
+        let mem = MemoryTokenStore()
+        var slots = TokenSlots()
+        slots.accessToken = tok("aad", exp: liveNow() + 3600)
+        slots.refreshToken = "FIXTURE-RT-KEEP"
+        try mem.save(slots, profile: profile)
+        return (mem, slots)
+    }
+
+    func testCorruptTOMLDoesNotDestroyBlob() throws {
+        let dir = try tmpDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (mem, slots) = try seededBlob(profile: "s4-corrupt")
+        let store = try PersistentTokenStore(blob: mem, configDir: dir)
+        _ = try write(dir, profile: "s4-corrupt", toml: "[[[ not toml\n")
+        XCTAssertEqual(store.load(profile: "s4-corrupt"), slots)
+        XCTAssertEqual(mem.load(profile: "s4-corrupt"), slots)
+        XCTAssertEqual(store.load(profile: "s4-corrupt"), slots)
+    }
+
+    func testAbsentTOMLPreservesBlob() throws {
+        let dir = try tmpDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (mem, slots) = try seededBlob(profile: "s4-absent")
+        let store = try PersistentTokenStore(blob: mem, configDir: dir)
+        // A TOML that exists and is later deleted out from under the store
+        // (Rust-side sign-out) must not take the keychain copy with it.
+        try store.save(slots, profile: "s4-absent")
+        try FileManager.default.removeItem(at: dir.appendingPathComponent(
+            TomlConfig.fileName(profile: "s4-absent")
+        ))
+        XCTAssertEqual(store.load(profile: "s4-absent"), slots)
+        XCTAssertEqual(mem.load(profile: "s4-absent"), slots)
+    }
+
+    func testClearTwiceIgnoresNotFound() throws {
+        let dir = try tmpDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (mem, slots) = try seededBlob(profile: "s4-twice")
+        let store = try PersistentTokenStore(blob: mem, configDir: dir)
+        try store.save(slots, profile: "s4-twice")
+        try store.clear(profile: "s4-twice")
+        try store.clear(profile: "s4-twice") // already gone: still success
+        XCTAssertFalse(store.load(profile: "s4-twice").hasAnything)
+    }
+
+    func testLogoutTombstoneBlocksResurrection() throws {
+        // Default profile: clear leaves a (valid, empty) cleared file, so
+        // a fresh instance takes the import path — the tombstone must stop
+        // it from wiping live state or resurrecting the cleared file.
+        let dir = try tmpDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (mem, slots) = try seededBlob(profile: "default")
+        let store = try PersistentTokenStore(blob: mem, configDir: dir)
+        try store.save(slots, profile: "default")
+        try store.clear(profile: "default")
+        XCTAssertFalse(store.load(profile: "default").hasAnything)
+        let store2 = try PersistentTokenStore(blob: mem, configDir: dir)
+        var other = TokenSlots()
+        other.accessToken = tok("other", exp: liveNow() + 3600)
+        try mem.save(other, profile: "default")
+        XCTAssertEqual(store2.load(profile: "default"), other)
+        XCTAssertEqual(mem.load(profile: "default"), other)
+        // A genuinely new login (changed bytes) still imports.
+        _ = try write(
+            dir, profile: "default", toml: fixtures(now: liveNow())["fx-valid"]!
+        )
+        XCTAssertEqual(
+            store2.load(profile: "default").accessToken?.token, "FIXTURE-AAD"
+        )
+    }
 }

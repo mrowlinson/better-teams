@@ -155,8 +155,15 @@ public enum MeetingOptionsReader {
     public static func url(middleTier: String?, coords: MeetingCoordinates) -> URL? {
         var base = (middleTier?.isEmpty == false ? middleTier! : defaultMiddleTier)
         while base.hasSuffix("/") { base.removeLast() }
-        let path = "\(optionsPath)/\(coords.tenantID)/\(coords.organizerID)/\(coords.threadID)/\(coords.messageID)"
-        return URL(string: "\(base)/\(path)")
+        // S1: the region base is server-provided — re-check its origin
+        // here; each coordinate is its own path segment (no breakout).
+        guard let baseURL = try? CredentialedOrigin.validated(base, for: .middleTier),
+              let tenant = CredentialedOrigin.pathSegment(coords.tenantID),
+              let organizer = CredentialedOrigin.pathSegment(coords.organizerID),
+              let thread = CredentialedOrigin.pathSegment(coords.threadID),
+              let message = CredentialedOrigin.pathSegment(coords.messageID)
+        else { return nil }
+        return URL(string: "\(baseURL.absoluteString)/\(optionsPath)/\(tenant)/\(organizer)/\(thread)/\(message)")
     }
 
     /// Normalize a `currentValue` (string, bool, number) to text.

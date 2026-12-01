@@ -145,6 +145,34 @@ public final class CatchUpDigestStore: ObservableObject {
     private var cycleTask: Task<Void, Never>?
     private var running = false
     private var observers: [NSObjectProtocol] = []
+
+    /// d1-accounts (A4): stop the fill cycle and drop every thread,
+    /// entry, mention and summary marker. Threads are keyed by chat ID
+    /// alone, so without this the new account's digest keeps the old
+    /// account's conversations until the next cycle overwrites them.
+    public func resetForAccount() {
+        cycleTask?.cancel()
+        cycleTask = nil
+        running = false
+        threads.removeAll()
+        byPeriod.removeAll()
+        allMentions.removeAll()
+        seeded = false
+        order.removeAll()
+        dirty.removeAll()
+        entries = []
+        mentions = []
+        working = nil
+        workingName = nil
+        streamingText = nil
+        pending = 0
+        paused = nil
+        lastError = nil
+        tagsError = nil
+        hasRunOnce = false
+        filledPeriods = []
+        summariesRun = 0
+    }
     private let transport: any CatchUpTransport
     private let mode: () -> CatchUpMode
     private let conditions: () -> (lowPower: Bool, thermal: ProcessInfo.ThermalState)

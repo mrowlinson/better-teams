@@ -210,6 +210,28 @@ public final class SharedFilesStore: ObservableObject {
         pb.setString(text, forType: .string)
     }
 
+    /// A11: the demo dependency bundle. Every network fetcher fails
+    /// closed (demo flows return before reaching them, via the isDemo
+    /// guards), so a demo instance is offline by construction — no
+    /// live fallback can fire from it.
+    public struct DemoOffline: Error, Equatable {}
+
+    public static func demo() -> SharedFilesStore {
+        SharedFilesStore(
+            list: { _, _ in throw DemoOffline() },
+            children: { _, _, _ in throw DemoOffline() },
+            upload: { _, _ in throw DemoOffline() },
+            download: { _, _, _ in throw DemoOffline() },
+            link: { _, _, _ in throw DemoOffline() },
+            rename: { _, _, _ in throw DemoOffline() },
+            move: { _, _, _ in throw DemoOffline() },
+            copy: { _, _, _, _ in throw DemoOffline() },
+            delete: { _, _ in throw DemoOffline() },
+            mkdir: { _, _, _ in throw DemoOffline() },
+            progress: { throw DemoOffline() },
+            messageFiles: { _, _ in throw DemoOffline() })
+    }
+
     public nonisolated init(
         list: @escaping ListFetcher = {
             try RustCore.sharedFiles(chatID: $0, limit: $1, includeFolders: true)
@@ -273,6 +295,21 @@ public final class SharedFilesStore: ObservableObject {
     /// Resets crumbs + cache. Stale completions are dropped (fast
     /// chat-switching lands newest). Cache hit: rows show instantly and
     /// the fetch refreshes behind (no spinner flash, no blank).
+    /// d1-accounts (A4): drop the browse session (open chat, folder
+    /// crumbs, per-chat caches) and invalidate in-flight list loads.
+    /// `chatCache` is keyed by chat ID alone, so without this a chat
+    /// the new account also belongs to paints the old account's rows.
+    /// The upload queue is A1's territory and is untouched.
+    public func resetForAccount() {
+        openGeneration += 1
+        chatID = nil
+        files = []
+        cache.removeAll()
+        chatCache.removeAll()
+        crumbs = []
+        managingIDs = []
+    }
+
     public func open(chatID: String, limit: Int32 = 20) {
         stashRoot()
         self.chatID = chatID
@@ -329,6 +366,18 @@ public final class SharedFilesStore: ObservableObject {
     /// children). Bypasses the cache for this level only.
     public func refresh(limit: Int32 = 20, childrenLimit: Int32 = 50) {
         guard let id = chatID else { return }
+        // A11: demo refresh re-presents the seeded cache — it never
+        // calls open() (which flips isDemo off) or a live fetcher.
+        if isDemo {
+            let key = crumbs.last?.key ?? Self.rootKey
+            if let hit = cache[key] {
+                files = hit
+                state = hit.isEmpty ? .empty : .loaded
+            } else {
+                state = files.isEmpty ? .empty : .loaded
+            }
+            return
+        }
         if let crumb = crumbs.last {
             fetchChildren(crumb, limit: childrenLimit)
         } else {
@@ -389,6 +438,16 @@ public final class SharedFilesStore: ObservableObject {
     /// Fetch one folder's children via core (I5 FFI). Late completions
     /// still cache, but only display when still on that folder.
     private func fetchChildren(_ crumb: SharedFolderCrumb, limit: Int32) {
+        // A11: demo folders stay offline (mirrors drill's demo path) —
+        // a refresh on a demo folder must not reach the live fetcher.
+        guard !isDemo else {
+            cache[crumb.key] = []
+            if crumbs.last == crumb {
+                files = []
+                state = .empty
+            }
+            return
+        }
         state = .loading
         savedPath = nil
         openGeneration += 1
@@ -579,9 +638,19 @@ public final class SharedFilesStore: ObservableObject {
     }
 
     /// Quick save via core drive download to ~/Downloads/<name>.
-    /// The view prefers `saveAs` (NSSavePanel defaulting there).
+    /// The view prefers `saveAs` (NSSavePanel defaulting there). The
+    /// name is claimed exclusively first (D13: no overwrite, no TOCTOU).
     public func save(_ file: SharedFile) {
-        saveAs(file, to: Self.downloadDestination(filename: file.name))
+        // Demo never downloads via core (real token, network) or writes
+        // into the person's folders (core-b leak sweep).
+        guard !isDemo else { return }
+        guard let claim = SaveDestinations.reserve(
+            dir: UserFolders.downloads(), leaf: file.name)
+        else {
+            state = .error("Couldn't reserve a save destination.")
+            return
+        }
+        download(file, to: claim.url.path, claim: claim.url, after: nil)
     }
 
     /// Save via core drive download to an explicit destination (the Save-as
@@ -589,12 +658,21 @@ public final class SharedFilesStore: ObservableObject {
     /// pre-signed download_url in the browser (dest unused). `after` hears
     /// the core download's outcome (saved path, or a failure message);
     /// it is not called for the browser fallback, demo, or a file already
-    /// saving.
+    /// saving. D13: the explicit pick is honored verbatim (user-approved
+    /// destinations are never sanitized, relocated, or reserved).
     public func saveAs(_ file: SharedFile, to dest: String,
                        after: ((_ savedPath: String?, _ failure: String?) -> Void)? = nil) {
         // Demo never downloads via core (real token, network) or writes
         // into the person's folders (core-b leak sweep).
         guard !isDemo else { return }
+        download(file, to: dest, claim: nil, after: after)
+    }
+
+    /// Shared drive-download leg. `claim` is the exclusively reserved
+    /// name (quick save): a failed download removes the empty claim so
+    /// no zero-byte litter stays behind.
+    private func download(_ file: SharedFile, to dest: String, claim: URL?,
+                          after: ((_ savedPath: String?, _ failure: String?) -> Void)?) {
         if let drive = file.drive_id {
             guard !savingIDs.contains(file.id) else { return }
             savingIDs.insert(file.id)
@@ -606,9 +684,11 @@ public final class SharedFilesStore: ObservableObject {
                     let resp = try await Task.blocking {
                         try fetcher(drive, itemID, dest)
                     }.value
+                    if let claim { SaveDestinations.reconcileClaim(claim, returnedPath: resp.path) }
                     savedPath = resp.path
                     after?(resp.path, nil)
                 } catch {
+                    if let claim { try? FileManager.default.removeItem(at: claim) }
                     let message = Self.message(for: error)
                     state = .error(message)
                     after?(nil, message)
@@ -824,9 +904,12 @@ public final class SharedFilesStore: ObservableObject {
         }
     }
 
-    /// ~/Downloads/<filename> (pure, testable).
+    /// ~/Downloads/<sanitized filename> (pure, testable). D13: the
+    /// remote name is a leaf only — separators map away and the result
+    /// is proven contained, so `..` / `/` can never escape Downloads.
     public static func downloadDestination(filename: String) -> String {
-        return UserFolders.downloads().appendingPathComponent(filename).path
+        SaveDestinations.containedURL(dir: UserFolders.downloads(), leaf: filename)?.path
+            ?? UserFolders.downloads().appendingPathComponent("download").path
     }
 
     /// Gauge bytes → 0...1 fraction (nil while the total is unknown;

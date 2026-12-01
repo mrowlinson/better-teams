@@ -70,6 +70,10 @@ public final class NotesStore: ObservableObject {
     public private(set) var isDemo = false
     private var fetchers: Fetchers
     private var generation = 0
+    /// Owning account (d1-accounts, A4): personal notebooks (groupID nil)
+    /// belong to one account. Set by the host on switch/launch; the
+    /// early-return in `open` must never serve another account's rows.
+    public private(set) var owningAccountID: String?
 
     public nonisolated init(fetchers: Fetchers = Fetchers.live()) {
         self.fetchers = fetchers
@@ -80,6 +84,23 @@ public final class NotesStore: ObservableObject {
         sections.first(where: { $0.id == selectedSectionID })?.pages ?? []
     }
 
+    /// d1-accounts (A4): drop every row and invalidate in-flight loads
+    /// when the account changes. Without this, `open(groupID: nil)`
+    /// early-returns the previous account's personal notebooks.
+    public func resetForAccount(accountID: String) {
+        owningAccountID = accountID
+        groupID = nil
+        notebooks = []
+        sections = []
+        page = nil
+        appendError = nil
+        selectedNotebookID = nil
+        selectedSectionID = nil
+        selectedPageID = nil
+        generation += 1
+        state = .idle
+    }
+
     /// Open the Notes scope for a conversation: reset everything, then
     /// load notebooks. Demo stores adopt canned data instead (no core).
     public func open(groupID: String?) {
@@ -87,6 +108,11 @@ public final class NotesStore: ObservableObject {
         // the user's own OneNote): the notebooks on screen stay — no
         // blank, no refetch. A failed load still reopens (Try Again).
         let failed: Bool = { if case .error = state { return true } else { return false } }()
+        // A4: the early return is only valid for current-account rows.
+        // `resetForAccount` clears rows on every switch/launch scoping,
+        // so non-empty rows here always belong to the current account.
+        // Without the reset, the previous account's personal notebooks
+        // (groupID nil for both) would be served to the new account.
         if !isDemo, !failed, groupID == self.groupID, !notebooks.isEmpty { return }
         self.groupID = groupID
         notebooks = []

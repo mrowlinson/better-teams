@@ -404,6 +404,13 @@ public struct CalendarEventPatch: Sendable, Equatable {
         if let s = subject { m.subject = s }
         if let s = start { m.start = s }
         if let e = end { m.end = e }
+        // The fields below live on `info`, which legacy rows may lack:
+        // initialize it for actually-changed fields rather than no-op
+        // through optional chaining.
+        if m.info == nil, location != nil || showAs != nil || reminderMinutes != nil || sensitivity != nil
+            || attendees != nil || responseRequested != nil || allowNewTimeProposals != nil || hideAttendees != nil {
+            m.info = CalendarEventInfo()
+        }
         if let l = location { m.info?.location = l.isEmpty ? nil : l }
         if let s = showAs { m.info?.showAs = s }
         if let r = reminderMinutes { m.info?.reminderMinutes = r >= 0 ? r : nil }
@@ -413,6 +420,15 @@ public struct CalendarEventPatch: Sendable, Equatable {
         if let r = responseRequested { m.info?.responseRequested = r }
         if let n = allowNewTimeProposals { m.info?.allowNewTimeProposals = n }
         if let h = hideAttendees { m.info?.hideAttendees = h }
+        // Wall times changed: refresh the UTC instants they relocalize
+        // from, or a later `localize` would restore the old times.
+        let utc = TimeZone(identifier: "UTC")!
+        if let s = start, let d = CalendarTime.instant(s, zone: timeZone) {
+            m.utcStart = CalendarTime.wallClock(d, in: utc)
+        }
+        if let e = end, let d = CalendarTime.instant(e, zone: timeZone) {
+            m.utcEnd = CalendarTime.wallClock(d, in: utc)
+        }
         return m
     }
 }
@@ -462,8 +478,18 @@ public struct CalendarEventDraft: Sendable, Equatable {
     public static func duplicate(of m: MeetingItem, detail d: CalendarEventDetail?, calendar cal: Calendar = .current,
                                  now: Date? = nil, myAddresses: [String] = []) -> Self {
         let zone = cal.timeZone.identifier
-        var start = CalendarTime.instant(m.start, zone: m.isAllDay ? "UTC" : zone) ?? Date()
-        var end = CalendarTime.instant(m.end, zone: m.isAllDay ? "UTC" : zone) ?? start.addingTimeInterval(1800)
+        // All-day rows are floating dates: parsed as local midnights, never
+        // zone-shifted (live `body(in:)` and demo `create` both format them
+        // in the event's zone).
+        var start: Date
+        var end: Date
+        if m.isAllDay {
+            start = m.start.flatMap { CalendarTime.floatingDay($0, in: cal) } ?? Date()
+            end = m.end.flatMap { CalendarTime.floatingDay($0, in: cal) } ?? start.addingTimeInterval(1800)
+        } else {
+            start = CalendarTime.instant(m.start, zone: zone) ?? Date()
+            end = CalendarTime.instant(m.end, zone: zone) ?? start.addingTimeInterval(1800)
+        }
         if let now, !m.isAllDay, start < now {
             let parts = cal.dateComponents([.hour, .minute], from: start)
             if let next = cal.nextDate(after: now, matching: parts, matchingPolicy: .nextTime) {
@@ -485,45 +511,66 @@ public struct CalendarEventDraft: Sendable, Equatable {
             location: m.info?.location, attendees: people.map {
                 EventAttendee(name: $0.name, email: $0.email, type: $0.type)
             },
-            bodyHTML: d?.bodyHTML.map(stripTeamsBlock) ?? d?.bodyText, categories: m.categories,
+            // Plain text stays plain text: escaped into HTML so `<`/`&`
+            // cannot change meaning when `body(in:)` sends it as HTML.
+            bodyHTML: d?.bodyHTML.map(stripTeamsBlock) ?? d?.bodyText.map(textAsHTML), categories: m.categories,
             showAs: m.info?.showAs, reminderMinutes: m.info?.reminderMinutes, sensitivity: m.info?.sensitivity)
     }
 
-    /// Body HTML up to the Teams join block (Outlook inserts it after a
-    /// long underscore rule / "Microsoft Teams meeting" heading).
-    public static func stripTeamsBlock(_ html: String) -> String {
-        let lower = html.lowercased()
-        var cuts = ["microsoft teams meeting", "microsoft teams need help", "________________"]
-            .compactMap { lower.range(of: $0)?.lowerBound }
-        // Webinar / town hall heading: only as a block (after a rule, or
-        // followed by "Join"), so a body that opens with the words survives.
-        for kind in ["webinar", "town hall"] {
-            let head = "microsoft teams \(kind)"
-            var from = lower.startIndex
-            while let r = lower.range(of: head, range: from ..< lower.endIndex) {
-                let before = lower[..<r.lowerBound]
-                let after = lower[r.upperBound...].replacingOccurrences(of: "<[^>]*>", with: " ", options: .regularExpression)
-                let afterText = after.trimmingCharacters(in: .whitespacesAndNewlines)
-                let rule = String(before).range(of: "<hr[^>]*>\\s*(<(h\\d|p|b|strong|div|span)[^>]*>\\s*)*$",
-                                                options: [.regularExpression])
-                let afterRule = before.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix("_")
-                if rule != nil || afterRule || afterText.hasPrefix("join") {
-                    var c = r.lowerBound
-                    if let rule { c = rule.lowerBound }
-                    cuts.append(c)
-                    break
-                }
-                from = r.upperBound
-            }
-        }
-        guard let cut = cuts.min() else { return html }
-        let offset = lower.distance(from: lower.startIndex, to: cut)
-        return String(html.prefix(offset))
+    /// Plain body text → HTML for the `body(in:)` create path (which
+    /// sends HTML): escaped, blank lines opening paragraphs, single
+    /// breaks kept. Blank input stays blank (no empty `<p>` sent).
+    public static func textAsHTML(_ text: String) -> String {
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return "" }
+        var e = text
+        e = e.replacingOccurrences(of: "&", with: "&amp;")
+        e = e.replacingOccurrences(of: "<", with: "&lt;")
+        e = e.replacingOccurrences(of: ">", with: "&gt;")
+        e = e.replacingOccurrences(of: "\"", with: "&quot;")
+        return e.components(separatedBy: "\n\n")
+            .map { "<p>" + $0.components(separatedBy: "\n").joined(separator: "<br />") + "</p>" }
+            .joined()
     }
 
-    /// The Graph create body; timed events in `tz`, all-day floating.
+    /// Body HTML up to the Teams join block (Outlook inserts it after a
+    /// long underscore rule / "Microsoft Teams meeting" heading). Only a
+    /// structurally recognized block is removed — a heading element whose
+    /// whole text is the join title — so ordinary prose mentioning the
+    /// meeting survives and the cut never lands mid-tag.
+    public static func stripTeamsBlock(_ html: String) -> String {
+        guard let cut = joinBlockStart(in: html) else { return html }
+        return String(html[..<cut])
+    }
+
+    /// Start of the structurally recognized Teams join block, if any: a
+    /// heading element whose entire text is the join title, backed up
+    /// over the `<hr>` rule that introduces it when only markup or
+    /// whitespace sits between the two.
+    static func joinBlockStart(in html: String) -> String.Index? {
+        let heading = "<(h1|h2|h3|h4|p|div|b|strong|span)\\b[^>]*>"
+            + "\\s*Microsoft Teams (meeting|webinar|town hall|live event)\\s*</\\1\\s*>"
+        guard let r = html.range(of: heading, options: [.regularExpression, .caseInsensitive]) else { return nil }
+        let hr = "<hr\\b[^>]*>"
+        var search = html.startIndex
+        var last: Range<String.Index>? = nil
+        while let m = html.range(of: hr, options: [.regularExpression, .caseInsensitive],
+                                 range: search ..< r.lowerBound) {
+            last = m
+            search = m.upperBound
+        }
+        if let last {
+            let between = html[last.upperBound ..< r.lowerBound]
+                .replacingOccurrences(of: "<[^>]*>", with: "", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if between.isEmpty { return last.lowerBound }
+        }
+        return r.lowerBound
+    }
+
+    /// The Graph create body in `tz`. All-day dates are floating: the
+    /// same zone the demo `create` formats in (never UTC-shifted).
     public func body(in tz: TimeZone) -> [String: Any] {
-        let zone = isAllDay ? TimeZone(identifier: "UTC")! : tz
+        let zone = tz
         var b: [String: Any] = [
             "subject": subject,
             "start": ["dateTime": CalendarTime.wallClock(start, in: zone), "timeZone": zone.identifier],
@@ -724,11 +771,40 @@ public enum CalendarTime {
         return f
     }
 
-    /// Graph `dateTime` (first 19 characters) in `zone` → instant.
+    /// Graph `dateTime` in `zone` → instant. Offset-bearing stamps
+    /// (`Z` / `±hh:mm`, with fractions) are absolute instants: the
+    /// offset wins and `zone` is ignored. Otherwise the first 19
+    /// characters are wall time in `zone`; an unknown zone is nil
+    /// (never silently UTC).
     public static func instant(_ dateTime: String?, zone: String? = "UTC") -> Date? {
-        guard let dateTime, dateTime.count >= 19 else { return nil }
-        let tz = zone.flatMap(timeZone(graphName:)) ?? TimeZone(identifier: "UTC")!
-        return formatter(tz).date(from: String(dateTime.prefix(19)))
+        guard let raw = dateTime?.trimmingCharacters(in: .whitespaces), !raw.isEmpty else { return nil }
+        if hasExplicitOffset(raw) { return TeamsTime.parseISO(raw) }
+        guard raw.count >= 19 else { return nil }
+        guard let tz = zone.flatMap(timeZone(graphName:)) else { return nil }
+        return formatter(tz).date(from: String(raw.prefix(19)))
+    }
+
+    /// Trailing `Z`/`z` or a numeric `±hh:mm` (`±hhmm`, `±hh`) offset
+    /// after the `T` separator (date-only `-` separators don't count).
+    static func hasExplicitOffset(_ s: String) -> Bool {
+        if s.hasSuffix("Z") || s.hasSuffix("z") { return true }
+        guard let t = s.firstIndex(of: "T") else { return false }
+        let tail = s[s.index(after: t)...]
+        guard let sign = tail.firstIndex(where: { $0 == "+" || $0 == "-" }) else { return false }
+        return tail[tail.index(after: sign)...].filter(\.isNumber).count >= 2
+    }
+
+    /// Floating `yyyy-MM-dd` (a wall `yyyy-MM-dd'T'HH:mm:ss` also
+    /// parses) → midnight opening that date in `cal`'s zone. All-day
+    /// rows are never zone-shifted. Nil for blank/unparseable input.
+    public static func floatingDay(_ s: String?, in cal: Calendar = .current) -> Date? {
+        guard let t = s?.trimmingCharacters(in: .whitespaces), t.count >= 10 else { return nil }
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.calendar = Calendar(identifier: .gregorian)
+        f.timeZone = cal.timeZone
+        f.dateFormat = "yyyy-MM-dd"
+        return f.date(from: String(t.prefix(10)))
     }
 
     /// Instant → local wall clock `yyyy-MM-dd'T'HH:mm:ss` in `tz`.
@@ -911,12 +987,14 @@ public enum CalendarEvents {
         let names = (e.locations ?? []).compactMap { nonEmpty($0.displayName) }
         let location = names.isEmpty ? nonEmpty(e.location?.displayName) : names.joined(separator: "; ")
         let mine = RSVPResponse(graph: e.responseStatus?.response)
-        let self_ = me.flatMap(nonEmpty)?.lowercased()
+        // One normalized identity predicate: the primary address and
+        // every alias both mark the row (`isMe`) and substitute the
+        // user's own response (kept on `responseStatus`, not the list).
         let mine_ = Set(([me] + meAliases).compactMap { $0.flatMap(nonEmpty)?.lowercased() })
         let attendees = (e.attendees ?? []).map { a in
             let address = a.emailAddress?.address ?? ""
             var response = RSVPResponse(graph: a.status?.response)
-            if let self_, address.lowercased() == self_, !mine.isPending, mine != .organizer { response = mine }
+            if mine_.contains(address.lowercased()), !mine.isPending, mine != .organizer { response = mine }
             return EventAttendee(name: nonEmpty(a.emailAddress?.name) ?? a.emailAddress?.address ?? "",
                                  email: address, type: a.type ?? "required", response: response,
                                  isMe: mine_.contains(address.lowercased()))
@@ -1067,9 +1145,11 @@ public enum CalendarEvents {
             s = n == 1 ? "Occurs the \(index) \(dayList) of every month"
                 : "Occurs the \(index) \(dayList) of every \(n) months"
         case "absoluteYearly":
-            s = "Occurs every \(monthName) \(p?.dayOfMonth ?? 1)"
+            s = n == 1 ? "Occurs every \(monthName) \(p?.dayOfMonth ?? 1)"
+                : "Occurs every \(n) years on \(monthName) \(p?.dayOfMonth ?? 1)"
         case "relativeYearly":
-            s = "Occurs the \(index) \(dayList) of \(monthName)"
+            s = n == 1 ? "Occurs the \(index) \(dayList) of \(monthName)"
+                : "Occurs every \(n) years on the \(index) \(dayList) of \(monthName)"
         default:
             s = "Recurring"
         }
@@ -1141,7 +1221,6 @@ public enum EventBodyRender {
         var link: URL?
         var bold = 0
         var i = html.startIndex
-        let lower = html.lowercased()
 
         func flush() {
             guard !text.isEmpty else { return }
@@ -1162,15 +1241,21 @@ public enum EventBodyRender {
         while i < html.endIndex {
             let c = html[i]
             if c == "<", let close = html[i...].firstIndex(of: ">") {
-                let tag = lower[lower.index(after: i) ..< close]
+                // Tokenize the ORIGINAL string: lowercasing the whole body
+                // can change its length (Unicode case conversion), which
+                // invalidates indices and can trap. Only this tag is
+                // lowercased, and block-end searches run case-insensitively
+                // on the same original string.
+                let rawTag = String(html[html.index(after: i) ..< close])
+                let tag = rawTag.lowercased()
                 let name = tag.split(whereSeparator: { $0 == " " || $0 == "/" || $0 == "\n" || $0 == "\t" })
                     .first.map(String.init) ?? ""
                 let closing = tag.hasPrefix("/")
                 let bare = closing ? String(tag.dropFirst()).split(separator: " ").first.map(String.init) ?? "" : name
                 // Skip whole blocks whose content is never text.
                 if !closing, ["script", "style", "head", "title", "xml"].contains(bare),
-                   let end = lower.range(of: "</\(bare)", range: close ..< lower.endIndex) {
-                    let after = lower[end.upperBound...].firstIndex(of: ">") ?? lower.endIndex
+                   let end = html.range(of: "</\(bare)", options: .caseInsensitive, range: close ..< html.endIndex) {
+                    let after = html[end.upperBound...].firstIndex(of: ">") ?? html.endIndex
                     i = after < html.endIndex ? html.index(after: after) : html.endIndex
                     continue
                 }
@@ -1190,7 +1275,7 @@ public enum EventBodyRender {
                     if closing {
                         link = nil
                     } else {
-                        link = href(String(html[html.index(after: i) ..< close]))
+                        link = href(rawTag)
                     }
                 default:
                     break
@@ -1214,16 +1299,42 @@ public enum EventBodyRender {
         return out
     }
 
-    /// `href="…"` of an anchor tag body, when the scheme is safe.
+    /// `href` of an anchor tag body, when the scheme is safe. A real
+    /// attribute parser: matches the `href` attribute itself (never a
+    /// `data-href` suffix), allows whitespace around `=`, and takes the
+    /// value to the matching quote — or, unquoted, to whitespace.
     static func href(_ tagBody: String) -> URL? {
-        guard let r = tagBody.range(of: "href=", options: .caseInsensitive) else { return nil }
-        var rest = tagBody[r.upperBound...]
-        let quote = rest.first
-        if quote == "\"" || quote == "'" { rest = rest.dropFirst() }
-        let end = rest.firstIndex { $0 == quote || (quote != "\"" && quote != "'" && $0 == " ") } ?? rest.endIndex
-        let raw = MessageRender.decodeEntities(String(rest[..<end]))
-        guard let url = URL(string: raw), let scheme = url.scheme?.lowercased(),
-              ["http", "https", "mailto", "tel"].contains(scheme) else { return nil }
-        return url
+        var s = tagBody[...]
+        // Skip the tag name (`a`).
+        while let c = s.first, !c.isWhitespace { s = s.dropFirst() }
+        func skipWS() { while let c = s.first, c.isWhitespace { s = s.dropFirst() } }
+        while true {
+            skipWS()
+            guard !s.isEmpty else { return nil }
+            if s.first == "/" { s = s.dropFirst(); continue }  // self-close slash
+            var name = ""
+            while let c = s.first, c != "=", !c.isWhitespace, c != "/" {
+                name.append(c); s = s.dropFirst()
+            }
+            if name.isEmpty { s = s.dropFirst(); continue }
+            skipWS()
+            guard s.first == "=" else { continue }  // valueless attribute
+            s = s.dropFirst()
+            skipWS()
+            var value = ""
+            if let q = s.first, q == "\"" || q == "'" {
+                s = s.dropFirst()
+                while let c = s.first, c != q { value.append(c); s = s.dropFirst() }
+                if s.first == q { s = s.dropFirst() }
+            } else {
+                while let c = s.first, !c.isWhitespace { value.append(c); s = s.dropFirst() }
+            }
+            if name.lowercased() == "href" {
+                let raw = MessageRender.decodeEntities(value)
+                guard let url = URL(string: raw), let scheme = url.scheme?.lowercased(),
+                      ["http", "https", "mailto", "tel"].contains(scheme) else { return nil }
+                return url
+            }
+        }
     }
 }

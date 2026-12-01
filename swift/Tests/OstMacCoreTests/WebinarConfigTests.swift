@@ -13,19 +13,21 @@ final class WebinarConfigTests: XCTestCase {
     }
 
     func testPatchBodyOmitsUnsetFields() {
-        let p = WebinarPatch(title: "Launch", description: nil, audience: nil)
+        let p = WebinarPatch(title: "Launch", description: nil)
         XCTAssertFalse(p.isEmpty)
         XCTAssertEqual(p.body["displayName"] as? String, "Launch")
         XCTAssertNil(p.body["description"])
-        XCTAssertNil(p.body["audience"])
-        XCTAssertTrue(WebinarPatch(title: nil, description: nil, audience: nil).isEmpty)
+        XCTAssertNil(p.body["audience"], "audience is create-time only, never PATCHed")
+        XCTAssertTrue(WebinarPatch(title: nil, description: nil).isEmpty)
     }
 
     func testPatchBodyCarriesAllFields() {
-        let p = WebinarPatch(title: "Q4 Review", description: "Quarterly review", audience: .everyone)
+        let p = WebinarPatch(title: "Q4 Review", description: "Quarterly review")
         XCTAssertEqual(p.body["displayName"] as? String, "Q4 Review")
-        XCTAssertEqual(p.body["description"] as? String, "Quarterly review")
-        XCTAssertEqual(p.body["audience"] as? String, "everyone")
+        let desc = p.body["description"] as? [String: String]
+        XCTAssertEqual(desc?["content"], "Quarterly review")
+        XCTAssertEqual(desc?["contentType"], "text")
+        XCTAssertNil(p.body["audience"])
     }
 
     func testGuards() {
@@ -72,13 +74,13 @@ final class WebinarConfigTests: XCTestCase {
             (200, #"{"value":[{"id":"R1","firstName":"Amy","lastName":"Wu","email":"amy@contoso.example","status":"registered","registrationDateTime":"2026-10-01T12:00:00Z"}]}"#),
         ])
         let g = CalendarEventsTests.graph(http)
-        try g.updateWebinar(id: "W1", patch: WebinarPatch(title: "New Title", description: nil, audience: .everyone))
+        try g.updateWebinar(id: "W1", patch: WebinarPatch(title: "New Title", description: nil))
         let regs = try g.listRegistrations(webinarID: "W1")
         let s = http.sent
         XCTAssertEqual(s[0].method, "PATCH")
         XCTAssertTrue(s[0].url.path.hasSuffix("/solutions/virtualEvents/webinars/W1"))
         XCTAssertEqual(s[0].body?["displayName"] as? String, "New Title")
-        XCTAssertEqual(s[0].body?["audience"] as? String, "everyone")
+        XCTAssertNil(s[0].body?["audience"], "update never sends audience")
         XCTAssertEqual(s[1].method, "GET")
         XCTAssertTrue(s[1].url.path.hasSuffix("/solutions/virtualEvents/webinars/W1/registrations"))
         XCTAssertEqual(regs.map(\.email), ["amy@contoso.example"])
@@ -92,7 +94,7 @@ final class WebinarConfigTests: XCTestCase {
                 respond: { _, _ in throw CalendarRunners.unsupported() },
                 update: { _, _ in throw CalendarRunners.unsupported() },
                 meetNow: { _ in throw CalendarRunners.unsupported() }))
-        let ok = await store.saveWebinar(id: "W1", patch: WebinarPatch(title: "  ", description: nil, audience: nil))
+        let ok = await store.saveWebinar(id: "W1", patch: WebinarPatch(title: "  ", description: nil))
         XCTAssertFalse(ok)
         XCTAssertEqual(store.webinarSaveError, "Title is required")
     }

@@ -403,11 +403,14 @@ final class FilesSection: SectionProvider, InspectorCapable {
             transfers?.finish(id, path: path)
             then?(path)
         }
-        let target = dest ?? ImageSave.uniqueDestination(dir: TeamsFrameDownloads.defaultDirectory(),
-                                                         name: TeamsFrameDownloads.sanitizedFilename(row.file.name)) {
-            FileManager.default.fileExists(atPath: $0)
-        }.path
-        store.saveAs(row, to: target, after: done)
+        // D13: an explicit Save As pick is honored verbatim; a quick
+        // download reserves its name inside the store (contained +
+        // exclusive, never overwriting).
+        if let dest {
+            store.saveAs(row, to: dest, after: done)
+        } else {
+            store.save(row, after: done)
+        }
     }
 
     private func saveAs(_ row: UnifiedFileRow, _ it: FileItem, _ app: AppState, _ m: WindowModel) {

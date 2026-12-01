@@ -24,6 +24,40 @@ public final class MessageHistoryCache: @unchecked Sendable {
             self.pageToken = pageToken
             self.endOfHistory = endOfHistory
         }
+
+        enum CodingKeys: String, CodingKey {
+            case v, messages, pageToken, endOfHistory
+        }
+
+        /// Legacy disk form (D9): bare wire messages, no version.
+        private struct LegacyEntry: Codable {
+            var messages: [ChatMessage]
+            var pageToken: String?
+            var endOfHistory: Bool
+        }
+
+        /// Disk form (D9): versioned snapshot messages (host-side flags
+        /// preserved), so a cached tombstone/edited/own row reloads with
+        /// its semantics. In-memory shape is unchanged.
+        public func encode(to encoder: Encoder) throws {
+            var c = encoder.container(keyedBy: CodingKeys.self)
+            try c.encode(ChatSnapshot.version, forKey: .v)
+            try c.encode(messages.map { StoredChatMessage($0) }, forKey: .messages)
+            try c.encodeIfPresent(pageToken, forKey: .pageToken)
+            try c.encode(endOfHistory, forKey: .endOfHistory)
+        }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            if (try c.decodeIfPresent(Int.self, forKey: .v)) == ChatSnapshot.version,
+               let stored = try? c.decode([StoredChatMessage].self, forKey: .messages) {
+                messages = stored.map(\.message)
+            } else {
+                messages = try LegacyEntry(from: decoder).messages
+            }
+            pageToken = try c.decodeIfPresent(String.self, forKey: .pageToken)
+            endOfHistory = try c.decodeIfPresent(Bool.self, forKey: .endOfHistory) ?? false
+        }
     }
 
     /// Disk copies keep at most this many newest messages (memory keeps

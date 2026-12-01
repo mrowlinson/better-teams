@@ -99,6 +99,38 @@ public final class PlannerViewModel: ObservableObject {
     private let localEdits: Bool
     /// The shared in-flight full load (launch-r2 dedup).
     private var loadFlight: Task<Void, Never>?
+    /// Owning account (d1-accounts, A6): `runLoad` captures it (with the
+    /// generation and cache) and publishes only when all three still
+    /// match — a late A load must never populate B's boards or snapshot.
+    public private(set) var owningAccountID: String?
+    private var accountGeneration = 0
+
+    /// d1-accounts (A6): cancel the shared load flight, drop every row
+    /// and pin the VM to the new account. Without this a pre-switch
+    /// `loadFlight` lands its teams, boards and details into B.
+    public func resetForAccount(accountID: String) {
+        owningAccountID = accountID
+        accountGeneration += 1
+        loadFlight?.cancel()
+        loadFlight = nil
+        teams = []
+        selectedTeamID = nil
+        plans = []
+        selectedPlanID = nil
+        buckets = []
+        tasks = []
+        boardLoading = false
+        boardError = nil
+        plansByTeam = [:]
+        plansError = nil
+        members = []
+        membersTeamID = nil
+        detailsByTask = [:]
+        commentsByThread = [:]
+        boardCache = [:]
+        boardOrder = []
+        state = .loading
+    }
 
     public init(
         teamsFetcher: @escaping TeamsFetcher = { try RustCore.teams() },
@@ -224,11 +256,19 @@ public final class PlannerViewModel: ObservableObject {
     private func runLoad() async {
         state = .loading
         boardError = nil
+        // A6: capture (account, generation, cache) before the fetch and
+        // verify before ALL publication/persistence (Recordings parity).
+        // The shared `loadFlight` is cancelled on switch, but an already
+        // awaited leg must still not publish into the new account.
+        let account = owningAccountID
+        let gen = accountGeneration
+        let cache = snapshots
         let fetcher = teamsFetcher
         do {
             let response = try await Task.blocking {
                 try fetcher()
             }.value
+            guard gen == accountGeneration, account == owningAccountID, cache === snapshots else { return }
             teams = response.teams
             state = response.teams.isEmpty ? .empty : .loaded
             selectedTeamID = response.teams.first?.teamId
@@ -266,6 +306,7 @@ public final class PlannerViewModel: ObservableObject {
                 clearBoard()
             }
         } catch {
+            guard gen == accountGeneration, account == owningAccountID else { return }
             state = .error(Self.message(for: error))
         }
     }
@@ -317,6 +358,9 @@ public final class PlannerViewModel: ObservableObject {
 
     /// Fetch every team's plans concurrently (plans-by-team list).
     private func loadAllPlans(_ teams: [TeamItem]) async {
+        // A6: a superseded plans sweep must not publish or snapshot.
+        let gen = accountGeneration
+        let account = owningAccountID
         let fetcher = plansFetcher
         var out: [String: [PlannerPlan]] = [:]
         var lastError: String?
@@ -335,6 +379,7 @@ public final class PlannerViewModel: ObservableObject {
                 }
             }
         }
+        guard gen == accountGeneration, account == owningAccountID else { return }
         plansByTeam = out
         plansError = !teams.isEmpty && out.isEmpty ? lastError : nil
         if !out.isEmpty { saveSnapshot() }
@@ -485,11 +530,15 @@ public final class PlannerViewModel: ObservableObject {
               let teamID = teamID(containing: planID) ?? selectedTeamID,
               teamID != membersTeamID
         else { return }
+        // A6: same-team ids across accounts must not cross-publish.
+        let gen = accountGeneration
+        let account = owningAccountID
         membersTeamID = teamID
         members = []
         Task {
             guard let resp = try? await Task.blocking(operation: { try fetcher(teamID) }).value,
-                  teamID == membersTeamID
+                  teamID == membersTeamID,
+                  gen == accountGeneration, account == owningAccountID
             else { return }
             members = resp.members.map {
                 PlannerMember(id: $0.userId.flatMap { $0.isEmpty ? nil : $0 } ?? $0.id, name: $0.displayName)
@@ -526,6 +575,10 @@ public final class PlannerViewModel: ObservableObject {
     }
 
     private func loadBoard(planID: String) async {
+        // A6: a superseded board fetch must not publish rows or write
+        // the board cache / snapshot — those belong to one account.
+        let gen = accountGeneration
+        let account = owningAccountID
         loadMembers(planID: planID)
         boardLoading = true
         boardError = nil
@@ -539,6 +592,7 @@ public final class PlannerViewModel: ObservableObject {
                 try tFetcher(planID)
             }.value
             let (buckets, tasks) = try await (bResponse, tResponse)
+            guard gen == accountGeneration, account == owningAccountID else { return }
             // Selection may have moved while fetching; only adopt when fresh.
             if planID == selectedPlanID {
                 self.buckets = buckets.buckets
@@ -549,6 +603,7 @@ public final class PlannerViewModel: ObservableObject {
             boardOrder.insert(planID, at: 0)
             saveSnapshot()
         } catch {
+            guard gen == accountGeneration, account == owningAccountID else { return }
             if planID == selectedPlanID {
                 boardError = Self.message(for: error)
             }

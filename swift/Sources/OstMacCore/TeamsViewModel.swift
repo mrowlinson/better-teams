@@ -210,6 +210,11 @@ public final class TeamsViewModel: ObservableObject {
     /// NOLOAD: last-good snapshot store (nil = memory only / demo).
     public var snapshots: SectionCache?
     static let snapshotKey = "teams"
+    /// Owning account (d1-accounts, A6): `load`/`loadQuietly` capture it
+    /// (with the generation and cache) and publish only when all three
+    /// still match — a late A tree must never replace B's rows or disk.
+    public private(set) var owningAccountID: String?
+    private var accountGeneration = 0
 
     /// Paint the last good list (launch / account switch) before any
     /// fetch; the next load revalidates behind the rows.
@@ -225,16 +230,23 @@ public final class TeamsViewModel: ObservableObject {
     /// Fetch the list.
     public func load() async {
         state = .loading
+        // A6: capture (account, generation, cache) before the fetch and
+        // verify before ALL publication/persistence (Recordings parity).
         let fetcher = fetcher
+        let account = owningAccountID
+        let gen = accountGeneration
+        let cache = snapshots
         do {
             let response = try await Task.blocking {
                 try fetcher()
             }.value
+            guard gen == accountGeneration, account == owningAccountID, cache === snapshots else { return }
             let rows = arranged(response.teams)
             teams = rows
             state = rows.isEmpty ? .empty : .loaded
-            snapshots?.save(rows, key: Self.snapshotKey)
+            cache?.save(rows, key: Self.snapshotKey)
         } catch {
+            guard gen == accountGeneration, account == owningAccountID else { return }
             state = .error(Self.message(for: error))
         }
     }
@@ -247,8 +259,19 @@ public final class TeamsViewModel: ObservableObject {
     /// Account switch (d1-accounts): drop every row + transient state.
     /// Lands on `.empty` (static, no spinner); the caller follows
     /// with `loadQuietly`.
-    public func resetForAccount() {
+    public func resetForAccount(accountID: String? = nil) {
         CoreReads.teamsCacheClear() // account switch: never serve the old team's list
+        // A6: invalidate in-flight work first — a late `sync` /
+        // `refreshOwnership` response must never repopulate the new
+        // account's rows, moderation map or visibility map.
+        owningAccountID = accountID
+        accountGeneration += 1
+        syncFlight?.cancel()
+        syncFlight = nil
+        ownershipFlight?.cancel()
+        ownershipFlight = nil
+        moderation = [:]
+        visibility = [:]
         teams = []
         createError = nil
         joiningIDs = []
@@ -268,16 +291,22 @@ public final class TeamsViewModel: ObservableObject {
     /// Fetch without the `.loading` spinner (account-switch follow-up
     /// to `resetForAccount`): state only moves when results land.
     public func loadQuietly() async {
+        // A6: same capture-and-verify as `load` (Recordings parity).
         let fetcher = fetcher
+        let account = owningAccountID
+        let gen = accountGeneration
+        let cache = snapshots
         do {
             let response = try await Task.blocking {
                 try fetcher()
             }.value
+            guard gen == accountGeneration, account == owningAccountID, cache === snapshots else { return }
             let rows = arranged(response.teams)
             teams = rows
             state = rows.isEmpty ? .empty : .loaded
-            snapshots?.save(rows, key: Self.snapshotKey)
+            cache?.save(rows, key: Self.snapshotKey)
         } catch {
+            guard gen == accountGeneration, account == owningAccountID else { return }
             state = .error(Self.message(for: error))
         }
     }
@@ -444,6 +473,11 @@ public final class TeamsViewModel: ObservableObject {
     }
 
     private func runSync(fetcher: @escaping Fetcher) async -> Bool {
+        // A6: capture (account, generation) with the fetch and verify
+        // before publication — a pre-switch sync landing post-switch
+        // must not replace the new account's tree or snapshot.
+        let gen = accountGeneration
+        let account = owningAccountID
         do {
             let response = try await Task.blocking(priority: .utility) {
                 try fetcher()
@@ -451,9 +485,11 @@ public final class TeamsViewModel: ObservableObject {
             // A menu write landed mid-fetch: this snapshot may predate
             // it, so skip rather than resurrect the optimistic edit.
             guard pendingWrites == 0 else { return true }
+            guard gen == accountGeneration, account == owningAccountID else { return true }
             apply(response.teams)
             return true
         } catch {
+            guard gen == accountGeneration, account == owningAccountID else { return false }
             if teams.isEmpty, state == .loading { state = .error(Self.message(for: error)) }
             return false
         }
@@ -494,6 +530,11 @@ public final class TeamsViewModel: ObservableObject {
     }
 
     private func runOwnership() async {
+        // A6: capture (account, generation) and re-verify every pass —
+        // a pre-switch ownership read must not mark the new account's
+        // teams owned/not-owned or rewrite its member settings.
+        let gen = accountGeneration
+        let account = owningAccountID
         let now = Date()
         let ask = teams.map(\.teamId).filter { id in
             guard let at = ownershipAskedAt[id] else { return true }
@@ -504,6 +545,7 @@ public final class TeamsViewModel: ObservableObject {
         let check = ownerCheck
         let fetch = settingsFetcher
         for id in ask {
+            guard gen == accountGeneration, account == owningAccountID else { return }
             let owns = try? await Task.blocking(priority: .utility) { try check(id) }.value
             if owns == true {
                 ownedTeamIDs.insert(id); notOwnedTeamIDs.remove(id)
@@ -557,11 +599,16 @@ public final class TeamsViewModel: ObservableObject {
     /// Read one channel's moderation settings into `moderation`.
     /// A failed read leaves the old value (never a guess).
     public func refreshModeration(teamID: String, channelID: String) async {
+        // A6: a pre-switch moderation read must not write the new
+        // account's map (moderation is keyed by team+channel alone).
+        let gen = accountGeneration
+        let account = owningAccountID
         let key = Self.moderationKey(teamID: teamID, channelID: channelID)
         let fetch = moderationFetcher
         guard let got = try? await Task.blocking(priority: .utility, operation: {
             try fetch(teamID, channelID)
         }).value else { return }
+        guard gen == accountGeneration, account == owningAccountID else { return }
         if moderation[key] != got { moderation[key] = got }
     }
 
@@ -609,10 +656,15 @@ public final class TeamsViewModel: ObservableObject {
     /// Read one team's privacy into `visibility`. A failed read leaves
     /// the old value.
     public func refreshVisibility(teamID: String) async {
+        // A6: same stale-write guard as refreshModeration (visibility is
+        // keyed by team alone).
+        let gen = accountGeneration
+        let account = owningAccountID
         let fetch = visibilityFetcher
         guard let got = try? await Task.blocking(priority: .utility, operation: {
             try fetch(teamID)
         }).value else { return }
+        guard gen == accountGeneration, account == owningAccountID else { return }
         let privacy = got.privacy
         if visibility[teamID] != privacy { visibility[teamID] = privacy }
     }

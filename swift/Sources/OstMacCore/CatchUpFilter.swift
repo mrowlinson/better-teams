@@ -365,11 +365,32 @@ public enum CatchUpPipeline {
 public final class CatchUpFeedbackStore: ObservableObject {
     @Published public private(set) var value: CatchUpFeedback
     private let defaults: UserDefaults
-    static let key = "catchup.feedback"
+    nonisolated public static let key = "catchup.feedback"
+    /// Per-account key (d1-accounts, A4): default keeps the legacy key.
+    /// Dismissals reference chats, so a global key leaks A's hides to B.
+    nonisolated public static func key(for accountID: String) -> String {
+        AccountProfile.key(key, for: accountID)
+    }
+    private var storeKey: String
 
-    public init(defaults: UserDefaults = .standard) {
+    public init(defaults: UserDefaults = .standard, key: String = CatchUpFeedbackStore.key) {
         self.defaults = defaults
-        if let data = defaults.data(forKey: Self.key),
+        self.storeKey = key
+        if let data = defaults.data(forKey: key),
+           let v = try? JSONDecoder().decode(CatchUpFeedback.self, from: data)
+        {
+            value = v
+        } else {
+            value = CatchUpFeedback()
+        }
+    }
+
+    /// d1-accounts (A4): re-key to the new account's dismissals and
+    /// reload. Same-key calls just reload (a new dismissal may have
+    /// landed through another surface).
+    public func resetForAccount(key newKey: String) {
+        storeKey = newKey
+        if let data = defaults.data(forKey: newKey),
            let v = try? JSONDecoder().decode(CatchUpFeedback.self, from: data)
         {
             value = v
@@ -391,10 +412,10 @@ public final class CatchUpFeedbackStore: ObservableObject {
 
     public func reset() {
         value = CatchUpFeedback()
-        defaults.removeObject(forKey: Self.key)
+        defaults.removeObject(forKey: storeKey)
     }
 
     private func save() {
-        if let data = try? JSONEncoder().encode(value) { defaults.set(data, forKey: Self.key) }
+        if let data = try? JSONEncoder().encode(value) { defaults.set(data, forKey: storeKey) }
     }
 }

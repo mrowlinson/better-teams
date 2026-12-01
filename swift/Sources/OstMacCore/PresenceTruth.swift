@@ -423,6 +423,11 @@ public final class PresenceTruthStore: ObservableObject {
     /// Ghost-mode gate (f1-ghost): auto-sets hold (counted) like the
     /// schedule's. Nil = live.
     public var ghost: GhostStore?
+    /// C6 privacy gate (SET-10, S3): when broadcast is off, every set —
+    /// scheduled, idle-driven AND manual locks — holds (no write, no
+    /// echo, no log). The lock still records (the user's will persists);
+    /// the write goes out on re-enable. Nil = live.
+    public var privacy: PrivacyStore?
 
     @Published public var autoAway = true {
         didSet { defaults.set(autoAway, forKey: Self.autoAwayKey) }
@@ -803,6 +808,11 @@ public final class PresenceTruthStore: ObservableObject {
         // zero phantom entries; the ghost row counts the hold).
         if let ghost, ghost.shouldSuppressPresence {
             ghost.noteHeldPresence()
+            return
+        }
+        // S3: privacy toggle enforced at the last write (covers manual
+        // locks too, which bypass PresenceStore.set by design).
+        if let privacy, !privacy.broadcastPresence {
             return
         }
         guard liveWrites, !inflight else { return }

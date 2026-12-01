@@ -69,8 +69,31 @@ public final class ContactsStore: ObservableObject {
 
     private let peopleSearcher: PeopleSearcher
     private let defaults: UserDefaults
-    private let pinKey: String
+    private var pinKey: String
     private var generation = 0
+
+    /// d1-accounts (A4): drop search rows + known details, invalidate
+    /// in-flight searches, and re-key speed-dial pins to the new
+    /// account's namespace (default keeps the legacy key). Without this
+    /// B inherits A's directory hits and pinned people.
+    public func resetForAccount(pinKey newKey: String) {
+        generation += 1
+        results = []
+        isSearching = false
+        error = nil
+        lastQuery = ""
+        known.removeAll()
+        guard newKey != pinKey else { return }
+        pinKey = newKey
+        var seen = Set<String>()
+        var clean: [String] = []
+        for id in defaults.stringArray(forKey: newKey) ?? [] {
+            guard Self.isPinnable(id) else { continue }
+            guard seen.insert(id).inserted else { continue }
+            clean.append(id)
+        }
+        pinnedIDs = clean
+    }
 
     /// Main-actor init (Swift 6): View inits are main-actor, so views
     /// can still take a default; the stored state is main-actor-isolated.
