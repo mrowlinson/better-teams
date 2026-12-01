@@ -88,7 +88,19 @@ public final class TeamsJSHost: NSObject {
     public private(set) var appSDKVersion: String?
     public private(set) var initialized = false
     /// APIs the app called that the host does not implement yet.
+    /// Bounded: past `maxUnhandled` distinct names, extras count as "other".
     public private(set) var unhandled: [String: Int] = [:]
+    static let maxUnhandled = 64
+
+    private func countUnhandled(_ fn: String) {
+        if unhandled[fn] != nil {
+            unhandled[fn, default: 0] += 1
+        } else if unhandled.count < Self.maxUnhandled {
+            unhandled[fn] = 1
+        } else {
+            unhandled["other", default: 0] += 1
+        }
+    }
     /// The app asked for meeting context (a `meeting.*` API): a meeting
     /// app opened outside a meeting. Teams shows an "open me in a
     /// meeting" state, not an error, when such an app then draws nothing.
@@ -456,7 +468,9 @@ public final class TeamsJSHost: NSObject {
             emit(fn, "", true)
         case "appInitialization.failure", "appInitialization.expectedFailure":
             let reason = (args.first as? String) ?? ""
-            emit(fn, "reason=\(reason.prefix(40))", false)
+            // Category only: page text never reaches diagnostics (the pane
+            // reason strings above stay verbatim — pinned by AppHostTests).
+            emit(fn, (reason == "AuthFailed" || reason == "Unauthorized") ? "auth" : "reported", false)
             if reason == "AuthFailed" || reason == "Unauthorized" {
                 fallBack("app reported \(reason)")
             } else if TeamsJSPolicy.isFailure(fn, reason: reason) {
@@ -493,15 +507,19 @@ public final class TeamsJSHost: NSObject {
             emit(fn, "", true)
         case "setNavBarMenu", "setUpViews", "showActionMenu":
             // Teams draws these menus in its own header; this host has
-            // none (the app keeps its in-page controls). No reply.
-            emit(fn, "", true)
+            // none (the app keeps its in-page controls). Advertised under
+            // `menus`, so answer "not implemented" instead of hanging a
+            // waiter; callers that do not wait ignore the reply.
+            respond(req, [["errorCode": 501, "message": "Not implemented."] as [String: Any]])
+            emit(fn, "unsupported", true)
         case "files.getExternalProviders":
             // No third-party storage providers (OneDrive's file browser
             // waits for this answer before it shows files).
             respond(req, [NSNull(), [Any]()])
             emit(fn, "", true)
         case "registerHandler":
-            emit(fn, (args.first as? String).map { String($0.prefix(40)) } ?? "?", false)
+            // Shape only: the handler name is page text.
+            emit(fn, Self.shape(args), false)
         case "executeDeepLink", "openLink", "pages.navigateToApp", "navigateToApp":
             openLink(req, raw: Self.linkArg(fn, args))
         case "navigateCrossDomain":
@@ -516,13 +534,14 @@ public final class TeamsJSHost: NSObject {
             // personal app or tab (Q&A) wait on this answer forever
             // unless told, as Teams tells them, that it does not apply.
             wantsMeetingContext = true
-            unhandled[fn, default: 0] += 1
+            countUnhandled(fn)
             respond(req, [["errorCode": 501, "message": "Not in a meeting."] as [String: Any]])
             emit(fn, "not in a meeting", true)
         default:
-            // Unadvertised/private API: count it, do not answer (TeamsJS
-            // gates public APIs on runtime.supports before sending).
-            unhandled[fn, default: 0] += 1
+            // Unadvertised/private API: count it (bounded), do not answer
+            // (TeamsJS gates public APIs on runtime.supports before
+            // sending; AppHostTests pins the silence as the contract).
+            countUnhandled(fn)
             emit(fn, Self.shape(args), false)
         }
     }
@@ -704,12 +723,21 @@ public final class TeamsJSHost: NSObject {
     private func handleNAA(_ data: String) {
         guard data.utf8.count <= Self.maxMessage, let d = data.data(using: .utf8),
               let m = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] else {
-            emit("nestedAppAuth.execute", "unparsed", false)
+            emit("nestedAppAuth", "unparsed", false)
             return
         }
         let method = m["method"] as? String ?? "?"
         let requestID = m["requestId"] ?? ""
-        emit("naa.\(method)", "", true)
+        // Fixed categories: the method string is page text.
+        let naaKind: String
+        switch method {
+        case "GetInitContext": naaKind = "initContext"
+        case "GetActiveAccount": naaKind = "activeAccount"
+        case "GetToken": naaKind = "token"
+        case "GetTokenPopup": naaKind = "tokenPopup"
+        default: naaKind = "unsupported"
+        }
+        emit("nestedAppAuth", naaKind, true)
         switch method {
         case "GetInitContext":
             naaReply(requestID, ["success": true, "initContext": [

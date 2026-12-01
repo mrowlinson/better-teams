@@ -81,9 +81,18 @@ final class WebAppSection: SectionProvider {
         }
     }
 
-    /// The page's current URL (the app URL for local demo pages).
+    /// The page's shareable URL (Copy Link, Open in Browser; the app URL
+    /// for local demo pages): the live page when it is a plain page of
+    /// the app — never the iframe host document or a sign-in hop, which
+    /// are relay/auth addresses, not the app. Falls back to the
+    /// registered page URL.
     private func pageURL(_ m: WindowModel) -> URL? {
-        if let u = m.frameHost.webView(key)?.url, u.scheme == "https" || u.scheme == "http" { return u }
+        if let u = m.frameHost.webView(key)?.url, u.scheme == "https" || u.scheme == "http",
+           let p = m.frameHost.page(key),
+           !m.frameHost.isIframeHostDocument(p, u),
+           !FrameHost.isSignInHost(u, m.frameHost.signInHosts) {
+            return u
+        }
         return m.frameHost.page(key)?.url
     }
 

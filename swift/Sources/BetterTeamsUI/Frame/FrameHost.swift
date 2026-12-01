@@ -13,7 +13,9 @@
 // Data store: one persistent `WKWebsiteDataStore(forIdentifier:)` per
 // account, shared by the sign-in sheet and every frame. Before the
 // first frame load, a one-time migration copies the Microsoft session
-// cookies of the old default jar into it (TeamsFrameSSO, 5 s gate).
+// cookies of the old default jar into it (TeamsFrameSSO, 5 s gate,
+// B09: once per install with a logout/removal abort gate — never into
+// every profile, and the flag is set only on success).
 // No WKProcessPool. Demo never touches disk or network: a
 // non-persistent store and local placeholder pages.
 import AppKit
@@ -134,7 +136,10 @@ public final class FramePage: NSObject {
         loadWatch.schedule { [weak self] in
             guard let self, self.state == .loading else { return }
             if self.committed {
+                // One terminal transition: painted but still loading → the
+                // page stands, the progress line goes, restore ends.
                 self.state = .loaded
+                self.restoring = false
                 return
             }
             self.web?.stopLoading()
@@ -320,16 +325,14 @@ extension FramePage: WKDownloadDelegate {
         let dir = host?.downloadsFolder ?? FrameHost.defaultDownloads()
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let name = TeamsFrameDownloads.sanitizedFilename(suggestedFilename)
-        var dest = dir.appendingPathComponent(name)
-        var n = 1
-        let base = dest.deletingPathExtension().lastPathComponent
-        let ext = dest.pathExtension
-        while FileManager.default.fileExists(atPath: dest.path) {
-            n += 1
-            dest = dir.appendingPathComponent(ext.isEmpty ? "\(base) \(n)" : "\(base) \(n).\(ext)")
-        }
+        let base = (name as NSString).deletingPathExtension
+        let ext = (name as NSString).pathExtension
+        // Atomically reserved below: two pending downloads can never be
+        // dealt the same path. Nil hands the download a cancellation
+        // (reported through didFailWithError like any other failure).
+        let dest = Self.reserveDestination(in: dir, base: base, ext: ext)
         // Listed in Files ▸ Downloads and the Transfers popover.
-        if let transfers = host?.window?.app?.transfers {
+        if let dest, let transfers = host?.window?.app?.transfers {
             let size = response.expectedContentLength > 0 ? UInt64(response.expectedContentLength) : 0
             let id = transfers.begin(FileTransfer(name: dest.lastPathComponent, direction: .download,
                                                   origin: title, path: dest.path, size: size, progress: 0))
@@ -342,6 +345,27 @@ extension FramePage: WKDownloadDelegate {
             downloads[ObjectIdentifier(download)] = (nil, dest, nil)
         }
         completionHandler(dest)
+    }
+
+    /// Atomically reserves the first free `base[ n][.ext]` in `dir` with
+    /// O_EXCL: a check-then-create here lets two pending downloads choose
+    /// the same destination. The reservation is an empty file WebKit fills;
+    /// an empty download is removed again at finish/fail. Nil: no writable
+    /// destination (missing directory, permissions, or no free name).
+    static func reserveDestination(in dir: URL, base: String, ext: String) -> URL? {
+        for n in 1...1000 {
+            let leaf = n == 1 ? (ext.isEmpty ? base : "\(base).\(ext)")
+                              : (ext.isEmpty ? "\(base) \(n)" : "\(base) \(n).\(ext)")
+            let dest = dir.appendingPathComponent(leaf)
+            let fd = dest.path.withCString { open($0, O_CREAT | O_EXCL | O_WRONLY, 0o600) }
+            guard fd >= 0 else {
+                if errno == EEXIST { continue }
+                return nil
+            }
+            close(fd)
+            return dest
+        }
+        return nil
     }
 
     public func downloadDidFinish(_ download: WKDownload) {
@@ -361,6 +385,12 @@ extension FramePage: WKDownloadDelegate {
     public func download(_ download: WKDownload, didFailWithError error: any Error, resumeData: Data?) {
         guard let d = downloads.removeValue(forKey: ObjectIdentifier(download)) else { return }
         d.obs?.invalidate()
+        // A reservation WebKit never wrote to is removed, like an empty
+        // finish: a failed download leaves no placeholder behind.
+        if let dest = d.dest,
+           (try? FileManager.default.attributesOfItem(atPath: dest.path)[.size] as? UInt64) == 0 {
+            try? FileManager.default.removeItem(at: dest)
+        }
         if let id = d.id { host?.window?.app?.transfers.fail(id, message: error.localizedDescription) }
     }
 }
@@ -470,6 +500,9 @@ public final class FrameHost {
     public func resetForAccount(_ id: String) {
         for p in pages.values { evict(p, keepState: false) }
         pages = [:]
+        for t in retireTimeouts.values { t.cancel() }
+        retireTimeouts = [:]
+        retiring = [:]
         if let popup {
             popup.stopLoading()
             popup.removeFromSuperview()
@@ -535,17 +568,39 @@ public final class FrameHost {
 
     /// Saves the account's Microsoft web session so it outlives the app
     /// (sign-in without "Stay signed in" is session-only; APPNATIVE4).
+    /// B09: invoked only after a completed sign-in, never on sheet
+    /// cancellation (see presentWebAppsSignIn).
     public func keepWebSession() {
         WebSessionKeeper.watch(dataStore)
     }
 
     /// Stable per-account store identifier (created once, persisted).
+    /// B09: single definition lives in TeamsFrameConfig (core) so
+    /// account removal and logout clear the same jar the host's web
+    /// views actually use.
     static func storeUUID(_ account: String) -> UUID {
-        let key = AccountProfile.webStoreKey(for: account)
-        if let raw = UserDefaults.standard.string(forKey: key), let id = UUID(uuidString: raw) { return id }
-        let id = UUID()
-        UserDefaults.standard.set(id.uuidString, forKey: key)
-        return id
+        TeamsFrameConfig.webStoreIdentifier(for: account)
+    }
+
+    /// B09 logout/removal purge: close every credential-capable pane,
+    /// stop in-flight SSO migration, detach the keeper, and delete the
+    /// ACTUAL identifier-backed store this host's web views use. Panes
+    /// are evicted without saving interaction state; the sign-in sheet
+    /// (owned by the shell, not the host) is dismissed by its owner on
+    /// sign-out. The keeper cannot resurrect the cleared cookies: its
+    /// observation ends with unwatch and in-flight callbacks hold the
+    /// keeper weakly.
+    public func forgetAccount() {
+        ssoGate.invalidate()
+        ssoWaiting = nil
+        for p in pages.values { evict(p, keepState: false) }
+        if let popup {
+            popup.stopLoading()
+            popup.removeFromSuperview()
+            self.popup = nil
+        }
+        WebSessionKeeper.unwatch(dataStore)
+        dataStore.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast) {}
     }
 
     // MARK: registration
@@ -688,7 +743,10 @@ public final class FrameHost {
             guard let self, let js = self.jsHosts[key.raw], js === js0, let cur = self.hosted[key.raw] else { return }
             let demo = self.isDemo
             let now = TeamsJSTransportChoice.learned(cur.appID, demo: demo)
-            if js.initialized || !(js.paint?.isBlank ?? true) {
+            // No paint report yet is inconclusive, not blank: the probe
+            // reports non-blank at ~12 s and blank at ~20 s.
+            guard let paint = js.paint else { return }
+            if js.initialized || !paint.isBlank {
                 if now == nil { TeamsJSTransportChoice.learn(cur.transport, app: cur.appID, demo: demo) }
                 return
             }
@@ -704,9 +762,9 @@ public final class FrameHost {
 
     /// Pending automatic host-mode checks, by key (one per page).
     private var hostChecks: [String: Debounce] = [:]
-    /// The transport check runs after the paint probe's first report
-    /// (12 s after the DOM is ready).
-    static let transportCheck: UInt64 = 13_000
+    /// The transport check runs after the paint probe's conclusive report:
+    /// non-blank at ~12 s, blank at ~20 s after the DOM is ready.
+    static let transportCheck: UInt64 = 21_000
 
     // MARK: native host failure watch (APPHOST-B3)
 
@@ -741,16 +799,21 @@ public final class FrameHost {
 
     private func loadRealm() {
         // One identity read per host, found or not (it is a core call).
+        // Asked only once a fetch is actually issued; a failed fetch
+        // clears the flag so a later load retries (transient network).
         guard !realmAsked else { return }
-        realmAsked = true
         guard let upn = identity()?.upn, !upn.isEmpty,
               let enc = upn.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(["/"])),
               let url = URL(string: "https://login.microsoftonline.com/common/userrealm/\(enc)?api-version=2.1")
         else { return }
+        realmAsked = true
         Task { @MainActor [weak self] in
             // Public realm discovery (no token); the answer names the IdP.
             guard let (data, _) = try? await URLSession.shared.data(from: url),
-                  let host = TeamsJSPolicy.federatedHost(realmJSON: data) else { return }
+                  let host = TeamsJSPolicy.federatedHost(realmJSON: data) else {
+                self?.realmAsked = false
+                return
+            }
             self?.signInHosts = [host]
         }
     }
@@ -780,8 +843,11 @@ public final class FrameHost {
         let t = Task { @MainActor [weak self] in
             let r = await TeamsAppService.sites(profile: profile, groupID: g)
             guard let self else { return }
-            self.sitesDone.insert(key)
+            // Done being looked up: a failure marks nothing, so the next
+            // load retries instead of running on empty placeholders.
+            self.siteTasks.removeValue(forKey: key)
             guard case .success(let found) = r else { return }
+            self.sitesDone.insert(key)
             if let root = found.root { self.sites.root = root }
             if let my = found.mySite { self.sites.mySite = my }
             if let g, let team = found.teamSite { self.teamSites[g] = team }
@@ -805,12 +871,17 @@ public final class FrameHost {
             guard self.jsHosts[key.raw] === js0, let page = self.pages[key.raw] else { return }
             // Offline or mid-load: no verdict (the page shows its state).
             guard page.state == .loaded else { return }
-            guard js0.paint?.isBlank ?? true, let web = page.web else { return }
+            guard js0.paint?.isBlank ?? true else { return }
+            // A hidden view's pixels are not observable: no verdict from
+            // them, and never transport learning from them.
+            guard let web = page.web, web.window != nil else { return }
             // The DOM probe misses some pages (reloads, shadow DOM): the
-            // view's own pixels decide before switching.
-            Task { @MainActor [weak self] in
-                let ink = await Self.inkFraction(web)
-                guard let self, self.jsHosts[key.raw] === js0, ink.map({ $0 < Self.blankInk }) ?? true else { return }
+            // view's own pixels decide before switching. A failed snapshot
+            // is no evidence: it ends the check without a verdict.
+            Task { @MainActor [weak self, weak web] in
+                guard let self, let web, self.jsHosts[key.raw] === js0,
+                      let ink = await Self.inkFraction(web) else { return }
+                guard ink < Self.blankInk else { return }
                 self.blankPage(key)
             }
         }
@@ -1243,7 +1314,9 @@ public final class FrameHost {
     // MARK: attach / detach (§7.3 ownership)
 
     /// Shows `key` in `container`, creating or restoring its view. Moves
-    /// a view shown elsewhere (one parent, ever).
+    /// a view shown elsewhere (one parent, ever). Idempotent: a SwiftUI
+    /// update that changes nothing rebalances nothing (and must not
+    /// refresh `lastUsed`, or idle unload would never fire).
     public func attach(_ key: FrameKey, to container: NSView) {
         guard let p = pages[key.raw] else { return }
         // Paused in the background: stays out of the window until Better
@@ -1252,19 +1325,21 @@ public final class FrameHost {
             p.pausedContainer = container
             return
         }
+        let isNew = p.web == nil
         let web = p.web ?? makeView(p)
-        if web.superview !== container {
+        let moved = isNew || web.superview !== container
+        if moved {
             web.removeFromSuperview()
             web.frame = container.bounds
             web.autoresizingMask = [.width, .height]
             container.addSubview(web)
+            p.lastUsed = Date()
         }
-        p.lastUsed = Date()
         if p.suspended {
             p.suspended = false
             web.setAllMediaPlaybackSuspended(false, completionHandler: nil)
         }
-        rebalance()
+        if moved { rebalance() }
     }
 
     /// Removes `key`'s view from `container` without destroying it.
@@ -1286,12 +1361,15 @@ public final class FrameHost {
 
     /// The page's picture as it leaves the screen (`FramePage.snapshot`).
     /// Best effort: no snapshot falls back to the loading pane. A page
-    /// still restoring keeps the picture it is standing in with.
+    /// still restoring keeps the picture it is standing in with. Late
+    /// results land only on the web view that posed for them: a rehosted
+    /// or evicted page never inherits another view's pixels.
     func captureSnapshot(_ key: FrameKey) {
         guard let p = pages[key.raw], let web = p.web, web.window != nil,
               p.committed, !p.restoring else { return }
-        web.takeSnapshot(with: nil) { [weak p] image, _ in
-            if let image { p?.snapshot = image }
+        web.takeSnapshot(with: nil) { [weak p, weak web] image, _ in
+            guard let p, let web, p.web === web else { return }
+            if let image { p.snapshot = image }
         }
     }
 
@@ -1338,6 +1416,11 @@ public final class FrameHost {
         }
         for k in FramePolicy.evict(residents, cap: keepInMemory, pressure: pressure) {
             guard let p = pages[k] else { continue }
+            // An active transfer, call capture, or microphone use pins the
+            // page: downloads are page-owned (their delegate is the page,
+            // not the view) and survive eviction, but must never be
+            // orphaned mid-transfer by capacity or pressure eviction.
+            guard canUnload(p) else { continue }
             evict(p, keepState: true)
             // Under memory pressure the stand-in picture goes too.
             if pressure != .normal { p.snapshot = nil }
@@ -1487,9 +1570,18 @@ public final class FrameHost {
         for p in pages.values where !p.isOnScreen { p.snapshot = nil }
     }
 
-    /// `evicted`: interaction state + URL saved, view released.
+    /// `evicted`: interaction state + URL saved, view released. An
+    /// explicit unload (`keepState: false`) clears saved state, URL and
+    /// picture even when the page has no view to release.
     private func evict(_ p: FramePage, keepState: Bool) {
-        guard let web = p.web else { return }
+        guard let web = p.web else {
+            if !keepState {
+                p.savedInteraction = nil
+                p.savedURL = nil
+                p.snapshot = nil
+            }
+            return
+        }
         if keepState {
             p.savedInteraction = web.interactionState
             p.savedURL = web.url
@@ -1528,24 +1620,23 @@ public final class FrameHost {
     /// alive at full size (140-250 MB) for minutes; one round trip in an
     /// isolated world (never the page's own) wakes it, so the release
     /// lets it exit (seconds, not minutes). Released after the answer, or
-    /// after 5 s at most.
+    /// after 5 s at most: one cancellable sleep, never a main-queue spin.
     private var retiring: [Int: WKWebView] = [:]
+    private var retireTimeouts: [Int: Task<Void, Never>] = [:]
     private var retireSeq = 0
 
     private func retire(_ web: WKWebView) {
         retireSeq += 1
         let id = retireSeq
         retiring[id] = web
-        web.evaluateJavaScript("0", in: nil, in: .defaultClient) { [weak self] _ in
-            self?.retiring[id] = nil
+        retireTimeouts[id] = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            guard !Task.isCancelled else { return }
+            self?.retireTimeouts.removeValue(forKey: id)
+            self?.retiring.removeValue(forKey: id)
         }
-        // The 5 s backstop for a page that never answers, re-checked per
-        // main-queue turn (R7: no sleeps); same cap as before.
-        Task { @MainActor [weak self] in
-            let deadline = Date().addingTimeInterval(5)
-            while Date() < deadline, self?.retiring[id] != nil {
-                await withCheckedContinuation { c in DispatchQueue.main.async { c.resume() } }
-            }
+        web.evaluateJavaScript("0", in: nil, in: .defaultClient) { [weak self] _ in
+            self?.retireTimeouts.removeValue(forKey: id)?.cancel()
             self?.retiring[id] = nil
         }
     }
@@ -1562,7 +1653,10 @@ public final class FrameHost {
         // script, timers or layout until it is shown again (APPEFF R3).
         config.preferences.inactiveSchedulingPolicy = .suspend
         // Telemetry / analytics beacons never leave a pane (APPEFF R5).
-        if !isDemo { PaneContentRules.apply(to: config.userContentController) }
+        // A first navigation waits for the compiled rules (the pane shows
+        // its loading state meanwhile); a failed compile was logged and
+        // loads unprotected rather than hanging the pane.
+        let rulesReady = isDemo || PaneContentRules.apply(to: config.userContentController)
         var js: TeamsJSHost?
         if let l = hosted[p.key.raw] {
             let h = makeJSHost(l, key: p.key)
@@ -1584,7 +1678,27 @@ public final class FrameHost {
         p.observe(web)
         startPressureMonitor()
         startActivityMonitor()
-        if let saved = p.savedInteraction, !isDemo, Self.restoresInteraction(transport: js?.transport) {
+        let transport = js?.transport
+        if !rulesReady {
+            // Rules still compiling: the loading pane stands in until
+            // they settle, bound to this exact view (an evict or rehost
+            // meanwhile starts its own load instead).
+            p.state = .loading
+            PaneContentRules.onReady { [weak self, weak p] in
+                guard let self, let p, p.web === web else { return }
+                self.beginLoad(p, in: web, jsTransport: transport)
+            }
+        } else {
+            beginLoad(p, in: web, jsTransport: transport)
+        }
+        // Re-created after eviction: its last picture stands in.
+        p.restoring = p.snapshot != nil
+        return web
+    }
+
+    /// A fresh view's first load: the saved restore, else the page.
+    private func beginLoad(_ p: FramePage, in web: WKWebView, jsTransport: TeamsJSTransport?) {
+        if let saved = p.savedInteraction, !isDemo, Self.restoresInteraction(transport: jsTransport) {
             web.interactionState = saved
             p.savedInteraction = nil
             p.state = .loading
@@ -1595,9 +1709,6 @@ public final class FrameHost {
             p.savedInteraction = nil
             load(p, in: web)
         }
-        // Re-created after eviction: its last picture stands in.
-        p.restoring = p.snapshot != nil
-        return web
     }
 
     /// Whether an evicted page comes back from its saved interaction
@@ -1664,15 +1775,44 @@ public final class FrameHost {
 
     private var ssoKey: String { AccountProfile.webStoreSSOMigratedKey(for: accountKey) }
 
+    /// B09: abortable-migration epoch. The cookie-copy loop reads it off
+    /// the main actor; logout/removal (forgetAccount) invalidates it so
+    /// an in-flight legacy copy stops instead of landing afterwards.
+    private final class SSOMigrationGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var epoch = 0
+        func current() -> Int { lock.lock(); defer { lock.unlock() }; return epoch }
+        func invalidate() { lock.lock(); defer { lock.unlock() }; epoch += 1 }
+        func isCurrent(_ epoch: Int) -> Bool { current() == epoch }
+    }
+    private let ssoGate = SSOMigrationGate()
+
     /// Copies the old default jar's Microsoft cookies into the account
-    /// store once (5 s gate), then loads everything that waited.
+    /// store at most once per install (5 s gate), then loads everything
+    /// that waited. B09: the legacy jar cannot be attributed to a
+    /// verified identity, so it is never migrated into every profile —
+    /// the per-account legacy flag still skips, and a global claim lets
+    /// exactly one profile migrate. A timed-out run releases the claim
+    /// so a later load retries; logout/removal mid-copy aborts it and
+    /// drops the waiting pages (their panes close with the account).
     private func migrateSSO(then first: FramePage) {
         ssoWaiting = [first]
         let store = dataStore
+        let gate = ssoGate
+        let epoch = gate.current()
+        let migratedKey = ssoKey
         Task { @MainActor [weak self] in
-            _ = await TeamsFrameSSO.bootstrapWithTimeout(into: store, seconds: 5)
-            guard let self else { return }
-            UserDefaults.standard.set(true, forKey: self.ssoKey)
+            if TeamsFrameSSO.claimSSOMigration() {
+                let result = await TeamsFrameSSO.bootstrapWithTimeout(
+                    into: store, seconds: 5,
+                    isCurrent: { [weak gate] in gate?.isCurrent(epoch) ?? false })
+                if result.timedOut {
+                    TeamsFrameSSO.releaseSSOMigration()
+                } else {
+                    UserDefaults.standard.set(true, forKey: migratedKey)
+                }
+            }
+            guard let self, gate.isCurrent(epoch) else { return }
             let waiting = self.ssoWaiting ?? []
             self.ssoWaiting = nil
             for p in waiting { if let web = p.web { self.load(p, in: web) } }

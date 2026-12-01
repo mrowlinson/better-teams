@@ -207,6 +207,8 @@ final class CalendarSection: SectionProvider, InspectorCapable {
 
     static func confirmCancel(_ meeting: MeetingItem, _ m: WindowModel) {
         guard let week = m.app?.calWeek else { return }
+        // B10: overlaid-calendar rows are read-only — no cancel sheet.
+        guard week.overlayCalendarID(for: meeting.id) == nil else { return }
         m.dismissSheet()
         m.confirm(title: "Cancel \u{201C}\(meeting.subject)\u{201D}?",
                   message: "The meeting is removed from everyone\u{2019}s calendar.",
@@ -219,6 +221,9 @@ final class CalendarSection: SectionProvider, InspectorCapable {
     }
 
     static func edit(_ meeting: MeetingItem, _ m: WindowModel) {
+        // B10: overlaid-calendar rows are read-only — no edit sheet.
+        // (The store refuses too; this keeps the sheet from opening.)
+        if let week = m.app?.calWeek, week.overlayCalendarID(for: meeting.id) != nil { return }
         m.dismissSheet()
         m.presentSheet(SheetRequest(CalendarCommands.editSheet, in: .calendar, arg: meeting.id))
     }

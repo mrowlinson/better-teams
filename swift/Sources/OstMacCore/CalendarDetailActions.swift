@@ -20,21 +20,32 @@ extension CalendarWeekStore {
             return false
         }
         let id = row.id
+        // B10 initiation binding: the mailbox at initiation, plus this
+        // event's write generation. A switch mid-flight, or a newer
+        // same-event write, drops this op's local application (the
+        // server write already landed or failed closed on its own).
+        let account = accountID
+        personalGen[id, default: 0] &+= 1
+        let gen = personalGen[id]!
         let snap = snapshotEntity(id: id)
         let change: (MeetingItem) -> MeetingItem? = { patch.applied(to: $0) }
         mutateRows({ $0.id == id }, change)
         personalError = nil
         if localEdits { return true }
         let runner = runners.update
-        let account = accountID
         do {
             var updated = try await Task.blocking { try runner(id, patch) }.value
-            if let r = patch.reminderMinutes, r < 0, updated.info?.reminderMinutes != nil,
-               account == accountID {
+            // B10 stale drop: a switch or a newer same-event write owns
+            // the rows now. The server write landed; report success
+            // without touching B's (or the newer op's) state.
+            guard gen == personalGen[id], account == accountID else { return true }
+            if let r = patch.reminderMinutes, r < 0, updated.info?.reminderMinutes != nil {
                 // Reminder off: confirm with a fresh read (the PATCH reply
-                // can still carry the old reminder).
+                // can still carry the old reminder). This is a second
+                // request in the same op: re-verify currency first (B10).
                 let detail = runners.detail
                 let fresh: CalendarEventDetail? = try? await Task.blocking { try detail(id) }.value
+                guard gen == personalGen[id], account == accountID else { return true }
                 if let fresh { updated = fresh.event }
                 if updated.info?.reminderMinutes != nil {
                     personalError = "Outlook kept the reminder on for this event"
@@ -47,7 +58,10 @@ extension CalendarWeekStore {
             mutateRows({ $0.id == id }, { _ in final })
             return true
         } catch {
-            guard account == accountID else { return false }
+            // B10 stale drop: never restore A's snapshot or surface A's
+            // error under B (or over a newer same-event write — the
+            // CAS restore below already skips touched copies).
+            guard gen == personalGen[id], account == accountID else { return false }
             // Per-entity restore: only this row's copies roll back, and
             // only where no concurrent edit has since touched them.
             let stateAfterMutation = restoreEntity(snap, id: id, change: change)
@@ -101,13 +115,14 @@ extension CalendarWeekStore {
             forwardError = Self.readOnlyOverlayMessage
             return false
         }
+        // B10 initiation binding: A's error must not surface under B.
+        let account = accountID
         forwardError = nil
         if localEdits { return true }
         forwarding = true
         defer { forwarding = false }
         let runner = runners.forward
         let id = row.id
-        let account = accountID
         do {
             try await Task.blocking { try runner(id, to, comment) }.value
             return true
@@ -144,6 +159,8 @@ extension CalendarWeekStore {
             removeError = Self.readOnlyOverlayMessage
             return
         }
+        // B10 initiation binding for the failure path below.
+        let account = accountID
         if decline {
             respond(to: row, .decline, series: series)
             return
@@ -164,13 +181,13 @@ extension CalendarWeekStore {
         removeError = nil
         if localEdits { return }
         let runner = runners.remove
-        let account = accountID
         Task {
             do {
                 try await Task.blocking { try runner(target) }.value
             } catch {
-                // A failure that lands after an account switch must not
-                // restore the old mailbox's rows over the new account.
+                // B10 stale drop: A's snapshots and error stay with A —
+                // a failure landing after a switch must not restore the
+                // old mailbox's rows over the new account.
                 guard account == accountID else { return }
                 for (id, snap) in zip(ids, snaps) {
                     _ = restoreEntity(snap, id: id, change: removeChange)
@@ -278,6 +295,10 @@ extension CalendarWeekStore {
         }
         guard !creating else { return nil }
         createError = nil
+        // B10 initiation binding (/me POST; see meetNow): a switch
+        // mid-flight creates the event in the wrong mailbox. Stale
+        // completions are compensated and never inserted locally.
+        let account = accountID
         let row: MeetingItem
         if localEdits {
             meetNowCount += 1
@@ -308,9 +329,13 @@ extension CalendarWeekStore {
                 createError = Self.message(for: error)
                 return nil
             }
-            // A creation that lands after an account switch belongs to
-            // the old mailbox: report it, never insert it here.
-            guard account == accountID else { return row }
+            // A creation landing after a switch belongs to the old
+            // mailbox: compensate server-side and report nil rather
+            // than leaking the row (or the server event) cross-account.
+            guard account == accountID else {
+                await CalendarWeekStore.compensateStaleCreate(row, remove: runners.remove)
+                return nil
+            }
         }
         insert(row)
         return row
@@ -361,12 +386,13 @@ extension CalendarWeekStore {
             return false
         }
         guard !webinarSaving else { return false }
+        // B10 initiation binding: A's error must not surface under B.
+        let account = accountID
         webinarSaveError = nil
         if localEdits { return true }
         webinarSaving = true
         defer { webinarSaving = false }
         let runner = runners.updateWebinar
-        let account = accountID
         do {
             try await Task.blocking { try runner(id, patch) }.value
             return true
@@ -480,8 +506,17 @@ extension CalendarWeekStore {
     public func setOverlay(id: String, on: Bool) {
         if on { overlayIDs.insert(id) } else {
             overlayIDs.remove(id)
+            // B10: clearing an overlay must not leave its cached details
+            // behind as apparently-writable primary-calendar events.
+            // Evict them with the overlay (refetchable on demand).
+            let ids = Set((overlayMeetings[id] ?? []).map(\.id)
+                + (overlayMonthMeetings[id] ?? []).map(\.id))
             overlayMeetings[id] = nil
             overlayMonthMeetings[id] = nil
+            for e in ids {
+                details.removeValue(forKey: e)
+                detailErrors.removeValue(forKey: e)
+            }
         }
         refreshOverlay()
         refreshMonthOverlay()

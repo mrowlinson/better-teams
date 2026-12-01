@@ -178,9 +178,13 @@ private struct FrameWebView: NSViewRepresentable {
     }
 
     func updateNSView(_ v: FrameContainerView, context: Context) {
-        if v.key != key {
-            host.detach(v.key, from: v)
+        // Rebind the container explicitly: the old host lets go first,
+        // then the container names its new key and host. Detaching on the
+        // new host would be a no-op that leaks the old host's view.
+        if v.key != key || v.host !== host {
+            v.host?.detach(v.key, from: v)
             v.key = key
+            v.host = host
         }
         host.attach(key, to: v)
     }

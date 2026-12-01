@@ -355,15 +355,22 @@ struct EventMoreMenu: View {
     let detail: CalendarEventDetail?
     @ObservedObject var week: CalendarWeekStore
 
+    /// B10: overlaid-calendar rows are read-only — personal fields
+    /// (show as, reminder, categories, private) stay hidden here, as in
+    /// EventPersonalGroup itself. Apps / Print / Download are reads.
+    private var isOverlay: Bool { week.overlayCalendarID(for: meeting.id) != nil }
+
     var body: some View {
         let personal = EventPersonalGroup(meeting: meeting, week: week)
         let files = EventFilesGroup(meeting: meeting, detail: detail, info: meeting.info)
         Menu {
-            Menu("Show As") { personal.showAsItems }
-            Menu("Reminder") { personal.reminderItems }
-            Menu("Categorize") { personal.categorizeItems }
-            Toggle("Private", isOn: personal.privateBinding)
-            Divider()
+            if !isOverlay {
+                Menu("Show As") { personal.showAsItems }
+                Menu("Reminder") { personal.reminderItems }
+                Menu("Categorize") { personal.categorizeItems }
+                Toggle("Private", isOn: personal.privateBinding)
+                Divider()
+            }
             Menu("Apps") { files.appsItems }
             Button("Print\u{2026}") { CalendarPrinting.print(meeting, detail: detail) }
             Button("Download (.ics)\u{2026}") { CalendarICSSave.save(meeting, detail: detail) }

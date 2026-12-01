@@ -37,6 +37,19 @@ public enum TeamsFrameConfig {
             bytes[8], bytes[9], bytes[10], bytes[11],
             bytes[12], bytes[13], bytes[14], bytes[15]))
     }
+    /// Canonical per-account WebKit store identifier shared with the UI
+    /// frame host (B09 single definition): the host's `dataStore` and
+    /// account-removal/logout clearing must name the SAME store, or the
+    /// purge deletes the wrong jar and the real session survives.
+    /// Random per-account UUID, persisted under `bt.webStore.<profile>`.
+    public static func webStoreIdentifier(for profile: String) -> UUID {
+        let key = "bt.webStore.\(profile)"
+        if let raw = UserDefaults.standard.string(forKey: key), let id = UUID(uuidString: raw) { return id }
+        let id = UUID()
+        UserDefaults.standard.set(id.uuidString, forKey: key)
+        return id
+    }
+
     public static let keepAliveMinutesKey = "teamsFrameKeepAliveMinutes"
     public static let defaultKeepAliveMinutes = 15
 
@@ -288,18 +301,41 @@ public enum TeamsFrameSSO {
         }
     }
 
-    /// Delete one account's website data (cookies, storage) for its
-    /// per-profile store: account removal leaves nothing behind.
+    /// B09: the legacy SSO migration runs at most once per install
+    /// (not once per profile — the legacy jar cannot be attributed to a
+    /// verified identity, so it must never be copied into every
+    /// profile's store). First caller wins; a timed-out run releases
+    /// the claim so a later load can retry.
+    public static let ssoMigrationKey = "bt.webStore.ssoMigrated"
+
+    public static func claimSSOMigration(defaults: UserDefaults = .standard) -> Bool {
+        if defaults.bool(forKey: ssoMigrationKey) { return false }
+        defaults.set(true, forKey: ssoMigrationKey)
+        return true
+    }
+
+    public static func releaseSSOMigration(defaults: UserDefaults = .standard) {
+        defaults.removeObject(forKey: ssoMigrationKey)
+    }
+
+    /// Delete one account's website data (cookies, storage) for BOTH of
+    /// its per-profile stores: the core frame jar AND the canonical UI
+    /// host jar the web views actually use (B09 — these had different
+    /// identifiers, so removal cleared the wrong one). Also drops the
+    /// persisted store identifier and migration flags for the profile.
     /// Unknown/missing profile data = success.
     public static func removeAccountData(profile: String) async {
-        let store = WKWebsiteDataStore(
-            forIdentifier: TeamsFrameConfig.dataStoreIdentifier(
-                for: profile))
-        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-            store.removeData(
-                ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(),
-                modifiedSince: .distantPast) { cont.resume() }
+        for id in [TeamsFrameConfig.dataStoreIdentifier(for: profile),
+                   TeamsFrameConfig.webStoreIdentifier(for: profile)] {
+            let store = WKWebsiteDataStore(forIdentifier: id)
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                store.removeData(
+                    ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(),
+                    modifiedSince: .distantPast) { cont.resume() }
+            }
         }
+        UserDefaults.standard.removeObject(forKey: "bt.webStore.\(profile)")
+        UserDefaults.standard.removeObject(forKey: "bt.webStore.ssoMigrated.\(profile)")
     }
 }
 

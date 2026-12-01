@@ -322,6 +322,18 @@ public final class ShellWindowController: NSWindowController, NSWindowDelegate, 
         NotificationCenter.default.publisher(for: .showSignIn)
             .sink { [weak self] _ in self?.presentSignInSheet() }
             .store(in: &cancellables)
+        // B09: explicit sign-out / account removal for the profile this
+        // shell's frame host serves: close credential panes and purge
+        // the identifier-backed store (core already cleared its jars).
+        NotificationCenter.default.publisher(for: .btPurgeWebSession)
+            .sink { [weak self] note in
+                guard let self,
+                      let profile = note.userInfo?["profile"] as? String,
+                      profile == self.model.frameHost.accountKey
+                else { return }
+                self.model.frameHost.forgetAccount()
+            }
+            .store(in: &cancellables)
         // B01 verified account transition (switch, add, removal
         // fallthrough, cold-launch rebuild): the domain stores were just
         // replaced, so rebind the window composition and re-subscribe.
@@ -770,9 +782,13 @@ public final class ShellWindowController: NSWindowController, NSWindowDelegate, 
         bringForward()
         let model = self.model
         let sheet = WebAuthSheet(web: model.frameHost.makeSignInWebView(), start: url,
-                                 redirectURI: FrameHost.webAppsSignedInPrefix) { _ in
+                                 redirectURI: FrameHost.webAppsSignedInPrefix) { callbackURL in
             model.dismissSheet()
-            model.frameHost.keepWebSession()
+            // B09: only a completed sign-in extends the web session —
+            // cancelling the sheet must not persist anything.
+            if callbackURL != nil {
+                model.frameHost.keepWebSession()
+            }
         }
         sheets.present(sheet, request: SheetRequest("webAppsSignIn", in: model.nav.section))
     }

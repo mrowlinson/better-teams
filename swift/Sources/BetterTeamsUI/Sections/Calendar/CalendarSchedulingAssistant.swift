@@ -307,7 +307,8 @@ struct SchedulingAssistantSheet: View {
                             .monospacedDigit()
                         Text(conflictLabel(item)).foregroundStyle(.secondary).lineLimit(1)
                         Spacer()
-                        if let meeting, meeting.isOrganizer, !meeting.isAllDay {
+                        if let meeting, meeting.isOrganizer, !meeting.isAllDay,
+                            week.overlayCalendarID(for: meeting.id) == nil {
                             Button("Move Meeting Here") { move(meeting, to: slot) }
                                 .disabled(week.updating)
                         } else {
@@ -339,7 +340,8 @@ struct SchedulingAssistantSheet: View {
                      : "\(busy.count) busy: " + busy.map { displayName($0.email.lowercased()) }.joined(separator: ", "))
                     .foregroundStyle(.secondary).lineLimit(1)
                 Spacer()
-                if let meeting, meeting.isOrganizer, !meeting.isAllDay {
+                if let meeting, meeting.isOrganizer, !meeting.isAllDay,
+                    week.overlayCalendarID(for: meeting.id) == nil {
                     Button("Move Meeting Here") { move(meeting, to: b) }.disabled(week.updating)
                 } else {
                     Button("New Meeting at This Time") { newMeeting(b) }

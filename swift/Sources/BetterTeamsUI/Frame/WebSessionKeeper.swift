@@ -48,6 +48,15 @@ final class WebSessionKeeper: NSObject, WKHTTPCookieStoreObserver {
         return out?.isSessionOnly == false ? out : nil
     }
 
+    /// Detach the keeper for `store`: drops our strong reference so the
+    /// weak observer registration ends with it. B09: after logout/removal
+    /// clears the store, no in-flight keeper callback may rewrite it —
+    /// detached keepers deallocate (in-flight callbacks hold `self`
+    /// weakly) instead of resurrecting cleared cookies.
+    static func unwatch(_ store: WKWebsiteDataStore) {
+        keepers.removeValue(forKey: ObjectIdentifier(store))
+    }
+
     private weak var store: WKHTTPCookieStore?
     private var busy = false
 

@@ -201,7 +201,7 @@ struct EventDetailsView: View {
             CalendarFactRow(symbol: "mappin.and.ellipse") {
                 if let place = m.info?.location {
                     Text(place).textSelection(.enabled)
-                } else if m.isOrganizer {
+                } else if m.isOrganizer, week.overlayCalendarID(for: m.id) == nil {
                     Button("Add a room") { roomShown = true }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
@@ -215,7 +215,8 @@ struct EventDetailsView: View {
                 if !rooms.isEmpty {
                     Text("Rooms: " + rooms.map(\.name).joined(separator: ", ")).foregroundStyle(.secondary)
                 }
-                if m.isOrganizer, m.info?.location != nil {
+                // B10: overlay rows are read-only — no room booking into the wrong mailbox.
+                if m.isOrganizer, m.info?.location != nil, week.overlayCalendarID(for: m.id) == nil {
                     Button("Add a room") { roomShown = true }
                         .buttonStyle(.bordered)
                         .controlSize(.small)

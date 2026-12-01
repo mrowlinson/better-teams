@@ -69,9 +69,16 @@ final class CoreTokenBroker: TeamsJSTokenBroker {
         return true
     }
 
-    /// First line, no request detail (core errors never carry tokens).
+    /// Typed, bounded failure categories for the page. Never the raw grant
+    /// text: truncation is not redaction (it can carry identifiers,
+    /// tenants, or request detail). The raw text is logged privately.
     static func userMessage(_ detail: String) -> String {
-        String(detail.split(separator: "\n").first ?? "Token request failed.").prefix(200).description
+        // The consent signal must survive categorization: the host offers
+        // the consent sheet when this exact category comes back.
+        if TeamsJSPolicy.needsConsent(detail) { return "consent_required" }
+        if isTransient(detail) { return "The token service is unreachable. Check your connection and retry." }
+        Log.launch.error("token request failed: \(detail, privacy: .private)")
+        return "Token request failed."
     }
 }
 
@@ -79,6 +86,21 @@ final class CoreTokenBroker: TeamsJSTokenBroker {
 @MainActor
 final class DemoTokenBroker: TeamsJSTokenBroker {
     static let fakeToken = "demo-token-not-a-real-credential"
+
+    /// A well-formed but unsigned demo JWT (alg none, issuer demo.invalid):
+    /// MSAL rejects an empty id token, so the fixture carries a
+    /// protocol-shaped placeholder instead of nothing. Never a credential.
+    static let fakeIDToken: String = {
+        func b64(_ s: String) -> String {
+            Data(s.utf8).base64EncodedString()
+                .replacingOccurrences(of: "+", with: "-")
+                .replacingOccurrences(of: "/", with: "_")
+                .replacingOccurrences(of: "=", with: "")
+        }
+        let header = b64(#"{"alg":"none","typ":"JWT"}"#)
+        let payload = b64(#"{"aud":"demo","iss":"https://demo.invalid","sub":"demo-user","name":"Alex Morgan","tid":"00000000-0000-0000-0000-00000000c0de"}"#)
+        return "\(header).\(payload)."
+    }()
 
     func authToken(resource: String) async -> TeamsJSTokenResult {
         .token(Self.fakeToken, expiresIn: 3600)
@@ -88,7 +110,7 @@ final class DemoTokenBroker: TeamsJSTokenBroker {
         guard CoreTokenBroker.isHTTPSOrigin(origin) else {
             return .failure("Token request refused by host.", transient: false)
         }
-        return .token(Self.fakeToken, expiresIn: 3600)
+        return .token(Self.fakeToken, expiresIn: 3600, idToken: Self.fakeIDToken)
     }
 }
 

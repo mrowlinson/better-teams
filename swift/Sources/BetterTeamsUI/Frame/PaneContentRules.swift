@@ -11,6 +11,7 @@
 // (the Application Insights SDK, Tag Manager, Segment's loader) are not
 // blocked; only their ingestion hosts are.
 import Foundation
+import OstMacCore
 import WebKit
 
 @MainActor
@@ -82,23 +83,46 @@ enum PaneContentRules {
     private static var compiling = false
     private static var failed = false
     private static var waiting: [WeakController] = []
+    private static var readyHandlers: [@MainActor () -> Void] = []
+
+    /// The rules are compiled and applied to new panes.
+    static var ready: Bool { list != nil }
+    /// Compilation failed: panes load unprotected (logged, visible here).
+    static var blockingUnavailable: Bool { failed }
 
     /// Adds the rules to a pane's controller: now, or as soon as they are
-    /// compiled (the first pane of a launch may start before that).
-    static func apply(to controller: WKUserContentController) {
+    /// compiled (the first pane of a launch may start before that). False
+    /// when the rules are not ready yet (the caller defers its first load
+    /// through `onReady`); a failed compile is reported, never silent.
+    @discardableResult
+    static func apply(to controller: WKUserContentController) -> Bool {
         if let list {
             controller.add(list)
+            return true
+        }
+        // Failed: logged in prepare(); panes proceed unprotected rather
+        // than hang on rules that will never come.
+        if failed { return true }
+        waiting.append(WeakController(controller))
+        prepare()
+        return false
+    }
+
+    /// Runs `f` once rule compilation settles, now or later — on compile
+    /// failure too, so a deferred first load never waits forever.
+    static func onReady(_ f: @escaping @MainActor () -> Void) {
+        if list != nil || failed {
+            f()
             return
         }
-        guard !failed else { return }
-        waiting.append(WeakController(controller))
+        readyHandlers.append(f)
         prepare()
     }
 
     /// Compiles the rules once per launch (milliseconds) into a store in
     /// the temporary folder: nothing in the user's Library.
     static func prepare() {
-        guard list == nil, !compiling, !failed else { return }
+        guard list == nil, !compiling, !failed else { drainSettled(); return }
         compiling = true
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("bt-pane-rules", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -109,17 +133,30 @@ enum PaneContentRules {
                 guard let compiled else {
                     failed = true
                     waiting = []
+                    Log.launch.error("pane telemetry rules failed to compile; loading unprotected")
+                    drainSettled()
                     return
                 }
                 list = compiled
                 for w in waiting { w.controller?.add(compiled) }
                 waiting = []
+                drainSettled()
             }
         }
         if store == nil {
             compiling = false
             failed = true
+            Log.launch.error("pane telemetry rules failed to compile; loading unprotected")
+            drainSettled()
         }
+    }
+
+    /// Runs deferred first loads after the compile settles either way.
+    private static func drainSettled() {
+        guard list != nil || failed else { return }
+        let handlers = readyHandlers
+        readyHandlers = []
+        for f in handlers { f() }
     }
 
     /// The compiled list, once ready (tests).

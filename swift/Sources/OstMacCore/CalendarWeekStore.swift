@@ -288,6 +288,10 @@ public final class CalendarWeekStore: ObservableObject {
     var overlayWeekGeneration: UInt64 = 0
     var overlayMonthGeneration: UInt64 = 0
     var freeBusyGeneration: UInt64 = 0
+    /// B10 per-event write generation: concurrent personal-field writes
+    /// to the same event apply only the newest op's server read-back; a
+    /// stale success is dropped (its write already landed server-side).
+    var personalGen: [String: UInt64] = [:]
     /// Categories fetch in flight (C9: blocks refetch storms while the
     /// first read runs; `categoriesLoaded` sets only on success).
     var categoriesLoading = false
@@ -653,6 +657,8 @@ public final class CalendarWeekStore: ObservableObject {
         let runner = cancelRunner
         cancelError = nil
         cancelingID = eventID
+        // B10 initiation binding: a switch mid-flight still clears the
+        // in-flight marker, but never mutates B's rows or error state.
         let account = accountID
         Task.blocking { [weak self] in
             do {

@@ -1096,6 +1096,11 @@ public final class AppState: ObservableObject {
                 GraphPhotoFetcher.invalidate(profile: record.id)
                 _ = ProfilePhotoStore.removeCache(profile: record.id)
                 self?.teamsFrame.forgetAccount(record.id)
+                // B09: the UI frame host owns the credential panes; tell
+                // the matching host to close them and purge its store.
+                NotificationCenter.default.post(
+                    name: .btPurgeWebSession, object: nil,
+                    userInfo: ["profile": record.id])
             },
             emptied: { [weak self] in
                 // S2: signed out of every account — no session survives.
@@ -4480,6 +4485,14 @@ public final class AppState: ObservableObject {
                 // Explicit sign-out: this account's list snapshots go
                 // (expiry / refresh failures keep them for re-sign-in).
                 chats.snapshots?.removeAll()
+                // B09: explicit sign-out purges the web session too (the
+                // user chose not to stay signed in): the jars are cleared
+                // on removal; the UI host closes panes + purges its store.
+                if let profile = accounts.activeID {
+                    NotificationCenter.default.post(
+                        name: .btPurgeWebSession, object: nil,
+                        userInfo: ["profile": profile])
+                }
             }
             switchingAccount = false
             feed.stop()

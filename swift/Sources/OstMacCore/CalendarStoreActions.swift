@@ -563,6 +563,10 @@ extension CalendarWeekStore {
         let match: (MeetingItem) -> Bool = series && master != nil
             ? { $0.info?.seriesMasterID == master || $0.id == row.id }
             : { $0.id == row.id }
+        // B10 initiation binding for the failure path below: A's saved
+        // snapshot must never be restored over B's rows, and A's error
+        // must not surface under B.
+        let account = accountID
         let saved = (meetings, monthMeetings, weekCache, details, state)
         mutateRows(match) { m in
             guard action != .decline else { return nil }
@@ -575,17 +579,17 @@ extension CalendarWeekStore {
         if localEdits { return }
         respondingID = row.id
         let runner = runners.respond
-        let account = accountID
         Task {
             do {
                 try await Task.blocking { try runner(target, action) }.value
             } catch {
-                // A failure that lands after an account switch must not
-                // restore the old mailbox's snapshot over the new one —
-                // it only releases the in-flight marker.
-                guard account == accountID else { respondingID = nil; return }
+                respondingID = nil
+                // B10: stale failure — leave B's rows and error state
+                // alone. respondingID still clears: the op is over.
+                guard account == accountID else { return }
                 (meetings, monthMeetings, weekCache, details, state) = saved
                 rsvpError = Self.message(for: error)
+                return
             }
             respondingID = nil
         }
@@ -598,6 +602,19 @@ extension CalendarWeekStore {
     @discardableResult
     public func update(_ row: MeetingItem, patch: CalendarEventPatch, series: Bool = false) async -> Bool {
         guard row.isOrganizer, !patch.isEmpty, !updating else { return false }
+        // B10 store-level mutability: overlaid-calendar rows are
+        // read-only. Every sibling write path refuses them; update() is
+        // no exception — an organizer write here would PATCH the wrong
+        // mailbox.
+        guard overlayCalendarID(for: row.id) == nil else {
+            updateError = Self.readOnlyOverlayMessage
+            return false
+        }
+        // B10 initiation binding: the mailbox that initiated this op.
+        // A switch mid-flight must not apply A's server read-back under
+        // B (the request itself is id-addressed and fails closed
+        // cross-mailbox; only local application is gated here).
+        let account = accountID
         if let s = patch.start, let e = patch.end, e <= s {
             updateError = "End must be after start"
             return false
@@ -621,12 +638,11 @@ extension CalendarWeekStore {
         let runner = runners.update
         let target = seriesWide ? master! : row.id
         let sent = patch
-        let account = accountID
         do {
             let updated = try await Task.blocking { try runner(target, sent) }.value
-            // A write that lands after an account switch still landed
-            // on the server, but its rows belong to the old mailbox:
-            // never mutate the new account's grid with them.
+            // B10: stale completion — the write landed (or failed closed
+            // server-side); report that, but never apply A's read-back
+            // under B.
             guard account == accountID else { return true }
             if seriesWide {
                 mutateRows({ $0.info?.seriesMasterID == master }) { sent.applied(to: $0) }
@@ -680,6 +696,9 @@ extension CalendarWeekStore {
                             presenters: MeetingPresenters) async -> MeetingOptionsReader.Selection? {
         guard row.isOrganizer, overlayCalendarID(for: row.id) == nil,
               savingOptionsID == nil else { return nil }
+        // B10 initiation binding: a switch mid-flight drops the
+        // read-back and the error instead of applying them under B.
+        let account = accountID
         optionsError = nil
         if localEdits {
             let sel = MeetingOptionsReader.Selection(lobby: lobby, presenters: presenters)
@@ -689,10 +708,9 @@ extension CalendarWeekStore {
         savingOptionsID = row.id
         defer { savingOptionsID = nil }
         let runner = runners.setMeetingOptions
-        let account = accountID
         do {
             let sel = try await Task.blocking { try runner(row, lobby, presenters) }.value
-            guard account == accountID else { return sel }
+            guard account == accountID else { return nil }
             optionsSelections[row.id] = sel
             return sel
         } catch {
@@ -717,6 +735,12 @@ extension CalendarWeekStore {
         }
         guard !meetingNow else { return nil }
         meetNowError = nil
+        // B10 initiation binding: /me POSTs execute under the ambient
+        // profile, so a switch between initiation and execution creates
+        // the meeting in the wrong mailbox. A stale completion is
+        // compensated (deleted under the profile that owns it) and never
+        // inserted locally.
+        let account = accountID
         let created: MeetingItem
         if localEdits {
             meetNowCount += 1
@@ -743,16 +767,28 @@ extension CalendarWeekStore {
                 meetNowError = Self.message(for: error)
                 return nil
             }
-            // A creation that lands after an account switch created the
-            // meeting on the old mailbox: report it, but never plant
-            // its row in the new account's grid.
-            guard account == accountID else { return created }
+            guard account == accountID else {
+                await Self.compensateStaleCreate(created, remove: runners.remove)
+                return nil
+            }
         }
         insert(created)
         return created
     }
 
     public func clearMeetNowError() { meetNowError = nil }
+
+    /// B10: a row created in the wrong mailbox after an account switch
+    /// mid-flight is deleted under the profile that owns it (the
+    /// creating profile: id-addressed deletes resolve correctly there).
+    /// Best-effort — a failed compensation still never inserts the row
+    /// locally, so the wrong mailbox is never presented as ours.
+    static func compensateStaleCreate(
+        _ row: MeetingItem, remove: @escaping @Sendable (String) throws -> Void
+    ) async {
+        print("[calendar] stale create after account switch: removing \(row.id)")
+        await Task.blocking { _ = try? remove(row.id) }.value
+    }
 
     /// Add a created row to the week/month shown and the week cache.
     func insert(_ row: MeetingItem) {

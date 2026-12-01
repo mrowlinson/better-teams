@@ -48,7 +48,12 @@ public enum OfficeDocumentView {
             items.removeAll { $0.name.caseInsensitiveCompare("action") == .orderedSame }
             items.append(URLQueryItem(name: "action", value: "view"))
         } else if isOfficeDocument(name: url.lastPathComponent) {
-            guard !items.contains(where: { $0.name.caseInsensitiveCompare("web") == .orderedSame }) else { return url }
+            // Exactly one web=1 is already canonical. Anything else (web=0,
+            // duplicates, other values) is rewritten to a single web=1:
+            // the presence of any `web` parameter is not view mode.
+            let webs = items.filter { $0.name.caseInsensitiveCompare("web") == .orderedSame }
+            if webs.count == 1, webs[0].value == "1" { return url }
+            items.removeAll { $0.name.caseInsensitiveCompare("web") == .orderedSame }
             items.append(URLQueryItem(name: "web", value: "1"))
         } else {
             return nil
@@ -65,7 +70,9 @@ public enum OfficeDocumentView {
               ["loop", "fluid"].contains(url.pathExtension.lowercased()),
               var c = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
         var items = c.queryItems ?? []
-        guard !items.contains(where: { $0.name.caseInsensitiveCompare("web") == .orderedSame }) else { return url }
+        let webs = items.filter { $0.name.caseInsensitiveCompare("web") == .orderedSame }
+        if webs.count == 1, webs[0].value == "1" { return url }
+        items.removeAll { $0.name.caseInsensitiveCompare("web") == .orderedSame }
         items.append(URLQueryItem(name: "web", value: "1"))
         c.queryItems = items
         return c.url

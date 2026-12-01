@@ -316,7 +316,9 @@ struct CalendarMeetingMenu: View {
                 Divider()
                 RSVPMenuItems(meeting: meeting, week: week)
             }
-            if meeting.isOrganizer {
+            // B10: overlaid-calendar rows are read-only — Edit/Cancel
+            // would dispatch an organizer write to the wrong mailbox.
+            if meeting.isOrganizer, !isOverlay {
                 Divider()
                 Button("Edit\u{2026}") { CalendarSection.edit(meeting, m) }
                 Button("Cancel Meeting\u{2026}") { CalendarSection.confirmCancel(meeting, m) }
@@ -435,6 +437,9 @@ struct MeetingInspector: View {
     @Environment(\.contentTextScale) private var scale
 
     private var online: Bool { meeting.joinURL?.isEmpty == false }
+
+    /// B10: overlaid-calendar rows are read-only.
+    private var isOverlay: Bool { week.overlayCalendarID(for: meeting.id) != nil }
 
     var body: some View {
         ScrollView(.vertical) {
@@ -581,11 +586,13 @@ struct MeetingInspector: View {
                     if online {
                         Button("Copy Link") { CalendarSection.copyJoinLink(meeting) }
                     }
-                    if meeting.isOrganizer {
+                    // B10: overlay rows are read-only (see below).
+                    if meeting.isOrganizer, !isOverlay {
                         Button("Edit\u{2026}") { if let model { CalendarSection.edit(meeting, model) } }
                     }
                 }
-                if meeting.isOrganizer {
+                // B10: overlaid-calendar rows are read-only — no organizer cancel here.
+                if meeting.isOrganizer, !isOverlay {
                     Button("Cancel Meeting\u{2026}", role: .destructive) {
                         if let model { CalendarSection.confirmCancel(meeting, model) }
                     }

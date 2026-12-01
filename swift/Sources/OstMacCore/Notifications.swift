@@ -40,6 +40,11 @@ public extension Notification.Name {
     static let omNotifLobby = Notification.Name("om-notif-lobby")
     /// No userInfo — Undo on the automatic-presence-change banner.
     static let omNotifPresenceUndo = Notification.Name("om-notif-presence-undo")
+    /// B09 — userInfo ["profile": String]: explicit sign-out or account
+    /// removal for this profile. UI frame hosts whose accountKey matches
+    /// purge their identifier-backed web store + credential panes (core
+    /// removal covers the jars; the host owns the panes).
+    static let btPurgeWebSession = Notification.Name("bt-purge-web-session")
 }
 
 /// PRESENCE category: the quiet banner posted when the app changed the
