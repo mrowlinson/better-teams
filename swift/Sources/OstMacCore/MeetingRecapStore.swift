@@ -378,9 +378,10 @@ public final class MeetingRecapViewModel: ObservableObject {
     }
 
     /// The notes link, when the chat names one (open in window even if
-    /// the text preview failed).
+    /// the text preview failed). Https only: a chat-named custom scheme
+    /// never becomes an open target.
     public var notesURL: URL? {
-        sources.value?.notes.last.flatMap { URL(string: $0.url) }
+        sources.value?.notes.last.flatMap { ExternalOpen.validated($0.url) }
     }
 }
 

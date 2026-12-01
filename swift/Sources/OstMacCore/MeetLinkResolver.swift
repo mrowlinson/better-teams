@@ -22,8 +22,12 @@ public enum MeetLinkResolver {
         return false
     }
 
+    /// A URL on a Microsoft Teams host reached over HTTPS. The host check
+    /// alone is not origin validation: an http (or non-web-scheme) URL on
+    /// a Teams host never counts, so it can never yield a trusted
+    /// meeting identity downstream.
     public static func isMicrosoftTeamsURL(_ url: URL) -> Bool {
-        isMicrosoftTeamsHost(url.host)
+        url.scheme?.lowercased() == "https" && isMicrosoftTeamsHost(url.host)
     }
 
     /// A short meeting link: `/meet/<id>` on a Microsoft Teams host.
@@ -46,10 +50,17 @@ public enum MeetLinkResolver {
     /// id of the first hop that carries a meeting thread.
     /// Only Microsoft Teams hops are followed; nil when the chain ends
     /// without a thread (the caller shows an error, never a browser).
+    /// Every hop is origin-validated (HTTPS Teams host) BEFORE any
+    /// identity is extracted from it; negative hop caps are rejected and
+    /// redirect loops are cut on revisit.
     public static func resolve(_ start: URL, maxHops: Int = 5, hop: Hop) async -> String? {
+        guard maxHops > 0, isMicrosoftTeamsURL(start) else { return nil }
         var current = start
+        var seen: Set<String> = [start.absoluteString]
         for _ in 0 ..< maxHops {
-            guard isMicrosoftTeamsURL(current), let next = await hop(current) else { return nil }
+            guard let next = await hop(current) else { return nil }
+            guard isMicrosoftTeamsURL(next) else { return nil }
+            guard seen.insert(next.absoluteString).inserted else { return nil }
             if let tid = thread(in: next) { return tid }
             current = next
         }

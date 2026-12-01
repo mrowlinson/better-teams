@@ -214,7 +214,8 @@ struct CallStageView: View {
 /// Blur Background context-menu item, `onBackgroundEffect` the
 /// Background menu. Live camera frames process on the camera's effect
 /// tap; the raw preview layer stays up until the first processed frame
-/// (never a blank tile).
+/// (never a blank tile), labeled as unprocessed while an effect is
+/// requested (never a silent raw-frame swap).
 struct CallTileView: View {
     let tile: CallTile
     let camera: CameraCapture?
@@ -543,12 +544,21 @@ struct PlaceholderFeed: View {
 /// Live self view: the capture session's preview layer while the effect
 /// tap warms up, then the processed frame (blur / replace / custom).
 /// Falls back to the raw preview whenever a pass yields nothing — the
-/// tile never blanks. Observes the camera so each processed frame
+/// tile never blanks — but never silently: when an effect is requested
+/// and no processed frame exists yet, the raw preview carries an
+/// explicit "effect unavailable" label (effects are cosmetic, never a
+/// privacy guarantee). Observes the camera so each processed frame
 /// repaints just this tile.
 struct LiveSelfTile: View {
     @ObservedObject var camera: CameraCapture
     var blurred = false
     var effect = BackgroundEffect.off
+
+    /// An effect is requested but no processed frame exists: the raw
+    /// preview below is unprocessed and must say so.
+    private var showsRawFallback: Bool {
+        (blurred || effect.isOn) && camera.effectImage == nil
+    }
 
     var body: some View {
         Group {
@@ -558,6 +568,21 @@ struct LiveSelfTile: View {
                     .aspectRatio(contentMode: .fill)
             } else {
                 CameraPreview(camera: camera)
+            }
+        }
+        .overlay(alignment: .topLeading) {
+            if showsRawFallback {
+                Text("Background effect unavailable — showing camera")
+                    .font(.caption)
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(
+                        .black.opacity(0.6),
+                        in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .padding(8)
+                    .accessibilityLabel(
+                        "Background effect unavailable. Showing the unprocessed camera preview.")
             }
         }
     }

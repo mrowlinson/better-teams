@@ -10,7 +10,8 @@ public struct GifClip: Sendable {
     public let durations: [Double]
 
     /// Frame cap: huge GIFs stride-sample down to this many frames
-    /// (durations scale by the stride, so the loop keeps its length).
+    /// (each sampled duration sums its source interval, so the loop
+    /// keeps its exact length even for unequal delays).
     public static let maxFrames = 60
 
     public init(frames: [NSImage], durations: [Double]) {
@@ -53,11 +54,11 @@ public struct GifClip: Sendable {
     }
 
     /// Per-frame decode over an existing (already animated-checked)
-    /// source. Nil when a frame fails to decode.
+    /// source. Nil when a frame fails to decode or the validated clip
+    /// breaks the counts/delays/cap contract.
     public static func decode(src: CGImageSource, maxPixels: CGFloat) -> GifClip? {
         let count = CGImageSourceGetCount(src)
         let indices = sampledIndices(count: count)
-        let stride = Double(count) / Double(Swift.max(indices.count, 1))
         let opts: CFDictionary = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceShouldCache: false,
@@ -67,15 +68,31 @@ public struct GifClip: Sendable {
         var frames: [NSImage] = []
         var durations: [Double] = []
         frames.reserveCapacity(indices.count)
-        for i in indices {
+        durations.reserveCapacity(indices.count)
+        for (k, i) in indices.enumerated() {
             guard let cg = CGImageSourceCreateThumbnailAtIndex(src, i, opts) else {
                 return nil
             }
             frames.append(NSImage(
                 cgImage: cg, size: NSSize(width: cg.width, height: cg.height)))
-            durations.append(GifProbe.duration(src: src, index: i) * stride)
+            // A sampled frame stands in for a whole source interval
+            // ([i, next)): its duration is the SUM of that interval's
+            // delays. Scaling one frame's delay by the stride is wrong
+            // for unequal delays (it stretches/shrinks the loop).
+            let next = k + 1 < indices.count ? indices[k + 1] : count
+            var d = 0.0
+            for j in i ..< Swift.max(next, i + 1) {
+                d += GifProbe.duration(src: src, index: j)
+            }
+            durations.append(d)
         }
-        guard !frames.isEmpty else { return nil }
+        // Counts (frames/durations lockstep), delays (finite,
+        // non-negative), cap (the sampler never exceeds maxFrames).
+        guard !frames.isEmpty,
+              frames.count == durations.count,
+              frames.count <= maxFrames,
+              durations.allSatisfy({ $0.isFinite && $0 >= 0 })
+        else { return nil }
         return GifClip(frames: frames, durations: durations)
     }
 

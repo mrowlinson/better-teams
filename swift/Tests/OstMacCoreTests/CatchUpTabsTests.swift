@@ -264,4 +264,115 @@ final class CatchUpTabsTests: XCTestCase {
         XCTAssertTrue(CatchUpTags.mentionsTag([Mention(id: "0", mri: nil, mentionType: "tag", displayName: "@Designers")],
                                               ownerTags: ["designers"]))
     }
+
+    // MARK: - ai3: blocker rescue, clip-first, strict identity, per-account state
+
+    func testExpiredImmediacyWithBlockerStaysSignal() {
+        let iso = ISO8601DateFormatter()
+        let old = { (id: String, text: String) in
+            ChatMessage(id: id, sender: "Noah Fischer",
+                        timestamp: iso.string(from: self.now.addingTimeInterval(-5 * 3600)), content: text)
+        }
+        // A blocker report that also asks "anyone around?" stays signal
+        // after the ask goes stale (was: dropped as .expired).
+        XCTAssertNil(CatchUpNoise.reason(old("b", "The build is broken, anyone around to look?"), now: now))
+        // A pure immediacy ask still expires.
+        XCTAssertEqual(CatchUpNoise.reason(old("q", "Anyone around for a quick call?"), now: now), .expired)
+    }
+
+    func testClipOversizedKeepsHighValueClauses() {
+        let filler = String(repeating: "lorem ", count: 900)
+        let m = ChatMessage(id: "big", sender: "Tom Becker", timestamp: "2026-09-28T11:00:00Z",
+                            content: "\(filler)Decision: we are going with the phased rollout. \(filler)")
+        let clipped = CatchUpPipeline.clipOversized(m, maxTokens: 200)
+        XCTAssertLessThanOrEqual(CatchUpChunker.estimateTokens(clipped.content), 200)
+        XCTAssertTrue(clipped.content.contains("Decision"), "the high-value clause survives the cut")
+        XCTAssertTrue(clipped.content.hasSuffix("…"), "cuts are marked")
+        XCTAssertEqual(CatchUpPipeline.clipOversized(
+            ChatMessage(id: "s", sender: "A", timestamp: "2026-09-28T11:00:00Z", content: "short"), maxTokens: 200).content,
+            "short", "fits already → untouched")
+    }
+
+    func testPrepareClipsOversizedBeforeDropping() {
+        let iso = ISO8601DateFormatter()
+        let old = iso.string(from: now.addingTimeInterval(-3600))
+        let big = ChatMessage(id: "big", sender: "Tom Becker", timestamp: old,
+                              content: "Decision: we ship Friday. " + String(repeating: "lorem ", count: 900))
+        let smalls = (0 ..< 10).map { i in
+            ChatMessage(id: "s\(i)", sender: "Tom Becker", timestamp: old, content: "notes on the layout work item \(i)")
+        }
+        // Without clip-first the ~1800-token item eats the whole budget
+        // and the drop pass removes everything — most-important first.
+        // With it, the big item survives clipped and the budget binds
+        // the model lines (what the drop pass actually packs).
+        let kept = CatchUpPipeline.prepare([big] + smalls, period: .day, CatchUpFilterContext(now: now), budget: 400)
+        XCTAssertTrue(kept.contains { $0.id == "big" }, "the oversized item is clipped, not dropped")
+        XCTAssertLessThan(kept.count, 11, "the clipped item still costs budget: smalls drop")
+        let linesTotal = kept.map { CatchUpChunker.estimateTokens(CatchUpChunker.lines([$0]).first ?? "") + 1 }.reduce(0, +)
+        XCTAssertLessThanOrEqual(linesTotal, 400)
+    }
+
+    func testMentionsTagPersonMRINeverTag() {
+        let tags: Set<String> = ["designers"]
+        // tagmention + person MRI: the MRI wins (was: contradictory
+        // accept-then-skip across two lines).
+        XCTAssertFalse(CatchUpTags.mentionsTag(
+            [Mention(id: "0", mri: "8:orgid:abc-123", mentionType: "tagmention", displayName: "Designers")],
+            ownerTags: tags))
+        XCTAssertFalse(CatchUpTags.mentionsTag(
+            [Mention(id: "0", mri: "8:orgid:abc-123", mentionType: "tag", displayName: "Designers")],
+            ownerTags: tags))
+        // Untyped, MRI-less tag mention still classifies by name.
+        XCTAssertTrue(CatchUpTags.mentionsTag(
+            [Mention(id: "0", mri: nil, mentionType: "tagmention", displayName: "@Designers")],
+            ownerTags: tags))
+    }
+
+    func testUserIDParsingIsStrict() {
+        XCTAssertEqual(CatchUpTags.userID(fromMRI: "8:orgid:abc-123"), "abc-123")
+        XCTAssertNil(CatchUpTags.userID(fromMRI: "xx8:orgid:abc-123"), "substring match must not parse")
+        XCTAssertNil(CatchUpTags.userID(fromMRI: "8:orgid:"), "empty oid")
+        XCTAssertNil(CatchUpTags.userID(fromMRI: "8:skype:live:tom"), "non-orgid form")
+        XCTAssertNil(CatchUpTags.userID(fromMRI: nil))
+    }
+
+    func testTagCacheIsPerUser() {
+        let defaults = MemoryDefaults()
+        CatchUpTags.store(["designers"], userID: "u1", defaults: defaults, now: now)
+        CatchUpTags.store(["oncall"], userID: "u2", defaults: defaults, now: now)
+        XCTAssertEqual(CatchUpTags.cached(userID: "u1", defaults: defaults, now: now), ["designers"])
+        XCTAssertEqual(CatchUpTags.cached(userID: "u2", defaults: defaults, now: now), ["oncall"])
+        CatchUpTags.purge(userID: "u1", defaults: defaults)
+        XCTAssertNil(CatchUpTags.cached(userID: "u1", defaults: defaults, now: now))
+        XCTAssertEqual(CatchUpTags.cached(userID: "u2", defaults: defaults, now: now), ["oncall"],
+                         "purge is per-user")
+    }
+
+    func testFeedbackRekeyIsolatesAccounts() {
+        let defaults = MemoryDefaults()
+        let store = CatchUpFeedbackStore(defaults: defaults, key: CatchUpFeedbackStore.key(for: "u1"))
+        store.dismiss("Weekly metrics dashboard", chatID: "c1")
+        XCTAssertEqual(store.count, 1)
+        store.resetForAccount(key: CatchUpFeedbackStore.key(for: "u2"))
+        XCTAssertEqual(store.count, 0, "the new account starts empty")
+        store.dismiss("Sprint board grooming", chatID: "c9")
+        store.resetForAccount(key: CatchUpFeedbackStore.key(for: "u1"))
+        XCTAssertEqual(store.count, 1, "the first account's set is intact")
+        XCTAssertTrue(store.isHidden("weekly metrics dashboard", chatID: "c1"))
+        XCTAssertFalse(store.isHidden("sprint board grooming", chatID: "c9"))
+    }
+
+    func testRetagFlagsSeenMentionsPostLoad() {
+        let d = digest(CatchUpCannedTransport(stub: "SUMMARY: x"))
+        let tagMsg = ChatMessage(id: "tag9", sender: "Noah Fischer",
+                                 timestamp: ISO8601DateFormatter().string(from: now.addingTimeInterval(-3600)),
+                                 content: "@Designers please check the new icons", raw: #"<at id="0">Designers</at> please check the new icons"#)
+        // Ingested before the tag read: no tag kind yet.
+        d.ingest(chatID: "c-design", chatName: "Design Review", messages: [tagMsg])
+        XCTAssertTrue(d.mentions.isEmpty)
+        // The tag set lands later: seen messages re-flag.
+        d.ownerTags = { ["designers"] }
+        d.retag()
+        XCTAssertEqual(d.mentions.first { $0.messageID == "tag9" }?.kind, .tag)
+    }
 }

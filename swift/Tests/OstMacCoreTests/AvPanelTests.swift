@@ -324,6 +324,9 @@ final class AvPanelTests: XCTestCase {
 
     func testStaleScanCompletionDropped() async throws {
         // Slow first scan + fast rescan: the late first result must not clobber.
+        // One device worker: the rescan coalesces behind the wedged first
+        // scan (no second worker), so the wedge must drain before the
+        // queued rescan lands.
         let m = withCleanMicDefaults { AvPanelModel() }
         m.scanTimeout = 10
         let staleGate = DispatchSemaphore(value: 0)
@@ -336,10 +339,10 @@ final class AvPanelTests: XCTestCase {
         m.refreshDevices()
         m.deviceRunner = { try self.fakeDevices(inputs: ["New Mic"], outputs: ["New Spk"]) }
         m.rescanDevices()
+        staleGate.signal() // drain the wedge: stale drops, queued rescan lands
         let rescanLoaded = await waitLoaded(m)
         XCTAssertTrue(rescanLoaded)
         XCTAssertEqual(m.micDevices, ["New Mic"])
-        staleGate.signal() // now let the stale scan finish
         await TestWait.until { staleReturned.value }
         // Negative window: the stale result must not land. Its main-actor hop
         // has no observable (the generation guard drops it silently).
@@ -365,6 +368,134 @@ final class AvPanelTests: XCTestCase {
         XCTAssertTrue(healedLoaded)
         XCTAssertNil(m.devicesError)
         XCTAssertEqual(m.micDevices, ["Mic A"])
+        m.stopLevelPolling()
+    }
+
+    // MARK: - Worker lifetime separation (review-vid3 V9)
+
+    func testTimeoutNeverProbesOrMetersWhileWedged() async throws {
+        // Wedged runner + short budget: the timeout resolves the UI but
+        // must not probe/meter while the worker is still wedged.
+        let m = withCleanMicDefaults { AvPanelModel() }
+        m.scanTimeout = 0.2
+        let wedge = DispatchSemaphore(value: 0)
+        m.deviceRunner = {
+            _ = wedge.wait(timeout: .now() + TestWait.hangCeiling)
+            throw CoreCallError.failed("scan_stuck: forced hang")
+        }
+        XCTAssertEqual(m.probe, "—")
+        m.refreshDevices()
+        let wedgedLoaded = await waitLoaded(m)
+        XCTAssertTrue(wedgedLoaded)
+        XCTAssertEqual(m.devicesError, AvSummary.scanTimedOut)
+        XCTAssertEqual(m.probe, "—", "timeout must not probe while the scan is wedged")
+        // The worker's eventual landing owns stream startup: release the
+        // wedge and the failure completion starts them.
+        wedge.signal()
+        await TestWait.until { m.probe != "—" }
+        XCTAssertNotEqual(m.probe, "—")
+        XCTAssertEqual(m.devicesError, "scan_stuck: forced hang")
+        m.stopLevelPolling()
+    }
+
+    func testTimeoutDrainsPendingHeal() async throws {
+        // A speaker test on a stale pick triggers a rescan; when that
+        // rescan wedges, the timeout must un-strand the .running phase
+        // (wedge outcome keeps the pick) instead of stranding it forever.
+        let m = withCleanMicDefaults { AvPanelModel() }
+        m.scanTimeout = 0.2
+        let wedge = DispatchSemaphore(value: 0)
+        m.deviceRunner = {
+            _ = wedge.wait(timeout: .now() + TestWait.hangCeiling)
+            throw CoreCallError.failed("scan_stuck: forced hang")
+        }
+        m.speakerDevice = "ostmac-no-such-device"
+        m.runTonePlay()
+        XCTAssertEqual(m.speakerPhase, .running)
+        await TestWait.until { m.speakerPhase == .failed }
+        XCTAssertEqual(m.speakerPhase, .failed, "timeout must drain the pending heal")
+        XCTAssertTrue(m.speakerResult.contains("kept"))
+        XCTAssertEqual(m.devicesError, AvSummary.scanTimedOut)
+        wedge.signal() // the wedged landing drops (superseded generation)
+        m.stopLevelPolling()
+    }
+
+    func testRescanCoalescesWhileWedged() async throws {
+        // Gated first scan + fast rescan: no second worker runs until
+        // the first drains (one device worker); the newest request wins.
+        let m = withCleanMicDefaults { AvPanelModel() }
+        m.scanTimeout = 10
+        let firstGate = DispatchSemaphore(value: 0)
+        let secondRan = LockedFlag()
+        m.deviceRunner = {
+            _ = firstGate.wait(timeout: .now() + TestWait.hangCeiling)
+            return try self.fakeDevices(inputs: ["Old Mic"], outputs: ["Old Spk"])
+        }
+        m.refreshDevices()
+        m.deviceRunner = {
+            secondRan.set()
+            return try self.fakeDevices(inputs: ["New Mic"], outputs: ["New Spk"])
+        }
+        m.rescanDevices()
+        // Negative window: the rescan must NOT run a second worker while
+        // the first is still parked.
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertFalse(secondRan.value, "rescan must coalesce, not spawn a second worker")
+        firstGate.signal()
+        let rescanLoaded = await waitLoaded(m)
+        XCTAssertTrue(rescanLoaded)
+        await TestWait.until { secondRan.value }
+        await TestWait.until { m.micDevices == ["New Mic"] }
+        XCTAssertEqual(m.micDevices, ["New Mic"])
+        XCTAssertEqual(m.speakerDevices, ["New Spk"])
+        m.stopLevelPolling()
+    }
+
+    func testInvalidateDropsLateLanding() async throws {
+        let m = withCleanMicDefaults { AvPanelModel() }
+        m.scanTimeout = 10
+        let gate = DispatchSemaphore(value: 0)
+        m.deviceRunner = {
+            _ = gate.wait(timeout: .now() + TestWait.hangCeiling)
+            return try self.fakeDevices()
+        }
+        m.refreshDevices()
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        m.invalidate()
+        XCTAssertFalse(m.devicesLoaded)
+        XCTAssertNil(m.devicesError)
+        gate.signal()
+        // Negative window: the late landing drops — nothing adopts.
+        try? await Task.sleep(nanoseconds: 500_000_000)
+        XCTAssertFalse(m.devicesLoaded)
+        XCTAssertTrue(m.micDevices.isEmpty)
+        XCTAssertNil(m.devicesError)
+        // Repeats work after invalidate (reset-in-refresh).
+        m.deviceRunner = { try self.fakeDevices() }
+        m.refreshDevices()
+        let healedLoaded = await waitLoaded(m)
+        XCTAssertTrue(healedLoaded)
+        XCTAssertEqual(m.micDevices, ["Mic A"])
+        m.stopLevelPolling()
+    }
+
+    func testRefreshDevicesResetsSynchronously() async throws {
+        let m = withCleanMicDefaults { AvPanelModel() }
+        m.scanTimeout = 5
+        m.deviceRunner = { throw CoreCallError.failed("boom: details") }
+        m.refreshDevices()
+        let errLoaded = await waitLoaded(m)
+        XCTAssertTrue(errLoaded)
+        XCTAssertNotNil(m.devicesError)
+        // A direct second refresh resets the UI synchronously (no
+        // rescan wrapper needed for repeats to work).
+        m.deviceRunner = { try self.fakeDevices() }
+        m.refreshDevices()
+        XCTAssertNil(m.devicesError)
+        XCTAssertFalse(m.devicesLoaded)
+        let okLoaded = await waitLoaded(m)
+        XCTAssertTrue(okLoaded)
+        XCTAssertNil(m.devicesError)
         m.stopLevelPolling()
     }
 }

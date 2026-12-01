@@ -26,6 +26,14 @@ public final class AvPanelModel: ObservableObject {
     }
     /// Monotonic scan id: late completions from a superseded scan drop.
     private var scanGeneration = 0
+    /// One device worker: true while a scan worker owns the FFI thread.
+    /// A refresh that arrives mid-scan coalesces — the newest request
+    /// supersedes any older pending one and runs when the worker drains —
+    /// so rescans never pile up wedged threads.
+    private var scanInFlight = false
+    /// Newest coalesced scan (generation + runner), run by the draining
+    /// worker. Nil when no refresh arrived mid-scan.
+    private var pendingScan: (generation: Int, runner: @Sendable () throws -> AudioDevices)?
     @Published public var micDevice: String? {
         didSet { UserDefaults.standard.set(micDevice, forKey: Self.micKey) }
     }
@@ -120,32 +128,30 @@ public final class AvPanelModel: ObservableObject {
         let generation = scanGeneration
         let runner = deviceRunner
         let budget = scanTimeout
-        run({ [weak self] (r: Result<AudioDevices, Error>) in
-            guard let self, generation == self.scanGeneration else { return }
-            switch r {
-            case let .success(d):
-                self.micDevices = d.inputs
-                self.speakerDevices = d.outputs
-                // Adopt the system default only when the user never picked.
-                if self.micDevice == nil { self.micDevice = d.default_input }
-                if self.speakerDevice == nil { self.speakerDevice = d.default_output }
-                self.devicesError = nil
-                self.drainHeal(devices: d)
-            case let .failure(e):
-                self.micDevices = []
-                self.speakerDevices = []
-                self.devicesError = AvSummary.friendlyError(e)
-                self.drainHeal(devices: nil)
-            }
-            self.devicesLoaded = true
-            // Chained after enumeration so CoreAudio setup never contends
-            // with the device scan (concurrent probes wedge some drivers).
-            self.refreshProbe()
-            self.startLevelPolling()
-        }, work: { try runner() })
+        // Reset-in-refresh: every scan starts from the unresolved UI so
+        // a repeat (rescan after timeout/failure, post-invalidate call,
+        // or a direct second call) behaves like the first scan.
+        devicesLoaded = false
+        devicesError = nil
+        guard !scanInFlight else {
+            // One device worker: the running scan owns the FFI thread;
+            // the newest request supersedes any older pending one.
+            pendingScan = (generation, runner)
+            armScanTimeout(generation: generation, budget: budget)
+            return
+        }
+        scanInFlight = true
+        runScan(generation: generation, runner: runner)
+        armScanTimeout(generation: generation, budget: budget)
+    }
+
+    /// Timeout arm for `refreshDevices`: only the current generation
+    /// resolves, and only while still scanning.
+    private func armScanTimeout(generation: Int, budget: TimeInterval) {
         // Timeout: a wedged HAL/driver can hold the cpal call forever,
         // so the UI gives up at N seconds and shows the error state.
-        // A late success still lands (same generation clears the error).
+        // The worker keeps its own lifetime — a late landing still
+        // applies (same generation clears the error).
         Task.blocking(priority: .utility) {
             try? await Task.sleep(nanoseconds: UInt64(budget * 1_000_000_000))
             await MainActor.run { [weak self] in
@@ -154,16 +160,79 @@ public final class AvPanelModel: ObservableObject {
         }
     }
 
-    /// Timeout arm for `refreshDevices`: only the current generation
-    /// flips, and only while still scanning.
+    /// One scan worker: applies its result only for the current
+    /// generation, then drains the coalesced queue (newest pending
+    /// scan runs next) or parks the worker.
+    private func runScan(
+        generation: Int,
+        runner: @escaping @Sendable () throws -> AudioDevices
+    ) {
+        run({ [weak self] (r: Result<AudioDevices, Error>) in
+            guard let self else { return }
+            if generation == self.scanGeneration {
+                switch r {
+                case let .success(d):
+                    self.micDevices = d.inputs
+                    self.speakerDevices = d.outputs
+                    // Adopt the system default only when the user never picked.
+                    if self.micDevice == nil { self.micDevice = d.default_input }
+                    if self.speakerDevice == nil { self.speakerDevice = d.default_output }
+                    self.devicesError = nil
+                    self.drainHeal(devices: d)
+                case let .failure(e):
+                    self.micDevices = []
+                    self.speakerDevices = []
+                    self.devicesError = AvSummary.friendlyError(e)
+                    self.drainHeal(devices: nil)
+                }
+                self.devicesLoaded = true
+                // Safe-stream gating: probe + meter start only from a
+                // real worker completion — chained after enumeration so
+                // CoreAudio setup never contends with the device scan
+                // (concurrent probes wedge some drivers). Never from the
+                // timeout path while the worker may still be wedged.
+                self.refreshProbe()
+                self.startLevelPolling()
+            }
+            self.drainScanQueue()
+        }, work: { try runner() })
+    }
+
+    /// The worker finished (applied or dropped): run the newest
+    /// coalesced scan, or park the worker when the queue is empty.
+    private func drainScanQueue() {
+        guard let next = pendingScan else {
+            scanInFlight = false
+            return
+        }
+        pendingScan = nil
+        runScan(generation: next.generation, runner: next.runner)
+    }
+
+    /// Timeout arm for `refreshDevices`: UI-only resolution. Only the
+    /// current generation flips, and only while still scanning. The
+    /// worker keeps its lifetime (a late landing still clears this
+    /// error); no probe/meter starts here — streams gate on worker
+    /// completion, never on a timeout over a wedged scan.
     private func scanTimedOut(generation: Int) {
         guard generation == scanGeneration, !devicesLoaded else { return }
         micDevices = []
         speakerDevices = []
         devicesError = AvSummary.scanTimedOut
         devicesLoaded = true
-        refreshProbe()
-        startLevelPolling()
+        // Un-strand a mic/speaker test waiting on the rescan: with no
+        // device list the wedge outcome keeps the pick (.failed, never
+        // .running forever). A late worker landing re-drains with data.
+        drainHeal(devices: nil)
+    }
+
+    /// Close/teardown: drop every in-flight scan result (worker,
+    /// pending, and timeout arms), clear queued rescans, stop the
+    /// meter. A later `refreshDevices` starts clean (reset-in-refresh).
+    public func invalidate() {
+        scanGeneration += 1
+        pendingScan = nil
+        stopLevelPolling()
     }
 
     /// unknown_device follow-up: the rescan just landed — heal a true
@@ -197,11 +266,10 @@ public final class AvPanelModel: ObservableObject {
         }
     }
 
-    /// Unplug/replug recovery: stop the meter, rescan, restart it.
+    /// Unplug/replug recovery: stop the meter, rescan, restart it
+    /// (the reset lives in `refreshDevices`, so every entry repeats).
     public func rescanDevices() {
         stopLevelPolling()
-        devicesLoaded = false
-        devicesError = nil
         refreshDevices()
     }
 
@@ -224,14 +292,18 @@ public final class AvPanelModel: ObservableObject {
         // (it owns the input stream while recording); resumes after.
         guard devicesLoaded, !levelSampling, micPhase != .running else { return }
         // TCC gate (prompt-free): denial flats the meter + raises the panel
-        // hint; not-determined idles — the Test button owns the one prompt.
-        if MicAccess.denied {
+        // hint; not-determined (unknown) is NOT denial — flat meter, no
+        // hint, no prompt. The Test button owns the one prompt.
+        switch MicAccess.status() {
+        case .denied, .restricted:
             micDenied = true
             levelLive = false
             level = 0
             return
-        }
-        guard MicAccess.status() == .authorized else {
+        case .authorized:
+            break
+        default:
+            micDenied = false
             levelLive = false
             level = 0
             return

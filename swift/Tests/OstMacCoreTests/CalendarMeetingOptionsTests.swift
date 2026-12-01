@@ -178,4 +178,38 @@ final class CalendarMeetingOptionsTests: XCTestCase {
         XCTAssertTrue(rows.isEmpty)
         XCTAssertTrue(http.sent.isEmpty)
     }
+
+    func testFromJoinURLValidatesOrigin() {
+        XCTAssertNil(MeetingOptionsReader.url(middleTier: "http://evil.example/", coords: Self.coords))
+        XCTAssertNil(MeetingCoordinates.fromJoinURL(
+            "http://teams.microsoft.com/l/meetup-join/19%3ameeting_abcdef%40thread.v2/0"
+                + "?context=%7b%22Tid%22%3a%2211111111-2222-3333-4444-555555555555%22%2c"
+                + "%22Oid%22%3a%2266666666-7777-8888-9999-000000000000%22%7d"))
+        XCTAssertNil(MeetingCoordinates.fromJoinURL(
+            "https://evil.example/l/meetup-join/19%3ameeting_abcdef%40thread.v2/0"
+                + "?context=%7b%22Tid%22%3a%2211111111-2222-3333-4444-555555555555%22%2c"
+                + "%22Oid%22%3a%2266666666-7777-8888-9999-000000000000%22%7d"))
+    }
+
+    func testReadBackMismatchThrows() throws {
+        let rows = MeetingOptionsReader.parse(status: 200, data: Data(Self.replyJSON.utf8))
+        let ok = try MeetingOptionsReader.selection(status: 200, rows: rows)
+        let kept = try MeetingOptionsReader.checkReadBack(ok, lobby: .everyone, presenters: .company)
+        XCTAssertEqual(kept.lobby, .everyone)
+        XCTAssertThrowsError(try MeetingOptionsReader.checkReadBack(ok, lobby: .invited, presenters: .company))
+        XCTAssertThrowsError(try MeetingOptionsReader.checkReadBack(
+            MeetingOptionsReader.Selection(lobby: nil, presenters: nil), lobby: .everyone, presenters: .company))
+    }
+
+    func testSelectionDistinguishesUnreadableFromUnsupported() throws {
+        // Unreadable shapes throw (the caller reports a read failure).
+        XCTAssertThrowsError(try MeetingOptionsReader.selection(status: 200, rows: []))
+        // Readable-but-unsupported rows parse to a nil selection WITHOUT
+        // throwing (the caller reports unsupported, not unreadable).
+        let rows = [MeetingOptionRow(name: "UnrelatedOption", type: "List", currentValue: "X")]
+        let sel = try MeetingOptionsReader.selection(status: 200, rows: rows)
+        XCTAssertNil(sel.lobby)
+        XCTAssertNil(sel.presenters)
+        XCTAssertNil(sel.lobbyRowName)
+    }
 }

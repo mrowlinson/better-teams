@@ -133,9 +133,20 @@ public struct CatchUpFeedback: Sendable, Codable, Equatable {
 
     /// True when `text` reads like a dismissed bullet (any conversation).
     public func isSimilarToDismissed(_ text: String) -> Bool {
-        let words = CatchUpNoise.words(text)
-        guard words.count >= 2 else { return false }
-        return dismissals.contains { CatchUpNoise.jaccard(words, CatchUpNoise.words($0.text)) >= Self.similarity }
+        isSimilarToDismissed(words: CatchUpNoise.words(text))
+    }
+
+    /// Token-based core (the caller's words, shared with the noise
+    /// gate and scoring).
+    func isSimilarToDismissed(words w: [String]) -> Bool {
+        isSimilarToDismissed(words: w, against: dismissals.map { CatchUpNoise.words($0.text) })
+    }
+
+    /// Token-based core on a precomputed dismissal table (one
+    /// tokenization of every dismissal per `prepare` pass).
+    func isSimilarToDismissed(words w: [String], against dismissalWords: [[String]]) -> Bool {
+        guard w.count >= 2 else { return false }
+        return dismissalWords.contains { CatchUpNoise.jaccard(w, $0) >= Self.similarity }
     }
 
     /// Salience penalty for a conversation: −1 per two dismissals, max −2.
@@ -186,6 +197,23 @@ public enum CatchUpNoise {
     static let reaction = #"^(liked|loved|laughed at|emphasized|reacted( with [^ ]+)? to)\b"#
     static let gifHost = #"(giphy\.com|tenor\.com|klipy\.com|\.gif\b)"#
 
+    /// Every pattern above compiled once. `has` used to run
+    /// `range(of:options:.regularExpression)` per message — recompiling
+    /// all thirteen patterns for every line of every conversation.
+    private enum Compiled {
+        static let table: [String: NSRegularExpression] = {
+            var t: [String: NSRegularExpression] = [:]
+            for p in [food, foodOrder, celebration, smallTalk, immediacy, reaction, gifHost,
+                      ask, decision, deadline, blocker, fileOrLink, planChange]
+            {
+                // Literals proven by the fixture suite; loud on first use.
+                // swiftlint:disable:next force_try
+                t[p] = try! NSRegularExpression(pattern: p, options: .caseInsensitive)
+            }
+            return t
+        }()
+    }
+
     // Salience cues.
     static let ask = #"(\?|\b(can you|could you|would you|will you|please|pls|need you|can someone|could someone|any(one|body) (know|have|seen)|let me know|lmk|thoughts|review|approve|sign off|feedback|take a look|your call|waiting on you|need (a|your) decision)\b)"#
     static let decision = #"\b(decided|decision|agreed (on|to|that)|we('ll| will) go with|going with|finali[sz]ed|approved|signed off|confirmed|chose|settled on|go(ing)? ahead with|(we'?re|we are|we'?ll|we will) (keep|keeping|drop|dropping|stick|sticking|ship|shipping))\b"#
@@ -195,7 +223,16 @@ public enum CatchUpNoise {
     static let planChange = #"\b(moved|moving|rescheduled|postponed|pushed (back|out|to)|cancel+ed|delayed|instead|change of plans?|no longer|switch(ed|ing) to|new (time|date)|updated (plan|date|time|timeline)|slipp(ed|ing))\b"#
 
     static func has(_ pattern: String, _ text: String) -> Bool {
-        text.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
+        let re: NSRegularExpression
+        if let hit = Compiled.table[pattern] {
+            re = hit
+        } else if let fresh = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) {
+            re = fresh
+        } else {
+            return false
+        }
+        let ns = text as NSString
+        return re.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)) != nil
     }
 
     /// Lowercased words (letters/digits/apostrophes), punctuation and
@@ -225,14 +262,21 @@ public enum CatchUpNoise {
     }
 
     /// Why a message is noise, or nil when it may carry signal. `now`
-    /// decides whether an immediacy ask has expired.
+    /// decides whether an immediacy ask has expired. A strong work cue
+    /// always rescues the message: a blocker report that also asks
+    /// "anyone around?" stays signal even after the ask goes stale.
     public static func reason(_ m: ChatMessage, now: Date) -> Reason? {
+        reason(m, now: now, words: words(m.content))
+    }
+
+    /// Message-level core on precomputed tokens (shared with scoring).
+    static func reason(_ m: ChatMessage, now: Date, words w: [String]) -> Reason? {
         if m.deleted { return .empty }
         let text = m.content.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let r = reason(text: text) { return r }
+        if let r = reason(text: text, words: w) { return r }
         if has(immediacy, text) {
             guard let d = CatchUpBound.date(m) else { return .expired }
-            if now.timeIntervalSince(d) > immediacyLifetime { return .expired }
+            if now.timeIntervalSince(d) > immediacyLifetime, !workCue(text) { return .expired }
         }
         return nil
     }
@@ -240,9 +284,14 @@ public enum CatchUpNoise {
     /// Text-only buckets (no age): also used on model bullets.
     public static func reason(text raw: String) -> Reason? {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return reason(text: text, words: words(text))
+    }
+
+    /// Text-only core on precomputed tokens (one tokenization per
+    /// message, shared with scoring — never retokenized per bucket).
+    static func reason(text: String, words w: [String]) -> Reason? {
         if text.isEmpty { return .empty }
         if has(reaction, text) { return .reaction }
-        let w = words(text)
         if w.isEmpty { return .emojiOnly }
         if has(gifHost, text), w.count <= 12, !workCue(text) { return .emojiOnly }
         // Food/coffee orders are social even with a time on them.
@@ -270,15 +319,26 @@ public enum CatchUpNoise {
     }
 
     /// The word appears capitalized in the original text (a name).
+    /// Word-split, never a per-call regex: matches the old `\bcap\b`
+    /// gate (splits on non-word characters, same as `\b` sees).
     static func nameLike(_ word: String, in text: String) -> Bool {
         guard let first = word.first else { return false }
         let cap = String(first).uppercased() + word.dropFirst()
-        return text.range(of: #"\b"# + NSRegularExpression.escapedPattern(for: cap) + #"\b"#, options: .regularExpression) != nil
+        return text.split(whereSeparator: { !$0.isLetter && !$0.isNumber && $0 != "_" })
+            .contains(where: { String($0) == cap })
     }
 
     /// Salience of a kept message (higher = more worth a summary line).
     /// 1 = plain work chatter (kept for context); ≤ 0 = dropped.
     public static func salience(_ m: ChatMessage, _ ctx: CatchUpFilterContext) -> Int {
+        salience(m, ctx, words: words(m.content),
+                 dismissalWords: ctx.feedback.dismissals.map { words($0.text) })
+    }
+
+    /// Salience core on precomputed tokens: the message's words and
+    /// every dismissal's words are tokenized once per `prepare` pass,
+    /// not once per message per dismissal.
+    static func salience(_ m: ChatMessage, _ ctx: CatchUpFilterContext, words w: [String], dismissalWords: [[String]]) -> Int {
         let text = m.content
         var s = 1
         let kind = CatchUpMentions.kind(of: m, ownerMRI: ctx.ownerMRI, ownerDisplayName: ctx.ownerDisplayName,
@@ -294,7 +354,7 @@ public enum CatchUpNoise {
         if has(blocker, text) { s += 2 }
         if has(fileOrLink, text) { s += 1 }
         if has(planChange, text) { s += 2 }
-        if ctx.feedback.isSimilarToDismissed(text) { s -= 3 }
+        if ctx.feedback.isSimilarToDismissed(words: w, against: dismissalWords) { s -= 3 }
         s -= ctx.feedback.chatPenalty(ctx.chatID)
         return s
     }
@@ -303,17 +363,109 @@ public enum CatchUpNoise {
 // MARK: - Pipeline
 
 public enum CatchUpPipeline {
-    /// Model input for one conversation: period-bounded, noise dropped,
-    /// then salience-ranked into the model's reading budget (lowest
-    /// scores out first; ties drop the oldest). Chronological order.
+    /// One message shrunk to `maxTokens` (estimated) with its
+    /// high-value clauses intact: cue-carrying sentences (blockers,
+    /// decisions, dates, links, plan changes) survive first, head
+    /// sentences fill the rest, original order kept. A cut is marked
+    /// with an ellipsis. Fits already → untouched.
+    static func clipOversized(_ m: ChatMessage, maxTokens: Int) -> ChatMessage {
+        guard CatchUpChunker.estimateTokens(m.content) > maxTokens else { return m }
+        let sentences = splitSentences(m.content)
+        let cost = sentences.map { CatchUpChunker.estimateTokens($0) + 1 }
+        var keep = [Bool](repeating: false, count: sentences.count)
+        var used = 0
+        for i in sentences.indices where CatchUpNoise.workCue(sentences[i]) {
+            guard used + cost[i] <= maxTokens else { continue }
+            keep[i] = true
+            used += cost[i]
+        }
+        for i in sentences.indices where !keep[i] {
+            guard used + cost[i] <= maxTokens else { break }
+            keep[i] = true
+            used += cost[i]
+        }
+        var out = m
+        if !keep.contains(true) {
+            // Degenerate: the first sentence alone blows the budget —
+            // hard-cut it on a character boundary within the byte cap.
+            let cut = max(0, (maxTokens - 1) * 3)
+            var head = ""
+            var usedBytes = 0
+            for ch in sentences[0] {
+                let n = String(ch).utf8.count
+                if usedBytes + n > cut { break }
+                head.append(ch)
+                usedBytes += n
+            }
+            out.content = head + "…"
+            return out
+        }
+        out.content = sentences.indices.filter { keep[$0] }.map { sentences[$0] }.joined(separator: " ")
+        if keep.contains(false) { out.content += " …" }
+        return out
+    }
+
+    /// Rough sentence split (terminators kept with their sentence),
+    /// then word-packs: a pasted blob with no boundaries still splits
+    /// into ~80-token chunks, so a high-value clause buried in filler
+    /// survives as its own unit instead of being glued to 5000 chars
+    /// of it. Unparseable input falls back to the whole text.
+    static func splitSentences(_ text: String) -> [String] {
+        guard let re = try? NSRegularExpression(pattern: "[^.!?\\n…]+[.!?…]?", options: []) else { return [text] }
+        let ns = text as NSString
+        let parts = re.matches(in: text, range: NSRange(location: 0, length: ns.length))
+            .map { ns.substring(with: $0.range).trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let units = (parts.isEmpty ? [text] : parts).flatMap { chunk($0, maxChars: 240) }
+        return units.isEmpty ? [text] : units
+    }
+
+    /// Word-boundary packs of at most `maxChars` (an over-long single
+    /// word is hard-cut). Short input passes through as one pack.
+    static func chunk(_ s: String, maxChars: Int) -> [String] {
+        guard s.count > maxChars else { return [s] }
+        var out: [String] = []
+        var cur = ""
+        for word in s.split(separator: " ") {
+            if word.count > maxChars {
+                if !cur.isEmpty { out.append(cur); cur = "" }
+                var rest = word
+                while rest.count > maxChars {
+                    out.append(String(rest.prefix(maxChars)))
+                    rest = rest.dropFirst(maxChars)
+                }
+                cur = String(rest)
+                continue
+            }
+            if cur.isEmpty { cur = String(word) }
+            else if cur.count + 1 + word.count <= maxChars { cur += " " + word }
+            else { out.append(cur); cur = String(word) }
+        }
+        if !cur.isEmpty { out.append(cur) }
+        return out.isEmpty ? [s] : out
+    }
+
+    /// Model input for one conversation: period-bounded, oversized
+    /// items clipped, noise dropped, then salience-ranked into the
+    /// model's reading budget (lowest scores out first; ties drop the
+    /// oldest). Chronological order.
     public static func prepare(_ messages: [ChatMessage], period: CatchUpPeriod, _ ctx: CatchUpFilterContext,
                                budget: Int = CatchUpChunker.inputBudget * CatchUpChunker.maxChunks) -> [ChatMessage]
     {
         let bounded = CatchUpBound.messages(messages, period: period, now: ctx.now)
+        // Clip the oversized item FIRST: one huge paste shrinks to a
+        // single call's input before scoring, so low-score drops are
+        // never spent making room for its excess.
+        let perMessage = min(budget, CatchUpChunker.inputBudget)
+        let clipped = bounded.map { clipOversized($0, maxTokens: perMessage) }
+        // One tokenization per message, shared by the noise gate and
+        // scoring; one dismissal table per pass.
+        let dismissalWords = ctx.feedback.dismissals.map { CatchUpNoise.words($0.text) }
         var scored: [(i: Int, m: ChatMessage, s: Int, t: Int)] = []
-        for (i, m) in bounded.enumerated() {
-            guard CatchUpNoise.reason(m, now: ctx.now) == nil else { continue }
-            let s = CatchUpNoise.salience(m, ctx)
+        for (i, m) in clipped.enumerated() {
+            let w = CatchUpNoise.words(m.content)
+            guard CatchUpNoise.reason(m, now: ctx.now, words: w) == nil else { continue }
+            let s = CatchUpNoise.salience(m, ctx, words: w, dismissalWords: dismissalWords)
             guard s >= 1 else { continue }
             let line = CatchUpChunker.lines([m]).first ?? ""
             scored.append((i, m, s, CatchUpChunker.estimateTokens(line) + 1))
@@ -338,7 +490,9 @@ public enum CatchUpPipeline {
         var parsed = CatchUpSummaryParser.parse(text)
         guard !parsed.points.isEmpty || !parsed.actions.isEmpty else { return text }
         func keepDeterministic(_ s: String) -> Bool {
-            CatchUpNoise.reason(text: s) == nil && !ctx.feedback.isSimilarToDismissed(s)
+            let w = CatchUpNoise.words(s)
+            return CatchUpNoise.reason(text: s, words: w) == nil
+                && !ctx.feedback.isSimilarToDismissed(words: w)
         }
         parsed.points = parsed.points.filter(keepDeterministic)
         parsed.actions = parsed.actions.filter(keepDeterministic)
@@ -371,6 +525,13 @@ public final class CatchUpFeedbackStore: ObservableObject {
     nonisolated public static func key(for accountID: String) -> String {
         AccountProfile.key(key, for: accountID)
     }
+
+    /// Drop one account's slot (account removal): its dismissals never
+    /// surface in another account.
+    public static func purge(key: String, defaults: UserDefaults = .standard) {
+        defaults.removeObject(forKey: key)
+    }
+
     private var storeKey: String
 
     public init(defaults: UserDefaults = .standard, key: String = CatchUpFeedbackStore.key) {

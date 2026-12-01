@@ -17,13 +17,16 @@ public enum CatchUpTags {
     public static let cacheTTL: TimeInterval = 24 * 3600
     static let cacheKey = "catchup.tags.cache"
 
-    /// A tag mention names one of the user's tags. Person mentions carry
-    /// an MRI; a tag arrives as `mentionType` "tag" or as a bare name.
+    /// A tag mention names one of the user's tags. One classification:
+    /// a mention carrying a person MRI (`8:orgid:{oid}`) is a person
+    /// mention, never a tag; anything else typed `tag`/`tagmention`
+    /// (or untyped, as mined from markup) classifies by its name.
     public static func mentionsTag(_ mentions: [Mention], ownerTags: Set<String>) -> Bool {
         guard !ownerTags.isEmpty else { return false }
         for m in mentions {
-            if let t = m.mentionType?.lowercased(), t != "tag", t != "tagmention" { continue }
-            if let mri = m.mri, !mri.isEmpty, m.mentionType?.lowercased() != "tag" { continue }
+            if let mri = m.mri, !mri.isEmpty, Mri.oid(from: mri) != nil { continue }
+            let t = m.mentionType?.lowercased() ?? ""
+            if !t.isEmpty, t != "tag", t != "tagmention" { continue }
             let n = Mentions.bareName(m.displayName).lowercased()
             if !n.isEmpty, ownerTags.contains(n) { return true }
         }
@@ -73,11 +76,12 @@ public enum CatchUpTags {
         return names
     }
 
-    /// Graph object id from an owner MRI (`8:orgid:{oid}`).
+    /// Graph object id from an owner MRI (`8:orgid:{oid}`), via the one
+    /// MRI parser (prefix-anchored, charset-checked — never a substring
+    /// search, so a display name carrying `8:orgid:` can't spoof it).
     public static func userID(fromMRI mri: String?) -> String? {
-        guard let mri, let r = mri.range(of: "8:orgid:") else { return nil }
-        let id = String(mri[r.upperBound...])
-        return id.isEmpty ? nil : id
+        guard let mri else { return nil }
+        return Mri.oid(from: mri)
     }
 
     // MARK: Cache
@@ -88,8 +92,13 @@ public enum CatchUpTags {
         var fetched: Date
     }
 
+    /// Per-user cache slot: account A's names never sit in (or leak
+    /// from) account B's slot. The legacy global `cacheKey` slot is
+    /// removed on store so a stale cross-account entry can't linger.
+    public static func key(for userID: String) -> String { "\(cacheKey).\(userID)" }
+
     public static func cached(userID: String, defaults: UserDefaults, now: Date = Date()) -> Set<String>? {
-        guard let data = defaults.data(forKey: cacheKey),
+        guard let data = defaults.data(forKey: key(for: userID)),
               let c = try? JSONDecoder().decode(Cached.self, from: data),
               c.userID == userID, now.timeIntervalSince(c.fetched) < cacheTTL
         else { return nil }
@@ -98,7 +107,16 @@ public enum CatchUpTags {
 
     static func store(_ names: Set<String>, userID: String, defaults: UserDefaults, now: Date = Date()) {
         let c = Cached(userID: userID, names: names.sorted(), fetched: now)
-        if let data = try? JSONEncoder().encode(c) { defaults.set(data, forKey: cacheKey) }
+        if let data = try? JSONEncoder().encode(c) {
+            defaults.set(data, forKey: key(for: userID))
+            defaults.removeObject(forKey: cacheKey)
+        }
+    }
+
+    /// Drop one user's tag cache (account removal): no cross-account
+    /// content survives in defaults.
+    public static func purge(userID: String, defaults: UserDefaults = .standard) {
+        defaults.removeObject(forKey: key(for: userID))
     }
 
     /// A tag read that did not produce a tag list. `message` is UI text:

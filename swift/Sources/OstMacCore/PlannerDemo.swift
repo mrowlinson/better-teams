@@ -2,6 +2,86 @@
 //
 // Own file (merge hygiene: no DemoData.swift edit). Team ids match
 // `DemoData.teams` so the demo team picker resolves to boards offline.
+import Foundation
+
+/// Demo write ledger (review-cal4 C13): demo edits live in the view
+/// model, but board/plan reloads re-read the static fixtures above and
+/// would erase them. The ledger records every local add/edit/delete so
+/// a reload re-applies them over the fixtures instead of losing them.
+/// Session-only (never persisted, never sent to core).
+public struct PlannerDemoLedger: Sendable {
+    /// Touched rows by task id: created tasks and edited fixtures.
+    public var tasks: [String: PlannerTask] = [:]
+    /// Plan each touched row belongs to (created rows only; fixture
+    /// rows keep their own `planId`).
+    public var taskPlans: [String: String] = [:]
+    /// Created plans by plan id.
+    public var plans: [String: PlannerPlan] = [:]
+    /// Team each created plan belongs to.
+    public var planTeams: [String: String] = [:]
+    public var deletedTaskIDs: Set<String> = []
+    public var deletedPlanIDs: Set<String> = []
+
+    public init() {}
+
+    public mutating func recordTask(_ task: PlannerTask) {
+        tasks[task.taskId] = task
+        taskPlans[task.taskId] = task.planId
+        deletedTaskIDs.remove(task.taskId)
+    }
+
+    public mutating func recordTaskDeleted(_ id: String) {
+        tasks.removeValue(forKey: id)
+        taskPlans.removeValue(forKey: id)
+        deletedTaskIDs.insert(id)
+    }
+
+    public mutating func recordPlan(_ plan: PlannerPlan, teamID: String) {
+        plans[plan.planId] = plan
+        planTeams[plan.planId] = teamID
+        deletedPlanIDs.remove(plan.planId)
+    }
+
+    public mutating func recordPlanDeleted(_ id: String) {
+        plans.removeValue(forKey: id)
+        if planTeams.removeValue(forKey: id) != nil {
+            for taskID in taskPlans.filter({ $0.value == id }).keys {
+                tasks.removeValue(forKey: taskID)
+                taskPlans.removeValue(forKey: taskID)
+            }
+        }
+        deletedPlanIDs.insert(id)
+    }
+
+    /// Fixture plans minus deleted fixtures, plus created plans.
+    public func applyPlans(_ fetched: [PlannerPlan], teamID: String) -> [PlannerPlan] {
+        var out = fetched.filter { !deletedPlanIDs.contains($0.planId) }
+        for (id, team) in planTeams where team == teamID {
+            if let plan = plans[id], !out.contains(where: { $0.planId == id }) {
+                out.append(plan)
+            }
+        }
+        return out
+    }
+
+    /// Fixture rows with edited rows overlaid, minus deleted rows,
+    /// plus created rows (all in fixture order, created last).
+    public func applyTasks(_ fetched: [PlannerTask], planID: String) -> [PlannerTask] {
+        var out: [PlannerTask] = []
+        out.reserveCapacity(fetched.count)
+        for row in fetched {
+            if deletedTaskIDs.contains(row.taskId) { continue }
+            out.append(tasks[row.taskId] ?? row)
+        }
+        for (id, plan) in taskPlans where plan == planID {
+            if let row = tasks[id], !deletedTaskIDs.contains(id),
+               !fetched.contains(where: { $0.taskId == id }) {
+                out.append(row)
+            }
+        }
+        return out
+    }
+}
 
 /// Canned Planner fixtures for `--demo` (offline, in-memory).
 public enum PlannerDemo {

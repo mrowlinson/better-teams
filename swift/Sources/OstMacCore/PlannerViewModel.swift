@@ -186,6 +186,7 @@ public final class PlannerViewModel: ObservableObject {
         self.depthCreateBucketFetcher = createBucketFetcher
         self.depthCommentFetcher = commentFetcher
         self.depthCommentsFetcher = commentsFetcher
+        self.demoLedger = localEdits ? PlannerDemoLedger() : nil
     }
 
     /// NOLOAD: last-good snapshot store (nil = memory only / demo).
@@ -211,6 +212,10 @@ public final class PlannerViewModel: ObservableObject {
     /// Boards seen (session + snapshot): reopening one paints at once.
     private var boardCache: [String: Board] = [:]
     private var boardOrder: [String] = []
+    /// Demo write ledger (C13): local adds/edits/deletes re-applied
+    /// over fixture reloads. Present only when `localEdits` — nil in
+    /// live mode, so the live store graph holds no demo type (DEMOLEAK).
+    private var demoLedger: PlannerDemoLedger? = nil
 
     /// Paint the last good plans list + boards before any fetch.
     @discardableResult
@@ -356,7 +361,12 @@ public final class PlannerViewModel: ObservableObject {
         selectedPlanID = planID
     }
 
-    /// Fetch every team's plans concurrently (plans-by-team list).
+    /// Fetch every team's plans in bounded-parallel batches
+    /// (plans-by-team list). The fetchers run blocking FFI on the
+    /// blocking executor: an unbounded task group over many teams
+    /// would swamp it (C13), so each batch runs at most
+    /// `planFetchConcurrency` fetches at once.
+    static let planFetchConcurrency = 4
     private func loadAllPlans(_ teams: [TeamItem]) async {
         // A6: a superseded plans sweep must not publish or snapshot.
         let gen = accountGeneration
@@ -364,19 +374,33 @@ public final class PlannerViewModel: ObservableObject {
         let fetcher = plansFetcher
         var out: [String: [PlannerPlan]] = [:]
         var lastError: String?
-        await withTaskGroup(of: (String, Result<[PlannerPlan], Error>).self) { group in
-            for team in teams {
-                let id = team.teamId
-                group.addTask {
-                    do { return (id, .success(try fetcher(id).plans)) }
-                    catch { return (id, .failure(error)) }
+        var start = teams.startIndex
+        while start < teams.endIndex {
+            let end = teams.index(
+                start, offsetBy: Self.planFetchConcurrency, limitedBy: teams.endIndex)
+                ?? teams.endIndex
+            await withTaskGroup(of: (String, Result<[PlannerPlan], Error>).self) { group in
+                for team in teams[start..<end] {
+                    let id = team.teamId
+                    group.addTask {
+                        do { return (id, .success(try fetcher(id).plans)) }
+                        catch { return (id, .failure(error)) }
+                    }
+                }
+                for await (id, result) in group {
+                    switch result {
+                    case .success(let plans): out[id] = plans
+                    case .failure(let error): lastError = Self.message(for: error)
+                    }
                 }
             }
-            for await (id, result) in group {
-                switch result {
-                case .success(let plans): out[id] = plans
-                case .failure(let error): lastError = Self.message(for: error)
-                }
+            start = end
+        }
+        if localEdits, let ledger = demoLedger {
+            // Demo reloads re-read the static fixtures: re-apply the
+            // write ledger so local adds/deletes survive.
+            for team in Set(out.keys).union(ledger.planTeams.values) {
+                out[team] = ledger.applyPlans(out[team] ?? [], teamID: team)
             }
         }
         guard gen == accountGeneration, account == owningAccountID else { return }
@@ -418,9 +442,11 @@ public final class PlannerViewModel: ObservableObject {
               buckets.contains(where: { $0.bucketId == bucketID })
         else { return }
         if localEdits {
-            tasks.append(PlannerTask(
-                taskId: "demo-ptask-local-\(tasks.count + 1)",
-                planId: planID, bucketId: bucketID, title: trimmed))
+            let created = PlannerTask(
+                taskId: "demo-ptask-local-\(UUID().uuidString)",
+                planId: planID, bucketId: bucketID, title: trimmed)
+            tasks.append(created)
+            demoLedger?.recordTask(created)
             boardError = nil
             return
         }
@@ -456,12 +482,9 @@ public final class PlannerViewModel: ObservableObject {
               tasks[idx].completed != complete
         else { return }
         if localEdits {
-            let row = tasks[idx]
-            tasks[idx] = PlannerTask(
-                taskId: row.taskId, planId: row.planId,
-                bucketId: row.bucketId, title: row.title,
-                percent: complete ? 100 : 0, completed: complete,
-                priority: row.priority, due: row.due, etag: row.etag)
+            let updated = tasks[idx].with(percent: complete ? 100 : 0, completed: complete)
+            tasks[idx] = updated
+            demoLedger?.recordTask(updated)
             return
         }
         let fetcher = complete ? doneFetcher : reopenFetcher
@@ -501,6 +524,7 @@ public final class PlannerViewModel: ObservableObject {
             var ids = tasks[idx].assignees.filter { $0 != userID }
             if assigned { ids.append(userID) }
             tasks[idx] = tasks[idx].with(assignees: ids.sorted())
+            demoLedger?.recordTask(tasks[idx])
             return
         }
         let fetcher = assignFetcher
@@ -596,7 +620,11 @@ public final class PlannerViewModel: ObservableObject {
             // Selection may have moved while fetching; only adopt when fresh.
             if planID == selectedPlanID {
                 self.buckets = buckets.buckets
-                self.tasks = tasks.tasks
+                if localEdits, let ledger = demoLedger {
+                    self.tasks = ledger.applyTasks(tasks.tasks, planID: planID)
+                } else {
+                    self.tasks = tasks.tasks
+                }
             }
             boardCache[planID] = Board(buckets: buckets.buckets, tasks: tasks.tasks)
             boardOrder.removeAll { $0 == planID }
@@ -641,6 +669,7 @@ extension PlannerViewModel {
             var ids = tasks[idx].labels.filter { $0 != category }
             if on { ids.append(category) }
             tasks[idx] = tasks[idx].with(labels: ids)
+            demoLedger?.recordTask(tasks[idx])
             return
         }
         guard let fetcher = depthLabelsFetcher else { return }
@@ -709,11 +738,17 @@ extension PlannerViewModel {
     /// fixtures synchronously; live refreshes behind the cached rows.
     public func loadDetails(taskID: String) {
         if localEdits {
-            detailsByTask[taskID] = PlannerDemo.details(for: taskID)
+            // Fixtures seed untouched tasks only: a reload must not
+            // erase local checklist/description/reference edits (C13).
+            if detailsByTask[taskID] == nil {
+                detailsByTask[taskID] = PlannerDemo.details(for: taskID)
+            }
             if let task = tasks.first(where: { $0.taskId == taskID }),
                !task.threadID.isEmpty {
-                commentsByThread[task.threadID] = PlannerDemo.comments(for: taskID)
-            } else {
+                if commentsByThread[task.threadID] == nil {
+                    commentsByThread[task.threadID] = PlannerDemo.comments(for: taskID)
+                }
+            } else if commentsByThread[taskID] == nil {
                 commentsByThread[taskID] = PlannerDemo.comments(for: taskID)
             }
             return
@@ -781,7 +816,7 @@ extension PlannerViewModel {
                     references: details.references)
             } else if itemID.isEmpty {
                 let item = PlannerChecklistItem(
-                    itemId: "demo-check-local-\(details.checklist.count + 1)",
+                    itemId: "demo-check-local-\(UUID().uuidString)",
                     title: title, checked: checked)
                 details = PlannerTaskDetails(
                     etag: details.etag, description: details.description, preview: details.preview,
@@ -915,7 +950,7 @@ extension PlannerViewModel {
         else { return }
         if localEdits {
             let post = PlannerComment(
-                id: "demo-post-local-\((commentsByThread[task.threadID]?.count ?? 0) + 1)",
+                id: "demo-post-local-\(UUID().uuidString)",
                 kind: "Text", content: trimmed)
             commentsByThread[task.threadID, default: []].append(post)
             return
@@ -945,6 +980,7 @@ extension PlannerViewModel {
         if localEdits {
             tasks.remove(at: idx)
             detailsByTask.removeValue(forKey: taskID)
+            demoLedger?.recordTaskDeleted(taskID)
             return
         }
         guard let fetcher = depthDeleteTaskFetcher else { return }
@@ -973,7 +1009,8 @@ extension PlannerViewModel {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         if localEdits {
-            let plan = PlannerPlan(planId: "demo-plan-local-\(plansByTeam.count + 1)", title: trimmed)
+            let plan = PlannerPlan(planId: "demo-plan-local-\(UUID().uuidString)", title: trimmed)
+            demoLedger?.recordPlan(plan, teamID: teamID)
             adoptPlanResult(plan)
             selectedTeamID = teamID
             plans = plansByTeam[teamID] ?? []
@@ -1012,6 +1049,7 @@ extension PlannerViewModel {
                 plansByTeam[team]?.removeAll { $0.planId == planID }
             }
             plans.removeAll { $0.planId == planID }
+            demoLedger?.recordPlanDeleted(planID)
             if selectedPlanID == planID {
                 selectedPlanID = plans.first?.planId
             }

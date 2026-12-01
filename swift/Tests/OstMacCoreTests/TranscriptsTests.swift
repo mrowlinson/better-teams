@@ -482,6 +482,17 @@ final class TranscriptsTests: XCTestCase {
         XCTAssertEqual(opened.value, ["https://x/t1"])
     }
 
+    func testOpenRefusesNonHTTPSWebURL() {
+        let opened = Box<[String]>([])
+        let m = Self.model(
+            list: { TranscriptsResponse(ok: true, transcripts: []) },
+            opened: opened)
+        m.open(TranscriptItem(id: "e", name: "e", web_url: "file:///etc/passwd"))
+        m.open(TranscriptItem(id: "f", name: "f", web_url: "http://example.com/t"))
+        m.open(TranscriptItem(id: "g", name: "g"))
+        XCTAssertTrue(opened.value.isEmpty)
+    }
+
     func testSavePublishesPath() async throws {
         let m = Self.model(
             list: {

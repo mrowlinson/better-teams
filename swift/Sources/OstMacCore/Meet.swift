@@ -178,6 +178,11 @@ public final class PreJoinModel: ObservableObject {
     private var levelTimer: Timer?
     private var levelSampling = false
     private var started = false
+    /// Preview generation: every start/stop bumps it; async hops
+    /// (camera auth, mic sample) capture it and drop when stale, so a
+    /// stop can never be un-done by a late completion and a restart
+    /// never double-samples.
+    private var generation = 0
 
     public init() {}
 
@@ -185,6 +190,7 @@ public final class PreJoinModel: ObservableObject {
     public func start() {
         guard !started else { return }
         started = true
+        generation &+= 1
         if cameraOn { startCamera() }
         levelTimer = Timer.scheduledTimer(withTimeInterval: 0.6, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in self?.sampleOnce() }
@@ -192,8 +198,11 @@ public final class PreJoinModel: ObservableObject {
         sampleOnce()
     }
 
-    /// End preview + meter (sheet dismiss / join pressed).
+    /// End preview + meter (sheet dismiss / join pressed). Bumps the
+    /// generation first so in-flight camera/sample completions land
+    /// stale and can neither restart sampling nor start capture.
     public func stop() {
+        generation &+= 1
         started = false
         levelTimer?.invalidate()
         levelTimer = nil
@@ -204,19 +213,27 @@ public final class PreJoinModel: ObservableObject {
     }
 
     private func startCamera() {
+        let gen = generation
         Task { @MainActor [weak self] in
             guard let self else { return }
+            // No permission flows when stopped: re-check before the
+            // prompt, not just after — a stop during the sheet's appear
+            // hop must not pop a camera dialog after dismissal.
+            guard self.started, gen == self.generation, self.cameraOn else { return }
             let status = AVCaptureDevice.authorizationStatus(for: .video)
+            // Unknown (.notDetermined) prompts below; denied/restricted
+            // never prompts and never starts — unknown ≠ denied.
             if status == .denied || status == .restricted { return }
             if status != .authorized {
                 guard await CameraCapture.requestAccess() else { return }
             }
-            guard self.cameraOn, self.started else { return }
+            guard self.cameraOn, self.started, gen == self.generation else { return }
             self.camera.start()
         }
     }
 
     private func sampleOnce() {
+        let gen = generation
         guard started, !levelSampling else { return }
         guard micOn else {
             levelLive = false
@@ -224,14 +241,18 @@ public final class PreJoinModel: ObservableObject {
             return
         }
         // Prompt-free TCC gate (AvPanelModel parity): denial flats the
-        // meter and raises the hint; never prompts from the loop.
-        if MicAccess.denied {
+        // meter and raises the hint; unknown (.notDetermined) is NOT
+        // denial — flat meter, clear hint, never prompts from the loop.
+        switch MicAccess.status() {
+        case .denied, .restricted:
             micDenied = true
             levelLive = false
             level = 0
             return
-        }
-        guard MicAccess.status() == .authorized else {
+        case .authorized:
+            break
+        default:
+            micDenied = false
             levelLive = false
             level = 0
             return
@@ -243,6 +264,11 @@ public final class PreJoinModel: ObservableObject {
             do { result = try .success(RustCore.micLevel(input: nil)) } catch { result = .failure(error) }
             await MainActor.run { [weak self] in
                 guard let self else { return }
+                // Stale first: a stop (or restart) supersedes this
+                // sample — drop before touching flags so an old
+                // completion can never restart sampling or clear a
+                // newer sample's in-flight flag.
+                guard gen == self.generation else { return }
                 self.levelSampling = false
                 guard self.started, self.micOn else { return }
                 switch result {

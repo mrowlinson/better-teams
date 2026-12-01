@@ -699,7 +699,7 @@ public final class SharedFilesStore: ObservableObject {
     /// Returns the URL opened, if any (test seam).
     @discardableResult
     public func open(_ file: SharedFile) -> URL? {
-        guard let s = file.web_url, let url = URL(string: s) else { return nil }
+        guard let url = ExternalOpen.validated(file.web_url) else { return nil }
         _ = openURLFn(url)
         return url
     }
@@ -761,7 +761,7 @@ public final class SharedFilesStore: ObservableObject {
                     after?(nil, message)
                 }
             }
-        } else if let s = file.download_url, let url = URL(string: s) {
+        } else if let url = ExternalOpen.validated(file.download_url) {
             _ = openURLFn(url) // browser downloads the pre-signed URL
         }
     }

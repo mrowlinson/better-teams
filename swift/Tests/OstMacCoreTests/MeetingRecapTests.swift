@@ -242,6 +242,19 @@ final class MeetingRecapTests: XCTestCase {
         }
     }
 
+    func testNotesURLRefusesNonHTTPSChatLinks() async {
+        for bad in ["javascript:alert(1)", "file:///etc/passwd", "http://example.com/n"] {
+            let t = FakeRecapTransport()
+            t.sourcesResult = .success(MeetingRecapSources(
+                recordings: [], transcripts: [],
+                notes: [MeetingNotesRef(title: "Notes", url: bad)]))
+            let m = model(t)
+            m.load()
+            _ = await waitFor { !m.isLoading }
+            XCTAssertNil(m.notesURL, bad)
+        }
+    }
+
     func testForbiddenTranscriptReadIsAnErrorWhileOtherPartsShow() async {
         let t = FakeRecapTransport()
         t.sourcesResult = .success(MeetingRecapParse.sources(from: Self.messages()))

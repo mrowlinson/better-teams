@@ -81,6 +81,15 @@ public final class ReadSync: ObservableObject {
     /// older than either is never sent.
     private var horizonSent: [String: Int64] = [:]
     private var horizonQueued: [String: Int64] = [:]
+    /// Session generation: bumped by `reset()` (account switch,
+    /// sign-out). In-flight links captured theirs at enqueue and stop
+    /// before writing or adopting state when it no longer matches, so
+    /// a queued write never lands under the next session (C14).
+    private var session = 0
+    /// Account identity reader (default: the active profile). Captured
+    /// at enqueue; a write executes only while it still matches, so a
+    /// queued write never uses the next account's credentials (C14).
+    private let profile: @Sendable () -> String
     private var chains: [String: Task<Void, Never>] = [:]
     /// Identity of each chat's newest chain link: the link that finishes
     /// last drops the chain (an idle chat keeps no task; CHATSYNC2b R6).
@@ -110,9 +119,29 @@ public final class ReadSync: ObservableObject {
     private let writer: Writer
     private let now: @Sendable () -> Int64
 
-    public nonisolated init(writer: Writer? = nil, now: (@Sendable () -> Int64)? = nil) {
+    public nonisolated init(writer: Writer? = nil, now: (@Sendable () -> Int64)? = nil,
+                            profile: (@Sendable () -> String)? = nil) {
         self.writer = writer ?? { chat, name, body in try ReadSync.livePut(chatID: chat, name: name, body: body) }
         self.now = now ?? { Int64((Date().timeIntervalSince1970 * 1000).rounded()) }
+        self.profile = profile ?? { CoreLocal.activeProfileID() }
+    }
+
+    /// Session reset (account switch, sign-out): drop every chain,
+    /// queued position, hold and cached read state. In-flight links see
+    /// the new generation and stop before writing (C14). Diagnostics
+    /// counters (`writes`, `retries`) are session-agnostic and stay.
+    public func reset() {
+        session += 1
+        chains.removeAll()
+        chainTokens.removeAll()
+        desiredView.removeAll()
+        retryAttempts.removeAll()
+        horizonSent.removeAll()
+        horizonQueued.removeAll()
+        holds.removeAll()
+        readThrough.removeAll()
+        bookmarked.removeAll()
+        lastError = nil
     }
 
     // MARK: pure rules
@@ -220,8 +249,12 @@ public final class ReadSync: ObservableObject {
         // (which would clear this bookmark) is dropped.
         desiredView[chat] = nil
         retryAttempts[chat] = nil
+        // Bound synchronously: this await may resume after a reset.
+        let sessionAtEnqueue = session
+        let account = profile()
         do {
-            try await write(chat, [("consumptionHorizonBookmark", Self.body("consumptionHorizonBookmark", value))])
+            try await write(chat, [("consumptionHorizonBookmark", Self.body("consumptionHorizonBookmark", value))],
+                            session: sessionAtEnqueue, account: account)
         } catch {
             if holdWhileOpen { holds[chat] = heldBefore }
             throw error
@@ -242,7 +275,11 @@ public final class ReadSync: ObservableObject {
         let chat = chatID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !chat.isEmpty else { return }
         let at = lastMessageMs.map { $0 + 1 } ?? now()
-        try await write(chat, [("clearHistoryTime", Self.body("clearHistoryTime", at))])
+        // Bound synchronously: this await may resume after a reset.
+        let sessionAtEnqueue = session
+        let account = profile()
+        try await write(chat, [("clearHistoryTime", Self.body("clearHistoryTime", at))],
+                        session: sessionAtEnqueue, account: account)
     }
 
     private func pairs(arrival: Int64, clientID: String?, clearBookmark: Bool) -> [(String, Data)] {
@@ -258,10 +295,15 @@ public final class ReadSync: ObservableObject {
     private func send(_ chat: String, arrival: Int64, clientID: String?, clearBookmark: Bool) -> Task<Void, Never> {
         // Claimed before the write: a second report while it is in
         // flight sends nothing. A failure releases the claim (and the
-        // newest view position is resent, R6).
+        // newest view position is resent, R6). The bookmark leaves the
+        // set only when its clear is acked — never optimistically (C14).
+        // The session/account bind here: the write Task below may start
+        // after a reset, so the choke point must be this synchronous
+        // spot, not inside the Task (C14).
+        let sessionAtEnqueue = session
+        let account = profile()
         let before = readThrough[chat]
         readThrough[chat] = max(before ?? 0, arrival)
-        let wasBookmarked = bookmarked.remove(chat) != nil
         let hw = HorizonWrite(arrival: arrival, clientID: clientID, clearBookmark: clearBookmark)
         if arrival >= (desiredView[chat]?.arrival ?? 0) {
             // A newer position gets its own retry budget.
@@ -271,12 +313,14 @@ public final class ReadSync: ObservableObject {
         let list = pairs(arrival: arrival, clientID: clientID, clearBookmark: clearBookmark)
         return Task {
             do {
-                try await self.write(chat, list, horizon: arrival)
+                try await self.write(chat, list, horizon: arrival,
+                                     session: sessionAtEnqueue, account: account)
+                if clearBookmark { self.bookmarked.remove(chat) }
             } catch {
+                guard !(error is StaleReadSession) else { return }
                 // A resend (R6) that already landed keeps its claim.
                 guard (self.horizonSent[chat] ?? 0) < arrival else { return }
                 if self.readThrough[chat] == arrival { self.readThrough[chat] = before }
-                if wasBookmarked { self.bookmarked.insert(chat) }
             }
         }
     }
@@ -284,21 +328,38 @@ public final class ReadSync: ObservableObject {
     private func sendThrowing(_ chat: String, arrival: Int64, clientID: String?, clearBookmark: Bool) async throws {
         let c = chat.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !c.isEmpty else { return }
-        try await write(c, pairs(arrival: arrival, clientID: clientID, clearBookmark: clearBookmark), horizon: arrival)
+        // Bound synchronously: this await may resume after a reset.
+        let sessionAtEnqueue = session
+        let account = profile()
+        try await write(c, pairs(arrival: arrival, clientID: clientID, clearBookmark: clearBookmark), horizon: arrival,
+                        session: sessionAtEnqueue, account: account)
         readThrough[c] = max(readThrough[c] ?? 0, arrival)
         bookmarked.remove(c)
         holds[c] = nil
     }
 
+    /// A queued write whose session or account ended before it ran:
+    /// never written, never retried, never rolled back — the new
+    /// session owns the state (C14). Public so menu-action callers can
+    /// skip stale rollbacks.
+    public struct StaleReadSession: Error, Equatable {
+        public init() {}
+    }
+
     /// One serial chain per chat. A horizon write (`horizon` = its arrival
     /// ms) is dropped when Teams already has, or a newer one is queued
-    /// behind, a later position: positions only move forward.
-    private func write(_ chat: String, _ list: [(String, Data)], horizon: Int64? = nil) async throws {
+    /// behind, a later position: positions only move forward. The chain
+    /// carries the enqueue session/account (bound synchronously by the
+    /// caller — `write` itself may run after a reset); `perform` refuses
+    /// to write under a newer one (C14).
+    private func write(_ chat: String, _ list: [(String, Data)], horizon: Int64? = nil,
+                       session sessionAtEnqueue: Int, account: String) async throws {
         if let h = horizon { horizonQueued[chat] = max(horizonQueued[chat] ?? 0, h) }
         let prev = chains[chat]
         let job = Task<Result<Void, Error>, Never> { [self] in
             await prev?.value
-            return await perform(chat, list, horizon: horizon)
+            return await perform(chat, list, horizon: horizon,
+                                 session: sessionAtEnqueue, account: account)
         }
         let token = UUID()
         chainTokens[chat] = token
@@ -313,37 +374,54 @@ public final class ReadSync: ObservableObject {
         try await job.value.get()
     }
 
-    private func perform(_ chat: String, _ list: [(String, Data)], horizon: Int64?) async -> Result<Void, Error> {
+    /// Horizon and bookmark carry separate acknowledgments (C14): the
+    /// horizon ack lands when its PUT succeeds, but the queued desired
+    /// view clears only when the whole list (bookmark clear included)
+    /// succeeds. A bookmark failure therefore keeps its retry instead
+    /// of losing the write.
+    private func perform(_ chat: String, _ list: [(String, Data)], horizon: Int64?,
+                         session sessionAtEnqueue: Int, account: String) async -> Result<Void, Error> {
+        guard sessionAtEnqueue == session, account == profile() else {
+            return .failure(StaleReadSession())
+        }
         let w = writer
         do {
             for (name, body) in list {
                 if name == "consumptionhorizon", let h = horizon,
                    h < (horizonSent[chat] ?? 0) || h < (horizonQueued[chat] ?? 0) { continue }
                 try await Task.blocking { try w(chat, name, body) }.value
+                guard sessionAtEnqueue == session, account == profile() else {
+                    return .failure(StaleReadSession())
+                }
                 writes += 1
                 if name == "consumptionhorizon", let h = horizon {
                     horizonSent[chat] = max(horizonSent[chat] ?? 0, h)
-                    if let d = desiredView[chat], d.arrival <= h {
-                        desiredView[chat] = nil
-                        retryAttempts[chat] = nil
-                    }
                 }
+            }
+            if let h = horizon, let d = desiredView[chat], d.arrival <= h {
+                desiredView[chat] = nil
+                retryAttempts[chat] = nil
             }
             lastError = nil
             return .success(())
         } catch {
+            guard !(error is StaleReadSession) else { return .failure(error) }
             if let h = horizon, horizonQueued[chat] == h { horizonQueued[chat] = horizonSent[chat] ?? 0 }
             lastError = "read state: \(error)"
-            if horizon != nil { scheduleRetry(chat) }
+            if horizon != nil { scheduleRetry(chat, session: sessionAtEnqueue, account: account) }
             return .failure(error)
         }
     }
 
-    /// R6: after a failed horizon write, resend the newest view position
-    /// Teams has not acked, unless a write at or past it is queued (that
-    /// one carries it). Bounded by `maxRetries` per position.
-    private func scheduleRetry(_ chat: String) {
-        guard let d = desiredView[chat], d.arrival > (horizonSent[chat] ?? 0) else { return }
+    /// R6: after a failed write, resend the newest view position Teams
+    /// has not fully acked, unless a newer write is queued (that one
+    /// carries it). A desired write whose horizon already landed but
+    /// whose bookmark clear did not also resends (the horizon PUT is
+    /// idempotent). Bounded by `maxRetries` per position.
+    private func scheduleRetry(_ chat: String, session sessionAtEnqueue: Int, account: String) {
+        guard sessionAtEnqueue == session, account == profile(),
+              let d = desiredView[chat],
+              (horizonQueued[chat] ?? 0) <= d.arrival else { return }
         let attempt = (retryAttempts[chat] ?? 0) + 1
         guard attempt <= Self.maxRetries else {
             desiredView[chat] = nil
@@ -354,13 +432,18 @@ public final class ReadSync: ObservableObject {
         let delay = retryDelayNs
         Task { [weak self] in
             if delay > 0 { try? await Task.sleep(nanoseconds: delay) }
-            await self?.retry(chat, d)
+            await self?.retry(chat, d, session: sessionAtEnqueue, account: account)
         }
     }
 
-    private func retry(_ chat: String, _ d: HorizonWrite) async {
-        guard desiredView[chat] == d, d.arrival > (horizonSent[chat] ?? 0),
-              (horizonQueued[chat] ?? 0) < d.arrival, holds[chat] == nil else { return }
+    private func retry(_ chat: String, _ d: HorizonWrite, session sessionAtEnqueue: Int, account: String) async {
+        // A newer queued write carries the position; an equal one is
+        // this same position, safe to resend (horizon PUTs are
+        // idempotent). No `arrival > horizonSent` gate: a desired write
+        // can outlive its horizon ack when only the bookmark failed.
+        guard sessionAtEnqueue == session, account == profile(),
+              desiredView[chat] == d,
+              (horizonQueued[chat] ?? 0) <= d.arrival, holds[chat] == nil else { return }
         // S3: last-write recheck — ghost or the receipts toggle may have
         // flipped while this retry was queued. A gated retry sends
         // nothing and stays queued (no budget spent).
@@ -374,7 +457,7 @@ public final class ReadSync: ObservableObject {
         retries += 1
         do {
             try await write(chat, pairs(arrival: d.arrival, clientID: d.clientID, clearBookmark: d.clearBookmark),
-                            horizon: d.arrival)
+                            horizon: d.arrival, session: sessionAtEnqueue, account: account)
             readThrough[chat] = max(readThrough[chat] ?? 0, d.arrival)
             if d.clearBookmark { bookmarked.remove(chat) }
         } catch {

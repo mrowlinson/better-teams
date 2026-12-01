@@ -5,6 +5,8 @@
 // images (incl. single-frame GIFs) keep the plain path: no clip, no
 // overlay, no timers.
 import AppKit
+import ImageIO
+import UniformTypeIdentifiers
 import XCTest
 
 @testable import OstMacCore
@@ -94,6 +96,59 @@ final class GifPlaybackTests: XCTestCase {
         let png = try DemoMedia.data(for: DemoMedia.photo1)
         XCTAssertNil(GifClip.decode(data: png, maxPixels: 520))
         XCTAssertNil(GifClip.decode(data: Data("nope".utf8), maxPixels: 520))
+    }
+
+    func testDecodeUnequalDelaysPreservesLoopLength() throws {
+        // 61 frames (> maxFrames, forces stride sampling) with
+        // alternating delays: each sampled duration must SUM its
+        // source interval, so the loop keeps its exact length.
+        // (Scaling one frame's delay by the stride stretches it.)
+        let delays: [Double] = (0 ..< 61).map { $0 % 2 == 0 ? 0.1 : 0.4 }
+        let data = try Self.gifData(delays: delays, size: 8)
+        guard let src = CGImageSourceCreateWithData(data as CFData, nil) else {
+            XCTFail("synthetic GIF source")
+            return
+        }
+        XCTAssertTrue(GifProbe.isAnimatedSource(src))
+        let clip = try XCTUnwrap(GifClip.decode(src: src, maxPixels: 64))
+        XCTAssertEqual(clip.frames.count, GifClip.maxFrames)
+        XCTAssertEqual(clip.durations.count, clip.frames.count)
+        XCTAssertEqual(
+            clip.totalDuration, delays.reduce(0, +), accuracy: 0.05)
+        // Spot-check the straddling tail interval: sampled frame 59
+        // covers source frames 59+60 (0.4 + 0.1), not 0.4 × stride.
+        XCTAssertEqual(clip.durations[59], 0.5, accuracy: 0.02)
+    }
+
+    /// Synthetic animated GIF (solid frames, per-frame delays).
+    private static func gifData(delays: [Double], size: Int) throws -> Data {
+        let data = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(
+            data, UTType.gif.identifier as CFString, delays.count, nil)
+        else {
+            throw CoreCallError.failed("gif destination")
+        }
+        CGImageDestinationSetProperties(dest, [
+            kCGImagePropertyGIFDictionary as String: [
+                kCGImagePropertyGIFLoopCount as String: 0,
+            ],
+        ] as CFDictionary)
+        for (i, d) in delays.enumerated() {
+            guard let img = PersonBackgroundBlur.solidImage(
+                red: 0.2, green: 0.4, blue: 0.6, size: size)
+            else {
+                throw CoreCallError.failed("gif frame \(i)")
+            }
+            CGImageDestinationAddImage(dest, img, [
+                kCGImagePropertyGIFDictionary as String: [
+                    kCGImagePropertyGIFDelayTime as String: d,
+                ],
+            ] as CFDictionary)
+        }
+        guard CGImageDestinationFinalize(dest) else {
+            throw CoreCallError.failed("gif finalize")
+        }
+        return data as Data
     }
 
     // MARK: - Play gate (A1: Reduce Motion → still)

@@ -35,6 +35,32 @@ final class MeetingJoinCoordsTests: XCTestCase {
         XCTAssertEqual(c.tenantID, ten)
     }
 
+    func testContextComesFromTheRealQueryItem() {
+        // A fake Tid/Oid smuggled in an EARLIER param must not win over
+        // the real `context` item (a whole-string scan finds the fake).
+        let fake = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        let parts = link(message: "3").components(separatedBy: "?context=")
+        let c = JoinParse.meetingCoordinates(
+            parts[0] + "?note=%22Tid%22%3a%22\(fake)%22%2c%22Oid%22%3a%22\(fake)%22&context=" + parts[1])
+        XCTAssertEqual(c.messageID, "3")
+        XCTAssertEqual(c.organizerOID, org)
+        XCTAssertEqual(c.tenantID, ten)
+    }
+
+    func testCoordinatesRejectNonTeamsOrigins() {
+        let evil = "https://evil.example/l/meetup-join/19%3ameeting_abc%40thread.v2/0"
+            + "?context=%7b%22Tid%22%3a%22\(ten)%22%2c%22Oid%22%3a%22\(org)%22%7d"
+        let e = JoinParse.meetingCoordinates(evil)
+        XCTAssertNil(e.messageID)
+        XCTAssertNil(e.organizerOID)
+        XCTAssertNil(e.tenantID)
+        let http = link().replacingOccurrences(of: "https://", with: "http://")
+        let h = JoinParse.meetingCoordinates(http)
+        XCTAssertNil(h.messageID)
+        XCTAssertNil(h.organizerOID)
+        XCTAssertNil(h.tenantID)
+    }
+
     func testBareThreadAndGroupChat() {
         let bare = MeetingJoinRequest(target: JoinTarget(kind: "thread", threadID: "19:meeting_abc@thread.v2",
                                                           url: "19:meeting_abc@thread.v2"))

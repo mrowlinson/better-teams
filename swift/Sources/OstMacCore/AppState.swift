@@ -247,9 +247,13 @@ public final class AppState: ObservableObject {
     /// Catch Up "Not important" dismissals (CATCHTABS), local only.
     public let catchUpFeedback: CatchUpFeedbackStore
     /// Names of Teams tags that include the user (read-only, cached).
+    /// Per-account: `catchUpTagsLoadedUserID/At` records WHO the names
+    /// belong to and WHEN, so the flag expires with the cache TTL and
+    /// a switch can never serve the old account's set as the new's.
     private var catchUpTagNames: Set<String> = []
     private var catchUpTagsLoading = false
-    private var catchUpTagsLoaded = false
+    private var catchUpTagsLoadedUserID: String?
+    private var catchUpTagsLoadedAt: Date?
     /// Demo only: the canned Catch Up transport (evidence holds it to
     /// show the streaming / updating states). Nil in live builds.
     public let demoCatchUpTransport: CatchUpDemoTransport?
@@ -403,6 +407,13 @@ public final class AppState: ObservableObject {
                         save: { MeetingChatStore.fileSave(threadID: $0, messages: $1, for: initialAccount) },
                         delete: { MeetingChatStore.fileDelete(threadID: $0, for: initialAccount) })
                 })
+        // A11: the Shared files bundle is chosen with the mode —
+        // demo instances carry only failing-closed offline fetchers.
+        // (Initialized here, before the D2 account bind below uses it;
+        // merge fallout: main ec7c3c77 used `shared` before this line.
+        // `demo` is the init parameter: the `isDemo` property is not
+        // initialized yet at this point either.)
+        shared = demo ? SharedFilesStore.demo() : SharedFilesStore()
         if !demo {
             // D2: bind the scheduled outbox + Shared tab to the
             // restored account (switches rebind in resetStoresForAccount).
@@ -554,9 +565,6 @@ public final class AppState: ObservableObject {
         }
         let folderStore = FolderStore(defaults: store)
         var seedHistoryDemo = false
-        // A11: the Shared files bundle is chosen with the mode —
-        // demo instances carry only failing-closed offline fetchers.
-        shared = isDemo ? SharedFilesStore.demo() : SharedFilesStore()
         if isDemo {
             let seed = DemoData.chatsResponse()
             chats = ChatListViewModel(
@@ -984,6 +992,14 @@ public final class AppState: ObservableObject {
                 // set (snapshot + roll-up stash dropped with it).
                 self?.bgPoller.drop(accountID: record.id)
                 self?.bgRollup.drop(accountID: record.id)
+                // I9: its Catch Up identity state leaves with it: tag cache
+                // slot and feedback slot purged, never read again.
+                if let uid = record.userID, !uid.isEmpty {
+                    CatchUpTags.purge(userID: uid)
+                }
+                // Feedback slots are keyed by account id (A4 block above
+                // re-keys on switch), so purge the account slot.
+                CatchUpFeedbackStore.purge(key: CatchUpFeedbackStore.key(for: record.id))
                 // S2: the removed account's sessions go too (cached
                 // photo token, photo disk folder, webview cookies).
                 // (Window-graph drop lives in the flush block above.)
@@ -1178,13 +1194,17 @@ public final class AppState: ObservableObject {
         let lastMs = newest.flatMap(ReadSync.arrivalMs)
             ?? CoreReads.arrivalMs(id: nil, time: chats.chat(id: id)?.last_message_time)
         let onScreen = popouts.visibleChatIDs(open: openChatID).contains(id)
+        // C15: snapshot the prior per-chat badge state first — a failed
+        // server write restores it instead of calling markRead (which
+        // would drop counts the write never cleared).
+        let prior = unread.snapshot(chatID: id)
         if wantUnread {
             unread.markUnread(chatID: id, muted: rules.level(chatID: id) == .muted)
         } else {
             unread.markRead(chatID: id)
         }
         guard !isDemo else { return }
-        Task { @MainActor [weak self] in
+        Task { @MainActor [weak self, prior] in
             guard let self else { return }
             do {
                 if wantUnread {
@@ -1195,7 +1215,10 @@ public final class AppState: ObservableObject {
                     try await self.readSync.markRead(chatID: id, lastMessageMs: lastMs)
                 }
             } catch {
-                if wantUnread { self.unread.markRead(chatID: id) }
+                // A stale session (C14) owns the new state: no rollback,
+                // no error — the switch/sign-out already cleared it.
+                guard !(error is ReadSync.StaleReadSession) else { return }
+                self.unread.restore(prior, chatID: id)
                 self.chats.readStateError = "Couldn't mark the chat \(wantUnread ? "unread" : "read"): \(error)"
             }
         }
@@ -1213,13 +1236,19 @@ public final class AppState: ObservableObject {
             unread.markRead(chatID: ch)
             mentions.markRead(chatID: ch)
         }
-        let ids = chatIDs.filter { unread.isUnread(chatID: $0) }
+        // C15: dedupe the batch (one write + one restore per row) and
+        // snapshot each row first — a failed row restores its own prior
+        // state while successes stay read.
+        var seen = Set<String>()
+        let ids = chatIDs.filter { seen.insert($0).inserted && unread.isUnread(chatID: $0) }
+        var priors: [String: UnreadStore.UnreadChatState] = [:]
         for id in ids {
+            priors[id] = unread.snapshot(chatID: id)
             unread.markRead(chatID: id)
             mentions.markRead(chatID: id)
         }
         guard !ids.isEmpty, !isDemo else { return }
-        Task { @MainActor [weak self] in
+        Task { @MainActor [weak self, ids, priors] in
             guard let self else { return }
             var firstError: Error?
             for id in ids {
@@ -1227,6 +1256,8 @@ public final class AppState: ObservableObject {
                 do {
                     try await self.readSync.markRead(chatID: id, lastMessageMs: ms)
                 } catch {
+                    guard !(error is ReadSync.StaleReadSession) else { continue }
+                    if let prior = priors[id] { self.unread.restore(prior, chatID: id) }
                     if firstError == nil { firstError = error }
                 }
             }
@@ -1396,13 +1427,30 @@ public final class AppState: ObservableObject {
             .store(in: &cancellables)
     }
 
-    /// Tag membership for @tag mentions: one read-only Teams CSA read,
-    /// cached a day, off the main actor at utility priority. Live
-    /// accounts only. A failed read is shown in the Catch Up status bar
+    /// Account-keyed tag user: the active record's id first (ambient
+    /// credentials belong to that profile), the learned owner MRI as
+    /// backup. Nil until either is known (checks fail closed).
+    private var catchUpTagsUserID: String? {
+        if let id = accounts.activeAccount?.userID, !id.isEmpty { return id }
+        return CatchUpTags.userID(fromMRI: resolvedOwnerMRI)
+    }
+
+    /// Tag membership for @tag mentions: one read-only Teams CSA read
+    /// per account, cached a day in a per-user slot, off the main actor
+    /// at utility priority. Live accounts only. The fetch runs under
+    /// the active profile's credentials but is keyed to that profile's
+    /// user: results land only while the same account + user is still
+    /// active, so a mid-fetch switch can never plant account A's tags
+    /// on account B. A failed read is shown in the Catch Up status bar
     /// (`tagsError`) and is not retried until the user asks.
     private func loadCatchUpTags() {
-        guard !isDemo, !catchUpTagsLoading, !catchUpTagsLoaded,
-              let userID = CatchUpTags.userID(fromMRI: resolvedOwnerMRI) else { return }
+        guard !isDemo, !catchUpTagsLoading,
+              let userID = catchUpTagsUserID, !userID.isEmpty else { return }
+        // Served fresh already for this user (expires with the cache
+        // TTL; the switch path clears it — never sticks across users).
+        if userID == catchUpTagsLoadedUserID,
+           let at = catchUpTagsLoadedAt, Date().timeIntervalSince(at) < CatchUpTags.cacheTTL { return }
+        let accountID = accounts.activeID
         // A6: a pre-switch tag read landing post-switch must not publish
         // the old account's tags (or clear the new account's) — verify
         // the session before touching any of it.
@@ -1411,8 +1459,15 @@ public final class AppState: ObservableObject {
         catchUpTagsLoading = true
         Task { [weak self] in
             let result = await Task.blocking(priority: .utility) { CatchUpTags.load(userID: userID) }.value
-            guard let self, self.accountSessionID == account,
-                  self.accountGeneration == gen else { return }
+            guard let self else { return }
+            // Keyed apply: the account/user/session moved on — drop it.
+            guard self.accounts.activeID == accountID,
+                  self.catchUpTagsUserID == userID,
+                  self.accountSessionID == account,
+                  self.accountGeneration == gen else {
+                self.catchUpTagsLoading = false
+                return
+            }
             switch result {
             case .success(let names):
                 self.catchUpTagNames = names
@@ -1422,13 +1477,17 @@ public final class AppState: ObservableObject {
                 self.catchUpDigest.setTagsError(failure.message)
             }
             self.catchUpTagsLoading = false
-            self.catchUpTagsLoaded = true
+            self.catchUpTagsLoadedUserID = userID
+            self.catchUpTagsLoadedAt = Date()
+            // Seen mentions predate the tag set: re-flag them now.
+            self.catchUpDigest.retag()
         }
     }
 
     /// Catch Up status bar Retry for a failed tag read.
     private func retryCatchUpTags() {
-        catchUpTagsLoaded = false
+        catchUpTagsLoadedUserID = nil
+        catchUpTagsLoadedAt = nil
         loadCatchUpTags()
     }
 
@@ -1582,7 +1641,7 @@ public final class AppState: ObservableObject {
         catchUpFeedback.resetForAccount( // A4: dismissals reference chats
             key: CatchUpFeedbackStore.key(for: id))
         catchUpTagsLoading = false // A6: stale tag reads must not publish
-        catchUpTagsLoaded = false
+        // (I9 replaced the Loaded bool with the per-user stamp below.)
         catchUpTagNames = []
         switchSearchIndex(to: id) // gap-g6g7: per-account offline index
         if !isDemo { conv.historyCache = .disk(for: id) } // histload
@@ -1613,6 +1672,12 @@ public final class AppState: ObservableObject {
         chats.restoreSnapshot() // new account's last-good chat list
         teams.restoreSnapshot() // NOLOAD: new account's last-good list
         presence.clear()
+        // I9: per-user tag-load stamp resets here (names/loading flag
+        // and digest/feedback slots reset in the A4 block above), so the
+        // new account refetches for its own user.
+        catchUpTagsLoadedUserID = nil
+        catchUpTagsLoadedAt = nil
+        catchUpDigest.setTagsError(nil)
         presenceSchedule.clearApplied() // e2-attention: drop applied state
         presenceTruth.clearSession() // top10-presence: drop lock/log/devices
         typing.clear()
@@ -1623,6 +1688,7 @@ public final class AppState: ObservableObject {
         unread.ingestBackground(bgRollup.take(accountID: id))
         mentions.markAllRead()
         receipts.clear()
+        readSync.reset() // chatsync: chains, queued views, holds follow the account
         ghost.clear() // f1-ghost: counters clear, toggles persist
         // S2: identity-bound sessions re-point at the new account (photo
         // token cache cleared, photo disk folder re-pointed, frame store
@@ -3407,6 +3473,9 @@ public final class AppState: ObservableObject {
                 guard strongSelf.accountSessionID == account,
                       strongSelf.accountGeneration == gen else { return }
                 strongSelf.ownerMRI = mri
+                // Identity just resolved (startup, or post-switch): the
+                // tag read keys off it, so (re)load for this user now.
+                strongSelf.loadCatchUpTags()
             }
         }
     }
@@ -3729,6 +3798,11 @@ public final class AppState: ObservableObject {
             scheduled.acknowledge(id: item.id)
         case .failed(let err):
             scheduled.noteFailure(id: item.id, message: err)
+        case .unknown(let err):
+            // Merge fallout (main ec7c3c77 red: D2 added .unknown
+            // without updating this switch): an unknown outcome may
+            // have landed — park it, never ack, never blind re-post.
+            scheduled.noteFailure(id: item.id, message: err)
         }
     }
 
@@ -3850,6 +3924,7 @@ public final class AppState: ObservableObject {
             unread.markAllRead() // om-notifbadge: counts clear on sign-out
             mentions.markAllRead() // om-mention-alerts: flags + dock clear on sign-out
             receipts.clear() // om-receipts: positions clear on sign-out
+            readSync.reset() // chatsync: chains, queued views, holds clear on sign-out
             ghost.clear() // f1-ghost: counters clear, toggles persist
             refreshPresentation()
         default:

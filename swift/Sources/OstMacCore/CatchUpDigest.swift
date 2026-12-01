@@ -559,4 +559,15 @@ public final class CatchUpDigestStore: ObservableObject {
         allMentions = next
         publishMentions(now())
     }
+
+    /// Re-flag every held thread with the current tag set. Tag reads
+    /// land after messages do, so mentions seen before the read would
+    /// otherwise never gain their `.tag` kind.
+    public func retag() {
+        guard mode() != .off else { return }
+        for (chatID, t) in threads { flagMentions(in: t.messages, chatID: chatID, chatName: t.name) }
+    }
+
+    // (Account-switch reset lives in the A4 `resetForAccount` above —
+    // one implementation; the I9 duplicate was removed at merge.)
 }

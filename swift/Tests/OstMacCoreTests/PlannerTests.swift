@@ -497,7 +497,10 @@ final class PlannerTests: XCTestCase {
     }
 
     func testScheduleGroupsBucketAndSort() {
-        let cal = Calendar(identifier: .gregorian)
+        // Pinned Monday start: the week of Tue 2026-10-06 is Oct 5-11
+        // in every locale the suite runs under.
+        var cal = Calendar(identifier: .gregorian)
+        cal.firstWeekday = 2
         let now = cal.date(from: DateComponents(year: 2026, month: 10, day: 6, hour: 12))!
         func dated(_ id: String, _ iso: String?, completed: Bool = false) -> PlannerTask {
             PlannerTask(taskId: id, planId: "P1", bucketId: "B1", title: id,
@@ -507,18 +510,22 @@ final class PlannerTests: XCTestCase {
             dated("later", "2026-10-20T12:00:00Z"),
             dated("past", "2026-10-01T12:00:00Z"),
             dated("today", "2026-10-06T12:00:00Z"),
+            dated("done-today", "2026-10-06T12:00:00Z", completed: true),
             dated("week", "2026-10-08T12:00:00Z"),
-            dated("done-past", "2026-10-01T12:00:00Z", completed: true),
+            dated("done-past", "2024-05-01T12:00:00Z", completed: true),
             dated("none", nil),
         ]
         let groups = PlannerViewModel.scheduleGroups(tasks, now: now, calendar: cal)
-        XCTAssertEqual(groups.map(\.title), ["Overdue", "Today", "This week", "Later", "No due date"])
+        XCTAssertEqual(groups.map(\.title),
+                       ["Overdue", "Today", "This week", "Later", "Completed", "No due date"])
         XCTAssertEqual(groups[0].tasks.map(\.taskId), ["past"])
-        XCTAssertEqual(groups[1].tasks.map(\.taskId), ["today"])
-        // Completed keeps its date (This week sorts oldest first).
-        XCTAssertEqual(groups[2].tasks.map(\.taskId), ["done-past", "week"])
+        // Completed today keeps its date; completed long before this
+        // week sits in Completed, not This week (review-cal4 C13).
+        XCTAssertEqual(groups[1].tasks.map(\.taskId), ["today", "done-today"])
+        XCTAssertEqual(groups[2].tasks.map(\.taskId), ["week"])
         XCTAssertEqual(groups[3].tasks.map(\.taskId), ["later"])
-        XCTAssertEqual(groups[4].tasks.map(\.taskId), ["none"])
+        XCTAssertEqual(groups[4].tasks.map(\.taskId), ["done-past"])
+        XCTAssertEqual(groups[5].tasks.map(\.taskId), ["none"])
     }
 
     // MARK: - Depth ViewModel (localEdits)

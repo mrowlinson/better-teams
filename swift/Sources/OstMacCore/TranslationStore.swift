@@ -43,29 +43,72 @@ public struct TranslatedEntry: Equatable, Sendable {
 /// the timeline attaches the live TranslationSession; translate calls
 /// await it. Never attached → fail fast (`sessionNotAttached`);
 /// re-attach pending after `invalidate` → bounded wait (30 s).
+///
+/// Every waiter carries its expected target and is resumed exactly
+/// once: whichever path (attach / detach / task cancel) removes it
+/// from the list first owns the single resume, so a torn-down view
+/// or a cancelled wait can never strand or double-resume one.
 @available(macOS 15, *)
 final class TranslationSessionHub: @unchecked Sendable {
-    private let lock = NSLock()
-    private var session: TranslationSession?
-    private var everAttached = false
-    private var waiters: [CheckedContinuation<TranslationSession, Error>] = []
-
-    func attach(_ session: TranslationSession) {
-        lock.lock()
-        self.session = session
-        everAttached = true
-        let pending = waiters
-        waiters = []
-        lock.unlock()
-        for w in pending { w.resume(returning: session) }
+    private final class Waiter {
+        let id: UUID
+        let target: String
+        let cont: CheckedContinuation<TranslationSession, Error>
+        init(id: UUID, target: String, cont: CheckedContinuation<TranslationSession, Error>) {
+            self.id = id
+            self.target = target
+            self.cont = cont
+        }
     }
 
-    /// Invalidate on config change (target switch): the next translate
-    /// awaits the fresh session the new task provides.
+    private let lock = NSLock()
+    private var session: TranslationSession?
+    /// Target the live session was attached for (the store binds each
+    /// attach to the target in force at attach time).
+    private var boundTarget: String?
+    private var everAttached = false
+    private var waiters: [Waiter] = []
+
+    /// Attach the live session for `target`, resuming only the waiters
+    /// bound to it. Waiters for another target stay queued: their
+    /// session has not arrived yet (cancel bounds the wait).
+    func attach(_ session: TranslationSession, target: String) {
+        lock.lock()
+        self.session = session
+        self.boundTarget = target
+        everAttached = true
+        var hit: [Waiter] = []
+        waiters = waiters.filter {
+            if $0.target == target { hit.append($0); return false }
+            return true
+        }
+        lock.unlock()
+        for w in hit { w.cont.resume(returning: session) }
+    }
+
+    /// Invalidate on config change (target switch): the live session is
+    /// dropped and its target binding cleared. Queued waiters stay —
+    /// the next translate awaits the fresh session the new task
+    /// provides (bounded by the caller's timeout/cancel).
     func invalidate() {
         lock.lock()
         session = nil
+        boundTarget = nil
         lock.unlock()
+    }
+
+    /// Detach (host going away): drop the session, forget the
+    /// ever-attached fast-path gate, and fail every queued waiter so
+    /// nothing strands on a session that will never arrive.
+    func detach() {
+        lock.lock()
+        session = nil
+        boundTarget = nil
+        everAttached = false
+        let pending = waiters
+        waiters = []
+        lock.unlock()
+        for w in pending { w.cont.resume(throwing: TranslationFailure.sessionNotAttached) }
     }
 
     func current() -> TranslationSession? {
@@ -73,26 +116,48 @@ final class TranslationSessionHub: @unchecked Sendable {
         return session
     }
 
+    /// True while a live session is attached (a past attach that was
+    /// invalidated or detached reads false).
     var isAttached: Bool {
         lock.lock(); defer { lock.unlock() }
-        return everAttached
+        return session != nil
     }
 
-    func awaitSession() async throws -> TranslationSession {
-        if let s = current() { return s }
-        return try await withCheckedThrowingContinuation { cont in
-            lock.lock()
-            if let s = session {
-                lock.unlock()
-                cont.resume(returning: s)
-            } else if !everAttached {
-                lock.unlock()
-                cont.resume(throwing: TranslationFailure.sessionNotAttached)
-            } else {
-                waiters.append(cont)
-                lock.unlock()
+    /// The session bound to `target`, or the wait for the fresh one.
+    /// Cancelling the awaiting task removes its waiter and resumes it
+    /// with `CancellationError` — exactly once, never stranded.
+    func awaitSession(target: String) async throws -> TranslationSession {
+        if let s = current(), boundTargetIfCurrent() == target { return s }
+        let id = UUID()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                lock.lock()
+                if let s = session, boundTarget == target {
+                    lock.unlock()
+                    cont.resume(returning: s)
+                } else if !everAttached {
+                    lock.unlock()
+                    cont.resume(throwing: TranslationFailure.sessionNotAttached)
+                } else {
+                    waiters.append(Waiter(id: id, target: target, cont: cont))
+                    lock.unlock()
+                }
             }
+        } onCancel: {
+            lock.lock()
+            guard let i = waiters.firstIndex(where: { $0.id == id }) else {
+                lock.unlock()
+                return
+            }
+            let w = waiters.remove(at: i)
+            lock.unlock()
+            w.cont.resume(throwing: CancellationError())
         }
+    }
+
+    private func boundTargetIfCurrent() -> String? {
+        lock.lock(); defer { lock.unlock() }
+        return session == nil ? nil : boundTarget
     }
 }
 
@@ -109,11 +174,24 @@ public final class TranslationStore: ObservableObject {
     @Published public private(set) var lastFailure: TranslationFailure?
 
     /// Target language code (UserDefaults-backed, default = system).
+    /// A switch invalidates the live session (the timeline attaches a
+    /// fresh one for the new target) and retires in-flight translates:
+    /// their responses land against a stale generation and are dropped
+    /// instead of overwriting the new target's entries.
     @Published public var targetLanguageCode: String {
         didSet {
             defaults.set(targetLanguageCode, forKey: MessageTranslation.targetDefaultsKey)
+            translateGeneration &+= 1
+            if #available(macOS 15, *) {
+                (hub as? TranslationSessionHub)?.invalidate()
+            }
         }
     }
+
+    /// Bumped on every target switch; an async translate whose captured
+    /// generation no longer matches drops its response (stale target or
+    /// stale session) instead of writing it over the new target's entry.
+    private var translateGeneration = 0
 
     private let defaults: UserDefaults
     private let providerOverride: MessageTranslator?
@@ -170,17 +248,31 @@ public final class TranslationStore: ObservableObject {
     // MARK: - Writes
 
     /// Menu action: translate, toggle visibility, or retry a failure.
+    /// A cached entry only flips visibility when it still belongs to
+    /// this target and this input — a target switch or an edit
+    /// retranslates instead of showing a stale entry.
     public func toggle(_ message: ChatMessage) async {
         if let e = entries[message.id] {
             switch e.state {
             case .failed:
                 await translate(message)
             case .pending:
-                break // in flight — the quiet caption already shows
+                // A pending entry for another target is orphaned (its
+                // response drops on the generation gate) — restart it;
+                // a live one just shows the quiet caption.
+                if e.targetCode != targetLanguageCode {
+                    await translate(message)
+                }
+                break
             case .translated, .sameLanguage:
-                var next = e
-                next.isVisible.toggle()
-                entries[message.id] = next
+                let input = MessageTranslation.inputText(for: message)
+                if e.targetCode == targetLanguageCode, e.sourceText == input {
+                    var next = e
+                    next.isVisible.toggle()
+                    entries[message.id] = next
+                } else {
+                    await translate(message)
+                }
             }
             return
         }
@@ -220,6 +312,7 @@ public final class TranslationStore: ObservableObject {
         entries[message.id] = TranslatedEntry(
             text: "", sourceCode: detected, targetCode: target,
             sourceText: input, state: .pending)
+        let gen = translateGeneration
         do {
             let out: TranslatedText
             if let provider = providerOverride {
@@ -231,11 +324,17 @@ public final class TranslationStore: ObservableObject {
             } else {
                 throw TranslationFailure.unavailable
             }
+            // A target switch retired this translate while it was in
+            // flight: drop the stale response (bound to the old
+            // target/source/generation), never write it over the new
+            // target's entry.
+            guard gen == translateGeneration else { return }
             entries[message.id] = TranslatedEntry(
                 text: out.text, sourceCode: out.sourceCode ?? detected,
                 targetCode: target, sourceText: input, state: .translated)
             lastFailure = nil
         } catch {
+            guard gen == translateGeneration else { return }
             entries[message.id] = TranslatedEntry(
                 text: "", sourceCode: detected, targetCode: target,
                 sourceText: input, state: .failed)
@@ -256,7 +355,7 @@ public final class TranslationStore: ObservableObject {
             throw TranslationFailure.unavailable
         }
         let session = try await withThrowingTaskGroup(of: TranslationSession.self) { group in
-            group.addTask { try await hub.awaitSession() }
+            group.addTask { try await hub.awaitSession(target: target) }
             group.addTask {
                 try await Task.sleep(for: .seconds(30))
                 throw TranslationFailure.provider("translation session timed out")
@@ -271,17 +370,29 @@ public final class TranslationStore: ObservableObject {
             sourceCode: source ?? response.sourceLanguage.minimalIdentifier)
     }
 
-    /// True once the UI has attached a session (`attached(_:)`). Until
-    /// then live translates fail immediately with `.sessionNotAttached`.
+    /// True while the UI's session is attached (`attached(_:)`). A
+    /// switch or detach drops it (reads false) until the fresh session
+    /// lands; until the first attach live translates fail immediately
+    /// with `.sessionNotAttached`.
     public var isSessionAttached: Bool {
         guard #available(macOS 15, *) else { return false }
         return (hub as? TranslationSessionHub)?.isAttached ?? false
     }
 
     /// Called by the timeline's translationTask with the live session.
+    /// The session is bound to the target in force at attach time, so
+    /// waiters for a previous target are never resumed with it.
     @available(macOS 15, *)
     public func attached(_ session: TranslationSession) {
-        (hub as? TranslationSessionHub)?.attach(session)
+        (hub as? TranslationSessionHub)?.attach(session, target: targetLanguageCode)
+    }
+
+    /// Called when the host goes away: drops the live session and fails
+    /// queued waiters fast instead of stranding them on a session that
+    /// will never arrive.
+    @available(macOS 15, *)
+    public func detached() {
+        (hub as? TranslationSessionHub)?.detach()
     }
 
     /// Session target for the timeline's translationTask (re-evaluated

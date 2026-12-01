@@ -177,7 +177,10 @@ final class CallDevices: NSObject, NSPopoverDelegate {
         popover?.performClose(nil)
         popover = nil
         levelClients.removeAll()
-        av?.stopLevelPolling()
+        // Teardown: drop in-flight scan results (worker, pending, and
+        // timeout arms) so a late landing can't resurrect the UI after
+        // close; the meter stops with it.
+        av?.invalidate()
     }
 
     var isShown: Bool { popover?.isShown == true }

@@ -154,6 +154,18 @@ final class AvTests: XCTestCase {
         XCTAssertNil(YUVConvert.cgImage(i420: Data(repeating: 0, count: 6), width: 0, height: 2))
     }
 
+    func testRejectsHostileDimensions() {
+        // Wire-carried width/height: overflow-trap sizes and absurd
+        // dimensions fail closed (nil) instead of crashing or
+        // pre-allocating hundreds of megabytes.
+        XCTAssertNil(YUVConvert.cgImage(i420: Data(), width: Int.max - 1, height: 2))
+        XCTAssertNil(YUVConvert.cgImage(i420: Data(), width: 1 << 40, height: 1 << 40))
+        XCTAssertNil(YUVConvert.cgImage(
+            i420: Data(repeating: 0, count: 6), width: 9000, height: 9000))
+        XCTAssertNil(YUVConvert.cgImage(
+            i420: Data(repeating: 0, count: 6), width: -2, height: 2))
+    }
+
     // MARK: - VideoToolbox round-trip (native encode -> decode)
 
     /// Bright-quadrant BGRA marker frame.

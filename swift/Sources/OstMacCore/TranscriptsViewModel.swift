@@ -284,9 +284,9 @@ public final class TranscriptsViewModel: ObservableObject {
         generation += 1
     }
 
-    /// Open the transcript in the browser (no-op without a web URL).
+    /// Open the transcript in the browser (no-op without an https web URL).
     public func open(_ item: TranscriptItem) {
-        guard let raw = item.web_url, let url = URL(string: raw) else { return }
+        guard let url = ExternalOpen.validated(item.web_url) else { return }
         _ = openURLFn(url)
     }
 

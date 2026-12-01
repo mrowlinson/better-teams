@@ -54,6 +54,23 @@ final class TeamsFrameTests: XCTestCase {
         XCTAssertFalse(TeamsFrameConfig.isAllowed(URL(string: "file:///etc/passwd")!))
     }
 
+    func testSchemeAndHostlessRestricted() {
+        // Allowed hosts over a non-https scheme are not renderable.
+        for raw in ["http://teams.microsoft.com/x",
+                    "ftp://teams.microsoft.com/x",
+                    "teams://teams.microsoft.com/x"] {
+            XCTAssertFalse(TeamsFrameConfig.isAllowed(URL(string: raw)!), raw)
+        }
+        // Hostless: exactly about:blank, nothing else with the about scheme.
+        XCTAssertFalse(TeamsFrameConfig.isAllowed(URL(string: "about:config")!))
+        XCTAssertTrue(TeamsFrameConfig.isAllowed(URL(string: "about:blank")!))
+        // Renderability grants no token privilege: the escape matrix still
+        // keys off the same gate.
+        XCTAssertEqual(
+            TeamsFrameConfig.escapeDecision(
+                url: URL(string: "ftp://teams.microsoft.com/x")!, isMainFrame: true), .yank)
+    }
+
     func testHostMatchIsCaseInsensitive() {
         XCTAssertTrue(
             TeamsFrameConfig.isAllowed(URL(string: "https://Teams.Microsoft.Com/x")!))

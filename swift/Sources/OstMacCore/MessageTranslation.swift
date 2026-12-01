@@ -63,14 +63,20 @@ public enum MessageTranslation {
             ?? "en"
     }
 
-    /// Same-language check on the base language (en-US == en). Either
-    /// side unparseable or empty → false (translate, never no-op blind).
+    /// Same-language check on the base language (en-US == en), but a
+    /// script distinction always counts (zh-Hans ≠ zh-Hant: same base
+    /// language, different scripts; bare zh implies Hans). Either side
+    /// unparseable or empty → false (translate, never no-op blind).
     public static func sameLanguage(_ a: String, _ b: String) -> Bool {
         guard !a.isEmpty, !b.isEmpty,
               let la = Locale.Language(identifier: a).languageCode?.identifier,
-              let lb = Locale.Language(identifier: b).languageCode?.identifier
+              let lb = Locale.Language(identifier: b).languageCode?.identifier,
+              la.lowercased() == lb.lowercased()
         else { return false }
-        return la.lowercased() == lb.lowercased()
+        let sa = Locale.Language(identifier: a).script?.identifier
+        let sb = Locale.Language(identifier: b).script?.identifier
+        if let sa, let sb { return sa.lowercased() == sb.lowercased() }
+        return true
     }
 
     /// Localized display name for a target code (fallback: the code).

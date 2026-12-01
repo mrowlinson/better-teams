@@ -108,12 +108,19 @@ public enum TeamsFrameConfig {
         "onedrive.com",
     ]
 
-    /// Host allowlist check. `about:blank` (no host, e.g. fresh webview)
-    /// is allowed; every other hostless URL is not.
+    /// Host allowlist check. Only `https` pages on allowlisted hosts may
+    /// render or stay top-level: a parseable URL is not an openable one,
+    /// and an allowed render never implies any token grant (the TeamsJS
+    /// broker re-checks app origin, manifest resource and account per
+    /// request). Hostless URLs allow exactly `about:blank` (fresh
+    /// webview); every other hostless URL — and any non-https scheme on
+    /// an allowed host — is not.
     public static func isAllowed(_ url: URL) -> Bool {
         guard let host = url.host?.lowercased(), !host.isEmpty else {
             return url.scheme?.lowercased() == "about"
+                && (url.path.lowercased() == "blank" || url.absoluteString.lowercased() == "about:blank")
         }
+        guard url.scheme?.lowercased() == "https" else { return false }
         for suffix in allowedHostSuffixes {
             if host == suffix || host.hasSuffix("." + suffix) { return true }
         }

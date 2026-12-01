@@ -12,17 +12,80 @@ public enum DemoClip {
     public static let width = 480
     public static let height = 270
 
-    /// Cached clip URL, rendering on first use (blocking encode:
-    /// demo callers run this off the main thread).
+    /// One render at a time: a second caller joins the in-flight render
+    /// (condition wait) instead of racing a second writer at the same
+    /// output. The render itself runs on the caller's thread.
+    private static let renderCond = NSCondition()
+    private static var renderInFlight = false
+
+    /// Cached clip URL, rendering on first use. Blocking (encode runs
+    /// on the caller's thread; waits are deadline-bounded): demo
+    /// callers run this off the main thread.
+    ///
+    /// The published path only ever holds a completed, playable file:
+    /// the render goes to a unique temp URL, is validated, then moves
+    /// into place atomically. A corrupt/partial cache entry (failed
+    /// render, killed process, legacy partial) re-renders instead of
+    /// returning. Failures remove the temp and throw — never a path.
     public static func url() throws -> URL {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("om-recordings-demo", isDirectory: true)
         try FileManager.default.createDirectory(
             at: dir, withIntermediateDirectories: true)
         let out = dir.appendingPathComponent("demo-meeting.mp4")
-        if FileManager.default.fileExists(atPath: out.path) { return out }
-        try renderHardwareFirst(to: out)
+        renderCond.lock()
+        while renderInFlight { renderCond.wait() }
+        if isCompleteClip(at: out) {
+            renderCond.unlock()
+            return out
+        }
+        renderInFlight = true
+        renderCond.unlock()
+        defer {
+            renderCond.lock()
+            renderInFlight = false
+            renderCond.broadcast()
+            renderCond.unlock()
+        }
+        // Unique temp: concurrent processes can't collide, and a
+        // failed render never leaves a partial at the published path.
+        let tmp = dir.appendingPathComponent(
+            "demo-meeting-\(UUID().uuidString).part.mp4")
+        do {
+            try renderHardwareFirst(to: tmp)
+            try publishCompleted(tmp: tmp, to: out)
+        } catch {
+            try? FileManager.default.removeItem(at: tmp)
+            throw error
+        }
         return out
+    }
+
+    /// Validate + atomically publish a rendered temp file. Readers of
+    /// the cached path only ever see a completed, playable clip — never
+    /// a mid-render prefix or a failed render's partial.
+    static func publishCompleted(tmp: URL, to out: URL) throws {
+        guard isCompleteClip(at: tmp) else {
+            throw MediaFetchError.failed("demo clip render incomplete")
+        }
+        // Same-directory rename: atomic. Remove-then-move keeps the
+        // published path complete-or-absent (never half-written).
+        if FileManager.default.fileExists(atPath: out.path) {
+            try FileManager.default.removeItem(at: out)
+        }
+        try FileManager.default.moveItem(at: tmp, to: out)
+    }
+
+    /// A path is a publishable clip when it has bytes and a readable
+    /// header (the helper rejects moov-less partials). Cheap: header
+    /// parse only, no frame decode. The reader lives in HWVideo (the
+    /// HWAccel guard bans reader construction anywhere else).
+    static func isCompleteClip(at url: URL) -> Bool {
+        guard let attrs = try? FileManager.default.attributesOfItem(
+            atPath: url.path),
+            (attrs[.size] as? UInt64 ?? 0) > 0
+        else { return false }
+        return HWVideo.clipHeaderValid(at: url)
     }
 
     /// HWACCEL: hardware encoder required; a refusal is logged and the
@@ -43,7 +106,21 @@ public enum DemoClip {
         }
     }
 
-    static func render(to url: URL, requireHardware: Bool = true) throws {
+    /// Per-frame writer-readiness budget: the readiness loop below used
+    /// to sleep unboundedly when the writer stalled.
+    static let readyBudget: TimeInterval = 2
+    /// Overall render deadline (frames + finish): every wait in the
+    /// render is bounded, so this synchronous call cannot hang forever.
+    /// (Sync API: deadline-bounded, not cooperatively cancellable.)
+    static let renderDeadline: TimeInterval = 90
+    /// Bounded finish wait (the old `done.wait()` never returned when
+    /// the writer stalled without calling back).
+    static let finishTimeout: TimeInterval = 30
+
+    static func render(
+        to url: URL, requireHardware: Bool = true,
+        deadline: TimeInterval = renderDeadline
+    ) throws {
         let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
         let settings = HWVideo.writerVideoSettings(
             codec: .h264, width: width, height: height, requireHardware: requireHardware)
@@ -63,28 +140,65 @@ public enum DemoClip {
         }
         writer.add(input)
         writer.startWriting()
+        guard writer.status == .writing else {
+            throw writer.error.map {
+                MediaFetchError.failed("demo clip start: \($0)")
+            } ?? MediaFetchError.failed("demo clip writer would not start")
+        }
         writer.startSession(atSourceTime: .zero)
+        guard writer.status == .writing else {
+            throw writer.error.map {
+                MediaFetchError.failed("demo clip session: \($0)")
+            } ?? MediaFetchError.failed("demo clip writer would not start session")
+        }
+        let renderBy = Date().addingTimeInterval(deadline)
         for i in 0 ..< frameCount {
+            let readyBy = Date().addingTimeInterval(readyBudget)
             while !input.isReadyForMoreMediaData {
+                if writer.status != .writing {
+                    throw writer.error.map {
+                        MediaFetchError.failed("demo clip writer failed frame \(i): \($0)")
+                    } ?? MediaFetchError.failed("demo clip writer failed frame \(i)")
+                }
+                guard Date() < readyBy, Date() < renderBy else {
+                    writer.cancelWriting()
+                    throw MediaFetchError.failed("demo clip writer not ready frame \(i)")
+                }
                 Thread.sleep(forTimeInterval: 0.005)
             }
+            guard Date() < renderBy else {
+                writer.cancelWriting()
+                throw MediaFetchError.failed("demo clip render deadline frame \(i)")
+            }
             guard let px = makeFrame(i) else {
+                writer.cancelWriting()
                 throw MediaFetchError.failed("demo clip frame \(i) failed")
             }
-            adaptor.append(
+            guard adaptor.append(
                 px, withPresentationTime: CMTime(
                     value: CMTimeValue(i), timescale: fps))
+            else {
+                throw writer.error.map {
+                    MediaFetchError.failed("demo clip append frame \(i): \($0)")
+                } ?? MediaFetchError.failed("demo clip append frame \(i) rejected")
+            }
+            guard writer.status == .writing else {
+                throw writer.error.map {
+                    MediaFetchError.failed("demo clip writer failed after frame \(i): \($0)")
+                } ?? MediaFetchError.failed("demo clip writer failed after frame \(i)")
+            }
         }
         input.markAsFinished()
         let done = DispatchSemaphore(value: 0)
-        var finishError: Error?
-        writer.finishWriting {
-            finishError = writer.error
-            done.signal()
+        writer.finishWriting { done.signal() }
+        guard done.wait(timeout: .now() + finishTimeout) == .success else {
+            writer.cancelWriting()
+            throw MediaFetchError.failed("demo clip finish timed out")
         }
-        done.wait()
-        if let e = finishError {
-            throw MediaFetchError.failed("demo clip finish: \(e)")
+        guard writer.status == .completed else {
+            throw writer.error.map {
+                MediaFetchError.failed("demo clip finish: \($0)")
+            } ?? MediaFetchError.failed("demo clip finish: status \(writer.status.rawValue)")
         }
     }
 

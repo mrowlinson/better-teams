@@ -83,8 +83,12 @@ public struct LiveCaptionsLog: Equatable, Sendable {
 
 /// Own-video background blur: Vision person segmentation finds the
 /// speaker, Core Image blurs everything else. Fully on-device (no
-/// network; `.balanced` accuracy for a live preview budget). Nil when
-/// segmentation fails — the caller shows the frame unblurred.
+/// network; `.balanced` accuracy for a live preview budget).
+///
+/// Best-effort cosmetic effect — never a privacy boundary. Nil when
+/// segmentation fails or finds too little person to cut out; the
+/// caller must present that miss explicitly (labeled raw fallback),
+/// never swap the raw frame in silently as if it were processed.
 public enum PersonBackgroundBlur {
     /// Shared render context: one per process, never one per frame (the
     /// live preview runs this path ~6/s; a fresh context per frame
@@ -93,8 +97,8 @@ public enum PersonBackgroundBlur {
 
     /// Blurred-background composite of one self-view frame. Nil when
     /// segmentation fails or finds too little person to cut out (the
-    /// caller then shows the frame unblurred — never a full-frame blur
-    /// mistaken for background blur).
+    /// caller then labels its raw fallback — never a silent unblurred
+    /// frame, and never a full-frame blur mistaken for background blur).
     public static func blurredBackground(_ image: CGImage, radius: Double = 18) -> CGImage? {
         guard let mask = personMask(image), coverage(of: mask) >= Self.minPersonCoverage else { return nil }
         return composite(image, mask: mask, radius: radius)
@@ -250,6 +254,13 @@ public enum BuiltInBackground: String, CaseIterable, Identifiable, Sendable {
 /// Local self-view background effect (no signaling, no server writes).
 /// `.off` shows the raw camera frame; every other case hides the real
 /// room behind blur, a gallery room, or a chosen image.
+///
+/// Cosmetic only, never a privacy guarantee: segmentation is
+/// best-effort on-device Vision and can fail (no person found, slow
+/// pass, missing frame). A failed pass yields no processed frame, and
+/// the tile must say so — falling back to the raw frame silently
+/// would present an unprocessed room as a processed one. See
+/// `LiveSelfTile` (explicit fallback label) and `PersonBackgroundBlur`.
 public enum BackgroundEffect: Equatable, Sendable {
     case off
     case blur

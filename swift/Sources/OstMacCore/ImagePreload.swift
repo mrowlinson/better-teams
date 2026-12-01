@@ -138,16 +138,38 @@ public actor ImagePreloader {
         let epoch: Int
     }
 
+    /// Hit-key budget: the set only dedupes repeat sightings, so it must
+    /// not grow with every distinct image ever prefetched.
+    public static let maxHitKeys = 512
+
     private let cache: RichMediaCache
     private let maxConcurrent: Int
     private var running: [String: Entry] = [:]
+    /// Keys pulled out of `pending` with a fill decision still in flight
+    /// across an `await` (the slot reservation): neither re-queueable nor
+    /// launchable until the check below the suspension settles.
+    private var reserved: Set<String> = []
     private var pending: [ImagePreloadPolicy.Target] = []
     private var hitKeys = Set<String>()
+    private var hitOrder: [String] = []
+    /// Coalescing token: every `update` claims a new generation; work that
+    /// suspended under an older one aborts instead of evicting the newer
+    /// update's replacements.
+    private var generation = 0
+    /// Scope (chat/account) the queued work belongs to. A scope change
+    /// drops every old target before queueing new ones.
+    private var scopeID: String?
+    private var lastFirstID: String?
+    private var lastCount = 0
     private var epoch = 0
     private var prefetched = 0
     private var hits = 0
     private var cancelled = 0
     private var lastFetcher: RichMediaCache.Fetcher
+    /// Completion publisher: the view store sets this so counter changes
+    /// from fill completions (which happen outside any `update` call)
+    /// reach Diagnostics without polling.
+    private var statsHandler: (@Sendable (Stats) -> Void)?
 
     public init(
         cache: RichMediaCache = .shared,
@@ -165,16 +187,56 @@ public actor ImagePreloader {
             inFlight: running.count, pending: pending.count)
     }
 
+    /// Completion-stats subscriber (the view store mirrors `stats` here).
+    public func setStatsHandler(_ h: (@Sendable (Stats) -> Void)?) {
+        statsHandler = h
+    }
+
     /// Reschedule around the current viewport: cancel fetches past the
     /// keep-zone, queue window misses nearest-first, pump the cap.
+    /// `scope` names the chat/account the thread belongs to; a change
+    /// discards every target queued under the previous one. Nil means
+    /// the caller tracks no scope (no reset, as before).
     public func update(
         messages: [ChatMessage], visibleIDs: Set<String>,
         fetcher: RichMediaCache.Fetcher? = nil,
         lookAhead: Int = ImagePreloadPolicy.lookAhead,
         lookBehind: Int = ImagePreloadPolicy.lookBehind,
-        farMargin: Int = ImagePreloadPolicy.farMargin
+        farMargin: Int = ImagePreloadPolicy.farMargin,
+        scope: String? = nil
     ) async {
         if let fetcher { lastFetcher = fetcher }
+        generation += 1
+        let gen = generation
+        if let scope, scope != scopeID {
+            await resetScope(to: scope)
+            guard gen == generation else { return }
+        } else if scopeID == nil {
+            scopeID = scope
+        }
+        // History prepended (older bubbles loaded above): queued indices
+        // shifted, so drop the queue and reindex in-flight targets by
+        // stable message ID instead of cancelling live fills.
+        let firstID = messages.first?.id
+        if let prev = lastFirstID, prev != firstID,
+           messages.count >= lastCount, !running.isEmpty
+        {
+            pending.removeAll()
+            let byID = Dictionary(uniqueKeysWithValues: messages.enumerated().map { ($1.id, $0) })
+            for (key, entry) in running {
+                if let idx = byID[entry.target.messageID] {
+                    let t = entry.target
+                    running[key] = Entry(
+                        task: entry.task,
+                        target: ImagePreloadPolicy.Target(
+                            messageIndex: idx, messageID: t.messageID, url: t.url,
+                            distance: t.distance, isEmoticon: t.isEmoticon),
+                        epoch: entry.epoch)
+                }
+            }
+        }
+        lastFirstID = firstID
+        lastCount = messages.count
         let vp = ImagePreloadPolicy.viewportRange(messages: messages, visibleIDs: visibleIDs)
         let w = ImagePreloadPolicy.window(
             messageCount: messages.count, viewport: vp,
@@ -182,32 +244,70 @@ public actor ImagePreloader {
         let keep = ImagePreloadPolicy.keepRange(
             window: w, messageCount: messages.count, farMargin: farMargin)
         // Cancel far-off-screen in-flight (their cache fetch drops too,
-        // so bandwidth follows the reader).
+        // so bandwidth follows the reader). A newer update supersedes
+        // this one: abort at each suspension instead of evicting its
+        // replacements.
         for (key, entry) in running where !keep.contains(entry.target.messageIndex) {
             entry.task.cancel()
             await cache.cancel(key: key)
+            guard gen == generation else { return }
             running[key] = nil
             cancelled += 1
         }
         pending.removeAll { !keep.contains($0.messageIndex) }
         // Queue window misses nearest-first (fresh distances under the
         // current viewport, so a shifted window re-prioritizes).
-        var queued = Set(pending.map(\.key)).union(running.keys)
+        // Membership is re-checked after every suspension: a newer update
+        // may have queued or launched the same key meanwhile.
         for t in ImagePreloadPolicy.targets(
             messages: messages, visibleIDs: visibleIDs,
             lookAhead: lookAhead, lookBehind: lookBehind)
         {
-            guard queued.insert(t.key).inserted else { continue }
+            guard gen == generation else { return }
+            if running[t.key] != nil || reserved.contains(t.key)
+                || pending.contains(where: { $0.key == t.key }) { continue }
             if await cache.cached(url: t.url, messageID: t.messageID) != nil {
-                if hitKeys.insert(t.key).inserted { hits += 1 }
+                guard gen == generation else { return }
+                if running[t.key] == nil, !reserved.contains(t.key),
+                   insertHit(t.key) { hits += 1 }
                 continue
             }
+            guard gen == generation else { return }
+            if running[t.key] != nil || reserved.contains(t.key)
+                || pending.contains(where: { $0.key == t.key }) { continue }
             pending.append(t)
         }
         pending.sort {
             Self.rank($0, viewport: vp) < Self.rank($1, viewport: vp)
         }
-        await pump()
+        await pump(gen: gen)
+    }
+
+    /// Drop every target of the previous scope (chat/account switch).
+    private func resetScope(to scope: String) async {
+        scopeID = scope
+        for (key, entry) in running {
+            entry.task.cancel()
+            await cache.cancel(key: key)
+            cancelled += 1
+        }
+        running.removeAll()
+        reserved.removeAll()
+        pending.removeAll()
+        lastFirstID = nil
+        lastCount = 0
+    }
+
+    /// Bounded hit dedupe (FIFO eviction past the budget).
+    private func insertHit(_ key: String) -> Bool {
+        guard hitKeys.insert(key).inserted else { return false }
+        hitOrder.append(key)
+        if hitOrder.count > Self.maxHitKeys {
+            let drop = hitOrder.count - Self.maxHitKeys
+            for k in hitOrder.prefix(drop) { hitKeys.remove(k) }
+            hitOrder.removeFirst(drop)
+        }
+        return true
     }
 
     private static func rank(
@@ -219,13 +319,25 @@ public actor ImagePreloader {
 
     /// Start queued fills nearest-first up to the concurrency cap,
     /// re-checking the cache at launch (a bubble may have filled it).
-    private func pump() async {
+    /// The key/slot reservation happens BEFORE the suspension: the key
+    /// leaves `pending` and enters `reserved` atomically, so a newer
+    /// update racing across the `await` can neither re-queue nor
+    /// double-launch it. A pump orphaned by a newer update aborts
+    /// instead of launching stale targets.
+    private func pump(gen: Int) async {
         while running.count < maxConcurrent, !pending.isEmpty {
             let t = pending.removeFirst()
-            if await cache.cached(url: t.url, messageID: t.messageID) != nil {
-                if hitKeys.insert(t.key).inserted { hits += 1 }
+            guard running[t.key] == nil else { continue }
+            guard reserved.insert(t.key).inserted else { continue }
+            let hit = await cache.cached(url: t.url, messageID: t.messageID) != nil
+            guard gen == generation else { reserved.remove(t.key); return }
+            guard running[t.key] == nil else { reserved.remove(t.key); continue }
+            reserved.remove(t.key)
+            if hit {
+                if insertHit(t.key) { hits += 1 }
                 continue
             }
+            if pending.contains(where: { $0.key == t.key }) { continue }
             launch(t)
         }
     }
@@ -248,11 +360,14 @@ public actor ImagePreloader {
 
     /// Completion of one fill: stale generations (cancelled, then
     /// relaunched by a scroll-back) never evict the new entry.
+    /// Completions publish stats: fills land outside any `update` call,
+    /// so without this the view store would show stale counters.
     private func reap(key: String, epoch gen: Int, result: Result<Data, Error>) async {
         guard let entry = running[key], entry.epoch == gen else { return }
         running[key] = nil
         if case .success = result { prefetched += 1 }
-        await pump()
+        await pump(gen: generation)
+        statsHandler?(snapshot())
     }
 }
 
@@ -272,12 +387,20 @@ public final class ImagePreloadStore: ObservableObject {
         maxConcurrent: Int = ImagePreloadPolicy.maxConcurrent
     ) {
         preloader = ImagePreloader(cache: cache, maxConcurrent: maxConcurrent)
+        // Completions land outside `update`: mirror them as they arrive.
+        let p = preloader
+        Task {
+            await p.setStatsHandler { [weak self] s in
+                Task { @MainActor [weak self] in self?.stats = s }
+            }
+        }
     }
 
     /// Reschedule around the current viewport (see ImagePreloader).
-    public func update(messages: [ChatMessage], visibleIDs: Set<String>) {
+    /// `scope` names the chat/account (chat switch drops old targets).
+    public func update(messages: [ChatMessage], visibleIDs: Set<String>, scope: String? = nil) {
         Task {
-            await preloader.update(messages: messages, visibleIDs: visibleIDs)
+            await preloader.update(messages: messages, visibleIDs: visibleIDs, scope: scope)
             stats = await preloader.snapshot()
         }
     }

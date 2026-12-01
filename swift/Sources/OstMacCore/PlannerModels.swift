@@ -169,6 +169,14 @@ public struct PlannerTask: Codable, Sendable, Identifiable, Equatable {
                     etag: etag, assignees: assignees, labels: labels.sorted(), threadID: threadID)
     }
 
+    /// Same task with another completion state (demo edits): every
+    /// other field carries over (assignees, labels, thread, due).
+    public func with(percent: Int, completed: Bool) -> PlannerTask {
+        PlannerTask(taskId: taskId, planId: planId, bucketId: bucketId, title: title,
+                    percent: percent, completed: completed, priority: priority, due: due,
+                    etag: etag, assignees: assignees, labels: labels, threadID: threadID)
+    }
+
     /// Server stamp shifted to local (ChatMessage rules).
     public var displayDue: String? {
         due.map { ChatMessage.shortTime($0) }

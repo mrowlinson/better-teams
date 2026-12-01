@@ -333,6 +333,44 @@ public final class UnreadStore: ObservableObject {
         }
     }
 
+    /// Prior per-chat badge state (C15): snapshot before a server
+    /// write, restore on its failure so a failed mark-read/unread
+    /// never loses the counts it already dropped locally.
+    public struct UnreadChatState: Equatable, Sendable {
+        public var count: Int?
+        public var overridden: Bool
+        public var muted: Bool
+        public var overrideDate: Date?
+        public init(count: Int?, overridden: Bool, muted: Bool, overrideDate: Date?) {
+            self.count = count
+            self.overridden = overridden
+            self.muted = muted
+            self.overrideDate = overrideDate
+        }
+    }
+
+    /// Capture one chat's badge state (counts, override, muted flag).
+    public func snapshot(chatID: String) -> UnreadChatState {
+        let id = chatID.trimmingCharacters(in: .whitespacesAndNewlines)
+        return UnreadChatState(
+            count: counts[id], overridden: overrides.contains(id),
+            muted: mutedUnreadIDs.contains(id), overrideDate: overrideAt[id])
+    }
+
+    /// Restore one chat's badge state (failed server write): undoes
+    /// the local clear without touching other chats. Syncs the dock
+    /// only when the visible total moved.
+    public func restore(_ state: UnreadChatState, chatID: String) {
+        let id = chatID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !id.isEmpty else { return }
+        let before = total
+        if let c = state.count { counts[id] = c } else { counts.removeValue(forKey: id) }
+        if state.overridden { overrides.insert(id) } else { overrides.remove(id) }
+        if let d = state.overrideDate { overrideAt[id] = d } else { overrideAt.removeValue(forKey: id) }
+        if state.muted { mutedUnreadIDs.insert(id) } else { mutedUnreadIDs.remove(id) }
+        if total != before { syncDock() }
+    }
+
     /// Opening a chat marks it read: drops its auto count AND its
     /// horizon override AND its muted-unread flag, syncs the dock.
     /// Unknown ids are a no-op (no dock write). A lone muted flag
@@ -408,9 +446,9 @@ public final class UnreadStore: ObservableObject {
             } else if seeded.contains(s.chatID) {
                 next.removeValue(forKey: s.chatID)
                 seeded.remove(s.chatID)
-                if !overrides.contains(s.chatID) { muted.remove(s.chatID) }
+                if !marks.contains(s.chatID) { muted.remove(s.chatID) }
             } else if let at = accruedAt[s.chatID], let last = s.lastMessageAt, last >= at,
-                      !overrides.contains(s.chatID) {
+                      !marks.contains(s.chatID) {
                 // Read elsewhere: Teams' horizon covers the newest
                 // message counted live here.
                 next.removeValue(forKey: s.chatID)

@@ -109,6 +109,42 @@ final class MeetLinkNeverBrowserTests: XCTestCase {
         XCTAssertEqual(MeetJoin.buttonLabel(for: JoinTarget(kind: "url", url: "https://teams.microsoft.com/meet/1")), "Join")
     }
 
+    /// Origin-first parsing: Teams-looking substrings on other origins
+    /// and http-scheme Teams links never yield a trusted identity.
+    func testParseValidatesOriginBeforeIdentity() {
+        let evil = "https://evil.example/?x=teams.microsoft.com/l/meetup-join/19%3Aabc%40thread.v2"
+        let t = JoinParse.parse(raw: evil)
+        XCTAssertEqual(t.kind, "url")
+        XCTAssertNil(t.threadID)
+        let http = "http://teams.microsoft.com/l/meetup-join/19%3Aabc%40thread.v2/0"
+        let h = JoinParse.parse(raw: http)
+        XCTAssertEqual(h.kind, "url")
+        XCTAssertNil(h.threadID)
+        XCTAssertFalse(MeetLinkResolver.isMicrosoftTeamsURL(URL(string: http)!))
+        XCTAssertFalse(MeetLinkResolver.isMicrosoftTeamsURL(URL(string: "javascript:alert(1)")!))
+        XCTAssertTrue(MeetLinkResolver.isMicrosoftTeamsURL(URL(string: "https://teams.microsoft.com/meet/1")!))
+    }
+
+    /// Negative hop budgets are rejected without fetching.
+    func testResolverRejectsNegativeHops() async {
+        var called = false
+        let hop: MeetLinkResolver.Hop = { url in called = true; return url }
+        let neg = await MeetLinkResolver.resolve(
+            URL(string: "https://teams.microsoft.com/meet/1")!, maxHops: -1, hop: hop)
+        XCTAssertNil(neg)
+        XCTAssertFalse(called, "negative hop cap must not fetch")
+    }
+
+    /// A self-loop ends on revisit, not by walking the whole hop cap.
+    func testResolverCutsLoopsOnRevisit() async {
+        var calls = 0
+        let hop: MeetLinkResolver.Hop = { url in calls += 1; return url }
+        let looped = await MeetLinkResolver.resolve(
+            URL(string: "https://teams.microsoft.com/meet/1")!, maxHops: 5, hop: hop)
+        XCTAssertNil(looped)
+        XCTAssertEqual(calls, 1, "loop must stop at the first revisit")
+    }
+
     /// The redirect walk over a fake transport: /meet -> launcher -> meetup-join.
     func testResolverFollowsRedirectsOnlyThroughMicrosoftHostsAndStopsAtAThread() async {
         let calls = Opened()

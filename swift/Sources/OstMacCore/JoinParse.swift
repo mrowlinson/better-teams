@@ -16,6 +16,22 @@ enum JoinParse {
 
     static let trimSet = CharacterSet(charactersIn: "<>\"'")
 
+    /// Component-first origin of a pasted string: (scheme, host) split on
+    /// `://` BEFORE any content check, so a Teams-looking substring in a
+    /// query, fragment or path of another site never counts as origin.
+    /// Tolerant by design (no URL-parser strictness on `%`-runs — the
+    /// content checks below keep their exact legacy semantics).
+    static func origin(of trimmed: String) -> (scheme: String, host: String)? {
+        guard let r = trimmed.range(of: "://") else { return nil }
+        let scheme = String(trimmed[..<r.lowerBound]).lowercased()
+        guard scheme == "https" || scheme == "http" else { return nil }
+        let rest = trimmed[r.upperBound...]
+        let end = rest.firstIndex(where: { "/?#".contains($0) }) ?? rest.endIndex
+        let host = String(rest[..<end])
+        guard !host.isEmpty else { return nil }
+        return (scheme, host)
+    }
+
     static func parse(raw: String) -> Target {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             .trimmingCharacters(in: trimSet)
@@ -28,19 +44,29 @@ enum JoinParse {
         }
         let decoded = pctDecode(trimmed)
         let lower = asciiLower(decoded)
-        if lower.contains("teams.microsoft.com/l/meetup-join")
+        // Origin FIRST: identity is extracted only for https URLs on a
+        // Microsoft Teams host. An http Teams link never yields a trusted
+        // identity (it falls to `url`, never `thread`/`meeting-id`).
+        let org = origin(of: trimmed)
+        let teams = org.map { MeetLinkResolver.isMicrosoftTeamsHost($0.host) } ?? false
+        let https = org?.scheme == "https"
+        if teams,
+           lower.contains("teams.microsoft.com/l/meetup-join")
             || lower.contains("teams.microsoft.com/meet")
         {
-            if let tid = extractThreadID(decoded) {
+            if https, let tid = extractThreadID(decoded) {
                 return Target(kind: "thread", threadID: tid, url: trimmed)
             }
             if trimmed.hasPrefix("https://") || trimmed.hasPrefix("http://") {
                 return Target(kind: "url", url: trimmed)
             }
         }
-        if lower.contains("teams.live.com/meet/") {
-            if let mid = extractLiveMeetID(trimmed) {
+        if teams, lower.contains("teams.live.com/meet/") {
+            if https, let mid = extractLiveMeetID(trimmed) {
                 return Target(kind: "meeting-id", meetingID: mid, url: trimmed)
+            }
+            if trimmed.hasPrefix("https://") || trimmed.hasPrefix("http://") {
+                return Target(kind: "url", url: trimmed)
             }
         }
         if trimmed.hasPrefix("https://") {
@@ -51,8 +77,15 @@ enum JoinParse {
 
     /// Meeting coordinates a join link carries: the reply chain after the
     /// thread (`…/meetup-join/<thread>/<message>`) and the organizer
-    /// (`context={"Tid":…,"Oid":…}`). Each nil when absent or malformed.
+    /// (`context={"Tid":…,"Oid":…}` from the real query item). The outer
+    /// origin is validated FIRST (https Teams host); identity is never
+    /// mined from a non-Teams URL. Each nil when absent or malformed.
     static func meetingCoordinates(_ raw: String) -> (messageID: String?, organizerOID: String?, tenantID: String?) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let org = origin(of: trimmed),
+              org.scheme == "https",
+              MeetLinkResolver.isMicrosoftTeamsHost(org.host)
+        else { return (nil, nil, nil) }
         var s = raw
         for _ in 0..<3 {
             let d = pctDecode(s)
@@ -67,14 +100,65 @@ enum JoinParse {
                 if !m.isEmpty { messageID = String(m) }
             }
         }
-        func field(_ key: String) -> String? {
-            let pattern = "\"\(key)\"\\s*:\\s*\"([0-9A-Fa-f-]{8,64})\""
-            guard let re = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
-                  let m = re.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)),
-                  let r = Range(m.range(at: 1), in: s) else { return nil }
-            return String(s[r])
+        let (tid, oid) = contextIdentities(in: trimmed)
+        return (messageID, oid, tid)
+    }
+
+    /// `Tid`/`Oid` from the real `context` query item, parsed as JSON
+    /// (never regexed out of the whole URL). The launcher form nests the
+    /// join link in the `url` item, so one nesting level is followed.
+    /// Values must look like GUID-ish ids; anything else is rejected.
+    static func contextIdentities(in trimmed: String) -> (tid: String?, oid: String?) {
+        guard let comps = URLComponents(string: trimmed) else { return (nil, nil) }
+        let items = comps.queryItems ?? []
+        if let ctx = items.first(where: { $0.name == "context" })?.value,
+           let found = parseContextJSON(ctx) { return found }
+        if let inner = items.first(where: { $0.name == "url" })?.value {
+            if let innerURL = URL(string: inner),
+               innerURL.scheme?.lowercased() == "https",
+               MeetLinkResolver.isMicrosoftTeamsHost(innerURL.host),
+               let innerComps = URLComponents(string: inner),
+               let ctx = innerComps.queryItems?.first(where: { $0.name == "context" })?.value,
+               let found = parseContextJSON(ctx) { return found }
+            // App-relative launcher payload (`/_#/l/meetup-join/…?context=…`):
+            // mine the context VALUE from the inner string, still as JSON.
+            if let found = contextValue(in: inner).flatMap(parseContextJSON(_:)) { return found }
         }
-        return (messageID, field("Oid"), field("Tid"))
+        return (nil, nil)
+    }
+
+    /// Raw value of a `context=` parameter inside an arbitrary (possibly
+    /// app-relative) string; the caller still parses it as JSON.
+    static func contextValue(in s: String) -> String? {
+        guard let r = s.range(of: "context=") else { return nil }
+        var v = String(s[r.upperBound...])
+        if let amp = v.firstIndex(of: "&") { v = String(v[..<amp]) }
+        return v.removingPercentEncoding ?? v
+    }
+
+    /// `{"Tid":…,"Oid":…}` with GUID-ish values; nil on any other shape.
+    static func parseContextJSON(_ s: String) -> (tid: String?, oid: String?)? {
+        guard let data = s.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        func id(_ key: String) -> String? {
+            for k in [key, key.lowercased(), key.uppercased()] {
+                if let v = obj[k] as? String, isIDLike(v) { return v }
+            }
+            return nil
+        }
+        let tid = id("Tid"), oid = id("Oid")
+        guard tid != nil || oid != nil else { return nil }
+        return (tid, oid)
+    }
+
+    static func isIDLike(_ s: String) -> Bool {
+        guard (8...64).contains(s.count) else { return false }
+        return s.unicodeScalars.allSatisfy {
+            switch $0.value {
+            case 0x30...0x39, 0x41...0x46, 0x61...0x66, 0x2D: return true
+            default: return false
+            }
+        }
     }
 
     /// Percent-decode %XX runs (best-effort; malformed runs pass through).

@@ -4,14 +4,36 @@ import CoreGraphics
 import Foundation
 
 public enum YUVConvert {
-    /// Convert planar I420 (`w*h*3/2` bytes) to a BGRA CGImage. Nil on bad size.
-    public static func cgImage(i420: Data, width: Int, height: Int) -> CGImage? {
-        guard width > 0, height > 0, width % 2 == 0, height % 2 == 0 else { return nil }
-        let ySize = width * height
-        let uvSize = ySize / 4
-        guard i420.count >= ySize + uvSize * 2 else { return nil }
+    /// Hard dimension cap (8K): the FFI remote frame carries its own
+    /// width/height, so hostile values must fail closed before any
+    /// allocation — never trap on overflow.
+    public static let maxDimension = 8192
+    /// Hard pixel cap (8K frame): bounds the pre-alloc below.
+    public static let maxPixels = maxDimension * maxDimension
 
-        var bgra = Data(count: ySize * 4)
+    /// Convert planar I420 to a BGRA CGImage. Nil on bad size.
+    ///
+    /// Layout contract (tightly packed, no row stride): `w*h` Y bytes,
+    /// then `(w/2)*(h/2)` U bytes, then `(w/2)*(h/2)` V bytes. Width and
+    /// height must be positive and even. Every size product is checked
+    /// (overflow → nil, never a trap), dimensions are capped, and the
+    /// buffer is allocated only after the bounds hold.
+    public static func cgImage(i420: Data, width: Int, height: Int) -> CGImage? {
+        guard width > 0, height > 0, width % 2 == 0, height % 2 == 0,
+              width <= maxDimension, height <= maxDimension
+        else { return nil }
+        let (ySize, yOverflow) = width.multipliedReportingOverflow(by: height)
+        guard !yOverflow, ySize <= maxPixels else { return nil }
+        // Even dims ⇒ ySize is a multiple of 4; the division is exact.
+        let uvSize = ySize / 4
+        let (uvTotal, uvOverflow) = uvSize.multipliedReportingOverflow(by: 2)
+        guard !uvOverflow else { return nil }
+        let (need, needOverflow) = ySize.addingReportingOverflow(uvTotal)
+        guard !needOverflow, i420.count >= need else { return nil }
+        let (bgraSize, bgraOverflow) = ySize.multipliedReportingOverflow(by: 4)
+        guard !bgraOverflow else { return nil }
+
+        var bgra = Data(count: bgraSize)
         i420.withUnsafeBytes { (src: UnsafeRawBufferPointer) in
             bgra.withUnsafeMutableBytes { (dst: UnsafeMutableRawBufferPointer) in
                 let y = src.baseAddress!

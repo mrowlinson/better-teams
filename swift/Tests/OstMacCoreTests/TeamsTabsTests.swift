@@ -56,6 +56,46 @@ final class TeamsTabsTests: XCTestCase {
         XCTAssertFalse(ChannelTabsStore.isChannelID(""))
     }
 
+    func testTargetRejectsArbitrarySchemes() {
+        func tab(content: String?, website: String?) -> ChannelTab {
+            ChannelTab(id: "t", name: "App", contentURL: content, websiteURL: website)
+        }
+        // Arbitrary schemes never become a web target.
+        XCTAssertEqual(tab(content: "javascript:alert(1)", website: nil).target, .none)
+        XCTAssertEqual(tab(content: "file:///etc/passwd", website: nil).target, .none)
+        XCTAssertEqual(tab(content: "teams://open/1", website: nil).target, .none)
+        XCTAssertEqual(tab(content: "not a url", website: nil).target, .none)
+        XCTAssertEqual(tab(content: nil, website: nil).target, .none)
+        // Blank/invalid content falls back to the valid website URL.
+        XCTAssertEqual(
+            tab(content: "", website: "https://example.com/w").target,
+            .web(URL(string: "https://example.com/w")!))
+        XCTAssertEqual(
+            tab(content: "javascript:alert(1)", website: "https://example.com/w").target,
+            .web(URL(string: "https://example.com/w")!))
+        // Valid content wins over website.
+        XCTAssertEqual(
+            tab(content: "https://example.com/c", website: "https://example.com/w").target,
+            .web(URL(string: "https://example.com/c")!))
+        // Tenant intranet http still opens; hostless never does.
+        XCTAssertEqual(
+            tab(content: "http://intranet/app", website: nil).target,
+            .web(URL(string: "http://intranet/app")!))
+    }
+
+    func testExternalOpenGate() {
+        XCTAssertNil(ExternalOpen.validated(nil))
+        XCTAssertNil(ExternalOpen.validated(""))
+        XCTAssertNil(ExternalOpen.validated("javascript:alert(1)"))
+        XCTAssertNil(ExternalOpen.validated("file:///etc/passwd"))
+        XCTAssertNil(ExternalOpen.validated("http://example.com/x"))
+        XCTAssertNil(ExternalOpen.validated("https://"))
+        XCTAssertNil(ExternalOpen.validated("https:///path-only"))
+        XCTAssertEqual(
+            ExternalOpen.validated("https://example.com/x")?.absoluteString,
+            "https://example.com/x")
+    }
+
     func testOpenReplacesTabs() async throws {
         let resp = Self.tabsJSON()
         let store = ChannelTabsStore(list: { _ in resp })

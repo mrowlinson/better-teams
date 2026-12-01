@@ -97,10 +97,13 @@ public final class QuickLookPreview: NSObject, @MainActor QLPreviewPanelDataSour
     private override init() { super.init() }
 
     /// True for an existing regular file (Save-first flow lands here).
+    /// `!isDirectory` is not equivalent: sockets, fifos and devices must
+    /// not reach the preview panel either.
     public static func canPreview(path: String) -> Bool {
-        var isDir: ObjCBool = false
-        return FileManager.default.fileExists(atPath: path, isDirectory: &isDir)
-            && !isDir.boolValue
+        let url = URL(fileURLWithPath: path)
+        guard let vals = try? url.resourceValues(forKeys: [.isRegularFileKey]),
+              vals.isRegularFile == true else { return false }
+        return true
     }
 
     /// Panel title seed: the basename (`/tmp/a b.pdf` → `a b.pdf`).

@@ -29,8 +29,16 @@ public struct MeetingCoordinates: Sendable, Equatable {
     }
 
     /// Coordinates from a Teams join URL (`…/meetup-join/<thread>/<msg>…`
-    /// + `context={"Tid":…,"Oid":…}`); nil when the URL carries no thread.
+    /// + `context={"Tid":…,"Oid":…}` from the real query item); nil when
+    /// the URL carries no thread. The origin is validated FIRST (https
+    /// Teams host, at every hop that feeds this); identity is never
+    /// mined from a non-Teams URL.
     public static func fromJoinURL(_ raw: String) -> MeetingCoordinates? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let org = JoinParse.origin(of: trimmed),
+              org.scheme == "https",
+              MeetLinkResolver.isMicrosoftTeamsHost(org.host)
+        else { return nil }
         var s = raw
         for _ in 0 ..< 3 {
             let d = (s.removingPercentEncoding ?? s)
@@ -47,14 +55,8 @@ public struct MeetingCoordinates: Sendable, Equatable {
             let m = parts[1].prefix { $0.isASCII && $0.isNumber }
             if !m.isEmpty { message = String(m) }
         }
-        func field(_ key: String) -> String? {
-            let pattern = "\"\(key)\"\\s*:\\s*\"([0-9A-Fa-f-]{8,64})\""
-            guard let re = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
-                  let m = re.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)),
-                  let r = Range(m.range(at: 1), in: s) else { return nil }
-            return String(s[r])
-        }
-        guard let tid = field("Tid"), let oid = field("Oid") else { return nil }
+        let (tid, oid) = JoinParse.contextIdentities(in: trimmed)
+        guard let tid, let oid else { return nil }
         return MeetingCoordinates(tenantID: tid, organizerID: oid, threadID: thread, messageID: message)
     }
 }
@@ -304,13 +306,15 @@ public enum MeetingOptionsReader {
     }
 
     /// Save the lobby + presenter choice, then read it back (blocking).
-    /// Throws like `load`, plus when the reply carries no matching rows.
+    /// Throws like `load`, plus when the reply carries no matching rows,
+    /// plus on read-back mismatch: a 200 POST whose read-back differs
+    /// from what was requested is a failure, never apparent success.
     @discardableResult
     public static func save(meeting: MeetingItem, lobby: MeetingLobbyBypass,
                             presenters: MeetingPresenters) throws -> Selection {
         let (slots, now, coords, http) = try context(meeting: meeting)
         let (getStatus, rows) = fetchRaw(slots: slots, now: now, coords: coords, http: http)
-        let current = try selection(status: getStatus, rows: rows)
+        _ = try selection(status: getStatus, rows: rows)
         guard let data = bodySubset(rows: rows, lobby: lobby, presenters: presenters) else {
             throw CoreCallError.failed("calendar: this meeting has no lobby or presenter options to set")
         }
@@ -320,7 +324,21 @@ public enum MeetingOptionsReader {
         }
         let back = fetchRaw(slots: slots, now: now, coords: coords, http: http)
         let readBack = try selection(status: back.0, rows: back.1)
-        _ = current
+        return try checkReadBack(readBack, lobby: lobby, presenters: presenters)
+    }
+
+    /// Read-back gate: the saved choice must match what the server
+    /// reports. A 200 POST whose read-back differs is a failure, never
+    /// apparent success.
+    public static func checkReadBack(
+        _ readBack: Selection, lobby: MeetingLobbyBypass, presenters: MeetingPresenters
+    ) throws -> Selection {
+        guard readBack.lobby == lobby, readBack.presenters == presenters else {
+            throw CoreCallError.failed(
+                "calendar: meeting options save did not stick (wanted "
+                    + "\(lobby.rawValue)/\(presenters.rawValue), read back "
+                    + "\(readBack.lobby?.rawValue ?? "?")/\(readBack.presenters?.rawValue ?? "?"))")
+        }
         return readBack
     }
 

@@ -1,4 +1,6 @@
 // DropQuickTests.swift — om-iu-dropquick lane: drop mapping + preview model + upload queue.
+import Darwin
+import UniformTypeIdentifiers
 import XCTest
 
 @testable import OstMacCore
@@ -63,6 +65,41 @@ final class DropQuickTests: XCTestCase {
         await settle { seen.value.count == 2 && !store.uploading && store.files.count == 2 }
         XCTAssertEqual(seen.value, ["/tmp/a.pdf", "/tmp/b.pdf"])
         XCTAssertEqual(store.files.count, 2)
+    }
+
+    func testCanPreviewRejectsNonRegularFiles() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dropquick-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        // fifo: exists, not a directory — the old `!isDirectory` check let it through.
+        let fifo = dir.appendingPathComponent("pipe").path
+        XCTAssertEqual(mkfifo(fifo, 0o600), 0)
+        XCTAssertFalse(QuickLookPreview.canPreview(path: fifo))
+        // symlink to a directory is not previewable either.
+        let link = dir.appendingPathComponent("dirlink").path
+        try FileManager.default.createSymbolicLink(atPath: link, withDestinationPath: dir.path)
+        XCTAssertFalse(QuickLookPreview.canPreview(path: link))
+    }
+
+    /// Concurrent provider callbacks (reversed completion order under TSan)
+    /// still deliver every path in input order, with no data race.
+    func testResolveDeliversInputOrderUnderConcurrency() {
+        let count = 32
+        let urls = (0 ..< count).map { URL(fileURLWithPath: "/tmp/drop-\($0).pdf") }
+        // Slow-first / fast-last providers bias completions toward reverse order.
+        let providers: [NSItemProvider] = urls.enumerated().map { i, url in
+            let p = NSItemProvider(item: url as NSSecureCoding, typeIdentifier: UTType.fileURL.identifier)
+            return p
+        }
+        let exp = expectation(description: "resolve delivers")
+        var delivered: [String] = []
+        FileDrop.resolve(providers: providers) {
+            delivered = $0
+            exp.fulfill()
+        }
+        waitForExpectations(timeout: 10)
+        XCTAssertEqual(delivered, urls.map(\.path))
     }
 
     private func settle(_ cond: @MainActor () -> Bool) async {

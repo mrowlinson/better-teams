@@ -176,7 +176,9 @@ final class MediaLoader {
                 image(url: img.url, messageID: m.id).load()
             }
             if let link = LinkPreviewRules.previewURL(for: m) {
-                preview(url: link).load()
+                // Demo bytes are canned (no network): only live automatic
+                // third-party prefetch needs the explicit unfurl opt-in.
+                preview(url: link).load(automatic: !demo)
             }
             for card in MessageBubbleState.cards(for: m) {
                 for url in Self.imageURLs(card.body) { image(url: url, messageID: m.id).load() }

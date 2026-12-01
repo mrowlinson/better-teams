@@ -27,6 +27,10 @@ public final class ReceiptStore: ObservableObject {
 
     private let sender: @Sendable (String, String) throws -> Void
     private let fetcher: @Sendable (String) throws -> [ReadReceipt]
+    /// Session generation: bumped by `clear()` (account switch,
+    /// sign-out). In-flight sends captured theirs and ignore their
+    /// completion when it no longer matches (C14).
+    private var session = 0
 
     /// Ghost-mode gate (f1-ghost): when set and suppressing receipts,
     /// `sendReadPosition` counts a suppression and sends nothing
@@ -61,9 +65,19 @@ public final class ReceiptStore: ObservableObject {
     /// Sent positions across all threads (Diagnostics count).
     public var sentCount: Int { sent.count }
 
-    /// Pure send gate: both ids non-blank and the position differs from
-    /// the last sent one for this thread. Repeat views of the same tail
-    /// are no-ops (no network churn).
+    /// Newest-wins position order (C14): numeric arrival ids compare
+    /// numerically, so an older position never supersedes a newer one;
+    /// non-numeric ids keep the old differ-means-newer rule.
+    nonisolated public static func isNewerPosition(_ new: String, than old: String?) -> Bool {
+        guard let old, !old.isEmpty else { return true }
+        if let n = Int64(new), let o = Int64(old) { return n > o }
+        return new != old
+    }
+
+    /// Pure send gate: both ids non-blank and the position is newer
+    /// than the last sent one for this thread. Repeat views of the
+    /// same tail are no-ops (no network churn); an older tail after a
+    /// newer send never fires (C14 monotonic).
     nonisolated public static func shouldSend(
         chatID: String?, latestID: String?, sent: [String: String]
     ) -> Bool {
@@ -72,7 +86,7 @@ public final class ReceiptStore: ObservableObject {
               let latest = latestID?.trimmingCharacters(in: .whitespacesAndNewlines),
               !latest.isEmpty
         else { return false }
-        return sent[chat] != latest
+        return isNewerPosition(latest, than: sent[chat])
     }
 
     /// True when a send for this thread/tail would fire.
@@ -90,7 +104,7 @@ public final class ReceiptStore: ObservableObject {
               let latest = latestID?.trimmingCharacters(in: .whitespacesAndNewlines),
               !latest.isEmpty
         else { return }
-        guard sent[chat] != latest else { return }
+        guard Self.isNewerPosition(latest, than: sent[chat]) else { return }
         if localOnly {
             sent[chat] = latest
             return
@@ -110,11 +124,18 @@ public final class ReceiptStore: ObservableObject {
             return
         }
         let send = sender
+        let sessionAtSend = session
         Task {
             do {
                 try await Task.blocking { try send(chat, latest) }.value
-                self.sent[chat] = latest
+                guard sessionAtSend == self.session else { return }
+                // Newest wins: a newer send may have landed while this
+                // one was in flight (C14 monotonic).
+                if Self.isNewerPosition(latest, than: self.sent[chat]) {
+                    self.sent[chat] = latest
+                }
             } catch {
+                guard sessionAtSend == self.session else { return }
                 self.lastError = "read position failed: \(error)"
             }
         }
@@ -122,7 +143,8 @@ public final class ReceiptStore: ObservableObject {
 
     /// Merge fetched peer positions into one thread's map. Blank message
     /// ids are dropped; blank users collapse onto "". Empty input clears
-    /// nothing (a bare poll never wipes known positions).
+    /// nothing (a bare poll never wipes known positions). An older
+    /// frontier never moves a newer one back (C14 monotonic).
     public func apply(threadID: String, receipts: [ReadReceipt]) {
         let thread = threadID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !thread.isEmpty else { return }
@@ -130,7 +152,9 @@ public final class ReceiptStore: ObservableObject {
         for r in receipts {
             let mid = r.message_id.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !mid.isEmpty else { continue }
-            cur[r.user] = mid
+            if Self.isNewerPosition(mid, than: cur[r.user]) {
+                cur[r.user] = mid
+            }
         }
         map[thread] = cur
     }
@@ -239,7 +263,9 @@ public final class ReceiptStore: ObservableObject {
     }
 
     /// Clear every thread (sign-out). Timeline falls back to unread.
+    /// Bumps the session so in-flight sends ignore their completion.
     public func clear() {
+        session += 1
         guard !map.isEmpty || !sent.isEmpty || lastError != nil else { return }
         map.removeAll()
         sent.removeAll()

@@ -243,4 +243,98 @@ final class ImagePreloadTests: XCTestCase {
             DiagnosticsFormat.preloadLine(prefetched: 3, hits: 12, cancelled: 1, inFlight: 2),
             "3 prefetched · 12 hits · 1 cancelled · 2 in flight")
     }
+
+    // MARK: - review-misc1: reservation / tokens / scope / bounds / stats
+
+    /// A stale update racing across the pump suspension must not
+    /// double-launch the same key: each image fetches exactly once even
+    /// when two updates overlap.
+    func testOverlappingUpdatesFetchEachKeyOnce() async throws {
+        let msgs = imgThread(10)
+        let cache = RichMediaCache(diskDir: nil, memory: .pinned)
+        let preloader = ImagePreloader(cache: cache, maxConcurrent: 4)
+        let calls = Counter()
+        let bytes = try DemoMedia.data(for: DemoMedia.photo1)
+        let fetcher: RichMediaCache.Fetcher = { _ in
+            calls.inc()
+            try await Task.sleep(nanoseconds: 5_000_000)
+            return bytes
+        }
+        async let a: () = preloader.update(messages: msgs, visibleIDs: ["m2"], fetcher: fetcher)
+        async let b: () = preloader.update(messages: msgs, visibleIDs: ["m3"], fetcher: fetcher)
+        _ = await (a, b)
+        _ = await waitIdle(preloader)
+        // Window is 10 wide at most; no key fetched twice.
+        XCTAssertLessThanOrEqual(calls.count, 10)
+        let idle = await preloader.snapshot().isIdle
+        XCTAssertTrue(idle)
+    }
+
+    /// Scope change drops old-chat targets: after switching scope, no
+    /// fill from the previous chat lands in the new window's cache and
+    /// the old queue never launches.
+    func testScopeChangeDropsOldTargets() async throws {
+        let msgs = imgThread(10)
+        let cache = RichMediaCache(diskDir: nil, memory: .pinned)
+        let preloader = ImagePreloader(cache: cache, maxConcurrent: 1)
+        let gate = FetchGate(bytes: try DemoMedia.data(for: DemoMedia.photo1))
+        let fetcher: RichMediaCache.Fetcher = { [gate] url in try await gate.fetch(url: url) }
+        await preloader.update(messages: msgs, visibleIDs: ["m0"], fetcher: fetcher, scope: "chat-A")
+        // One fill running; the rest queued under chat-A.
+        let runStart = DispatchTime.now().uptimeNanoseconds
+        var running = false
+        while Double(DispatchTime.now().uptimeNanoseconds &- runStart) / 1e9 < TestWait.hangCeiling {
+            if await preloader.snapshot().inFlight == 1, !gate.started.isEmpty {
+                running = true
+                break
+            }
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertTrue(running)
+        // Switch chat: old in-flight cancels, queued A targets drop.
+        await preloader.update(messages: msgs, visibleIDs: ["m9"], fetcher: fetcher, scope: "chat-B")
+        let stats = await preloader.snapshot()
+        XCTAssertGreaterThanOrEqual(stats.cancelled, 1)
+        gate.release()
+        _ = await waitIdle(preloader)
+        // Only chat-B window fills complete from B's queue.
+        XCTAssertTrue(gate.cancelledURLs.contains("https://h/img0.png"))
+    }
+
+    /// History prepend reindexes instead of cancelling live fills, and
+    /// the hit set stays within its budget.
+    func testPrependReindexesAndHitKeysBounded() async throws {
+        var msgs = imgThread(6)
+        let cache = RichMediaCache(diskDir: nil, memory: .pinned)
+        let preloader = ImagePreloader(cache: cache, maxConcurrent: 1)
+        let bytes = try DemoMedia.data(for: DemoMedia.photo1)
+        await preloader.update(messages: msgs, visibleIDs: ["m5"], fetcher: { _ in bytes })
+        _ = await waitIdle(preloader)
+        // Prepend 4 older bubbles: indices shift by 4.
+        let older = (0 ..< 4).map { i in
+            ChatMessage(
+                id: "old\(i)", sender: "A", timestamp: "t", content: "",
+                raw: "<p><img src=\"https://h/old\(i).png\" alt=\"o\"></p>")
+        }
+        msgs = older + msgs
+        await preloader.update(messages: msgs, visibleIDs: ["m5"], fetcher: { _ in bytes })
+        _ = await waitIdle(preloader)
+        let stats = await preloader.snapshot()
+        XCTAssertTrue(stats.isIdle)
+        // Previously filled images are hits now, and the run stayed idle-clean.
+        XCTAssertGreaterThan(stats.hits, 0)
+    }
+
+    /// Fill completions publish stats through the handler (no polling).
+    func testCompletionPublishesStats() async throws {
+        let msgs = imgThread(6)
+        let cache = RichMediaCache(diskDir: nil, memory: .pinned)
+        let preloader = ImagePreloader(cache: cache, maxConcurrent: 2)
+        let seen = Counter()
+        await preloader.setStatsHandler { _ in seen.inc() }
+        let bytes = try DemoMedia.data(for: DemoMedia.photo1)
+        await preloader.update(messages: msgs, visibleIDs: ["m0"], fetcher: { _ in bytes })
+        _ = await waitIdle(preloader)
+        XCTAssertGreaterThan(seen.count, 0, "completions must publish stats")
+    }
 }

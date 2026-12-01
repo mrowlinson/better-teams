@@ -315,4 +315,160 @@ final class LinkPreviewTests: XCTestCase {
         let weird = LinkPreview(url: "javascript:alert(1)", title: "T", host: "")
         XCTAssertNil(LinkPreviewOpen.target(for: weird))
     }
+
+    // MARK: - review-misc1: destination policy, privacy, generations
+
+    func testBlockedHosts() {
+        for host in ["localhost", "x.localhost", "intranet.local", "127.0.0.1",
+                     "10.0.0.5", "192.168.1.1", "172.20.4.9", "169.254.9.9",
+                     "::1", "fe80::1", "ff02::1"]
+        {
+            XCTAssertTrue(PreviewSecurity.isBlockedHost(host), host)
+        }
+        for host in ["example.com", "ffoo.com", "sharepoint.com", "8.8.8.8"] {
+            XCTAssertFalse(PreviewSecurity.isBlockedHost(host), host)
+        }
+        XCTAssertFalse(PreviewSecurity.allows(URL(string: "http://example.com/x")!))
+        XCTAssertFalse(PreviewSecurity.allows(URL(string: "https://127.0.0.1/x")!))
+        XCTAssertFalse(PreviewSecurity.allows(URL(string: "https://user@example.com/x")!))
+        XCTAssertFalse(PreviewSecurity.allows(URL(string: "https://example.com:8443/x")!))
+        XCTAssertTrue(PreviewSecurity.allows(URL(string: "https://example.com/x")!))
+        XCTAssertTrue(PreviewSecurity.isHTMLContentType("text/html; charset=utf-8"))
+        XCTAssertTrue(PreviewSecurity.isHTMLContentType("application/xhtml+xml"))
+        XCTAssertFalse(PreviewSecurity.isHTMLContentType("application/pdf"))
+        XCTAssertFalse(PreviewSecurity.isHTMLContentType(nil))
+        XCTAssertNil(PreviewSecurity.validatedRedirect(
+            to: URL(string: "http://example.com/"), hops: 0))
+        XCTAssertNil(PreviewSecurity.validatedRedirect(
+            to: URL(string: "https://127.0.0.1/"), hops: 0))
+        XCTAssertNil(PreviewSecurity.validatedRedirect(
+            to: URL(string: "https://example.com/"), hops: 5))
+        XCTAssertNotNil(PreviewSecurity.validatedRedirect(
+            to: URL(string: "https://example.com/"), hops: 0))
+    }
+
+    func testBlockedDestinationNeverFetches() async {
+        let cache = LinkPreviewCache()
+        let calls = Counter()
+        let fetcher: LinkPreviewCache.Fetcher = { _ in calls.inc(); return Data() }
+        for raw in ["https://127.0.0.1/p", "https://10.1.2.3/p", "https://me.local/p"] {
+            do {
+                _ = try await cache.preview(for: raw, fetcher: fetcher)
+                XCTFail("expected refusal for \(raw)")
+            } catch let e as LinkPreviewError {
+                XCTAssertEqual(e, .badResponse("blocked destination"), raw)
+            } catch {
+                XCTFail("wrong error for \(raw): \(error)")
+            }
+        }
+        XCTAssertEqual(calls.count, 0)
+    }
+
+    func testAutomaticFetchRequiresOptIn() async {
+        let cache = LinkPreviewCache()
+        await cache.setAutomaticUnfurlAllowed(false)
+        let calls = Counter()
+        let fetcher: LinkPreviewCache.Fetcher = { _ in
+            calls.inc(); return Data("<title>A</title>".utf8)
+        }
+        do {
+            _ = try await cache.preview(for: "https://example.com/a", fetcher: fetcher, automatic: true)
+            XCTFail("expected .notApproved")
+        } catch let e as LinkPreviewError {
+            XCTAssertEqual(e, .notApproved)
+        } catch {
+            XCTFail("wrong error: \(error)")
+        }
+        XCTAssertEqual(calls.count, 0)
+        await cache.setAutomaticUnfurlAllowed(true)
+        let p = try? await cache.preview(for: "https://example.com/a", fetcher: fetcher, automatic: true)
+        XCTAssertEqual(p?.title, "A")
+        XCTAssertEqual(calls.count, 1)
+        await cache.setAutomaticUnfurlAllowed(false)
+    }
+
+    func testModelAutomaticLoadCollapsesWithoutOptIn() async {
+        let cache = LinkPreviewCache()
+        await cache.setAutomaticUnfurlAllowed(false)
+        let calls = Counter()
+        let model = LinkPreviewModel(
+            urlString: "https://example.com/auto", cache: cache,
+            fetcher: { _ in calls.inc(); return Data("<title>A</title>".utf8) })
+        model.load() // automatic by default: must collapse, never fetch
+        let t0 = DispatchTime.now().uptimeNanoseconds
+        while model.phase == .loading,
+              Double(DispatchTime.now().uptimeNanoseconds &- t0) / 1e9 < TestWait.hangCeiling
+        {
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertEqual(model.phase, .collapsed)
+        XCTAssertEqual(calls.count, 0)
+        await model.reload() // explicit retry always fetches
+        XCTAssertEqual(
+            model.phase,
+            .loaded(LinkPreview(url: "https://example.com/auto", title: "A", host: "example.com")))
+    }
+
+    func testNoncooperativeFetcherStillTimesOut() async {
+        let cache = LinkPreviewCache()
+        // Swallows cancellation for ~2s: the old task-group race would
+        // hold the timeout path open that long.
+        let fetcher: LinkPreviewCache.Fetcher = { _ in
+            for _ in 0 ..< 200 { try? await Task.sleep(nanoseconds: 10_000_000) }
+            return Data("<title>late</title>".utf8)
+        }
+        let t0 = DispatchTime.now().uptimeNanoseconds
+        do {
+            _ = try await cache.preview(
+                for: "https://example.com/wedge", fetcher: fetcher, timeoutSeconds: 0.05)
+            XCTFail("expected timeout")
+        } catch let e as LinkPreviewError {
+            XCTAssertEqual(e, .timeout)
+        } catch {
+            XCTFail("wrong error: \(error)")
+        }
+        let elapsed = Double(DispatchTime.now().uptimeNanoseconds &- t0) / 1e9
+        XCTAssertLessThan(elapsed, 1.5, "timeout must fire without waiting for the wedged fetcher")
+    }
+
+    func testResetInvalidatesOldCompletion() async throws {
+        let cache = LinkPreviewCache()
+        let gate = OpenGate()
+        let fetcher: LinkPreviewCache.Fetcher = { _ in
+            let t0 = DispatchTime.now().uptimeNanoseconds
+            while !gate.isOpen, DispatchTime.now().uptimeNanoseconds &- t0 < 60_000_000_000 {
+                try await Task.sleep(nanoseconds: 2_000_000)
+            }
+            return Data("<title>OLD</title>".utf8)
+        }
+        async let old: LinkPreview? = try? await cache.preview(
+            for: "https://example.com/r", fetcher: fetcher)
+        for _ in 0 ..< 500 { await Task.yield() }
+        try? await Task.sleep(nanoseconds: 200_000_000) // let the flight register
+        await cache.resetForAccount() // cancels the old flight mid-fetch
+        gate.open()
+        let got = await old // cancelled waiter delivers nothing, nothing repopulates
+        XCTAssertNil(got)
+        let stale = await cache.cached(urlString: "https://example.com/r")
+        XCTAssertNil(stale)
+        _ = try await cache.preview(
+            for: "https://example.com/r",
+            fetcher: { _ in Data("<title>NEW</title>".utf8) })
+        let fresh = await cache.cached(urlString: "https://example.com/r")
+        XCTAssertEqual(fresh?.title, "NEW")
+    }
+
+    func testCacheBoundsEntries() async throws {
+        let cache = LinkPreviewCache()
+        let fetcher: LinkPreviewCache.Fetcher = { url in
+            Data("<title>\(url.path)</title>".utf8)
+        }
+        for i in 0 ..< (LinkPreviewCache.maxEntries + 1) {
+            _ = try await cache.preview(for: "https://example.com/e\(i)", fetcher: fetcher)
+        }
+        let evicted = await cache.cached(urlString: "https://example.com/e0")
+        XCTAssertNil(evicted)
+        let kept = await cache.cached(urlString: "https://example.com/e\(LinkPreviewCache.maxEntries)")
+        XCTAssertNotNil(kept)
+    }
 }

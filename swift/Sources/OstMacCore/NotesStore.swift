@@ -69,7 +69,16 @@ public final class NotesStore: ObservableObject {
     public private(set) var selectedPageID: String?
     public private(set) var isDemo = false
     private var fetchers: Fetchers
+    /// Selection/load generation: every scope or selection change
+    /// bumps it, so a load that started under the old scope never
+    /// publishes (C16). The append write owns a separate token below —
+    /// a later page load must not cancel an in-flight append's flag.
     private var generation = 0
+    /// Append write ownership (C16): bumped by every scope/selection
+    /// change and by each append. An append completion whose token no
+    /// longer matches drops silently; scope changes also clear the
+    /// `appending` claim at once.
+    private var appendGen = 0
     /// Owning account (d1-accounts, A4): personal notebooks (groupID nil)
     /// belong to one account. Set by the host on switch/launch; the
     /// early-return in `open` must never serve another account's rows.
@@ -82,6 +91,13 @@ public final class NotesStore: ObservableObject {
     /// Pages of the selected section (empty until a section is selected).
     public var pages: [NotePageItem] {
         sections.first(where: { $0.id == selectedSectionID })?.pages ?? []
+    }
+
+    /// Invalidate any in-flight append: the scope moved, so its
+    /// completion must not touch the new scope's state (C16).
+    private func invalidateAppend() {
+        appendGen += 1
+        appending = false
     }
 
     /// d1-accounts (A4): drop every row and invalidate in-flight loads
@@ -97,6 +113,7 @@ public final class NotesStore: ObservableObject {
         selectedNotebookID = nil
         selectedSectionID = nil
         selectedPageID = nil
+        invalidateAppend()
         generation += 1
         state = .idle
     }
@@ -122,6 +139,7 @@ public final class NotesStore: ObservableObject {
         selectedNotebookID = nil
         selectedSectionID = nil
         selectedPageID = nil
+        invalidateAppend()
         generation += 1
         if isDemo {
             notebooks = DemoData.notebooks
@@ -148,6 +166,8 @@ public final class NotesStore: ObservableObject {
         sections = []
         page = nil
         appendError = nil
+        invalidateAppend()
+        generation += 1
         if isDemo {
             sections = DemoData.noteSections(for: id)
             state = .loaded
@@ -163,6 +183,10 @@ public final class NotesStore: ObservableObject {
         selectedPageID = nil
         page = nil
         appendError = nil
+        // Bumps even for an empty section: the previous section's
+        // in-flight page load must not publish over it (C16).
+        invalidateAppend()
+        generation += 1
         if isDemo {
             autoOpenFirst()
             return
@@ -175,6 +199,8 @@ public final class NotesStore: ObservableObject {
         selectedPageID = id
         page = nil
         appendError = nil
+        invalidateAppend()
+        generation += 1
         if isDemo {
             page = DemoData.notePage(for: id)
             return
@@ -183,7 +209,10 @@ public final class NotesStore: ObservableObject {
     }
 
     /// Append a paragraph, then reload the page so the new text shows.
-    /// No-op for blank text or without a selected page.
+    /// No-op for blank text or without a selected page. The write owns
+    /// `appendGen`, not the selection `generation`: a later page load
+    /// never clears the `appending` claim, and a scope change drops the
+    /// stale completion instead (C16).
     public func append(text: String) {
         let body = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !body.isEmpty, let id = selectedPageID, !appending else { return }
@@ -194,23 +223,43 @@ public final class NotesStore: ObservableObject {
         }
         appending = true
         appendError = nil
-        generation += 1
-        let gen = generation
+        appendGen += 1
+        let gen = appendGen
         let fetchers = fetchers
         let group = groupID
         Task {
+            // The scope moved before this write started: never issue a
+            // network write for the dead scope (C16).
+            guard gen == appendGen else { return }
             do {
                 _ = try await Task.blocking {
                     try fetchers.append(id, body, group)
                 }.value
-                let resp = try await Task.blocking {
-                    try fetchers.page(id, group)
-                }.value
-                guard gen == generation else { return }
+            } catch {
+                guard gen == appendGen else { return }
+                appending = false
+                appendError = Self.message(for: error)
+                return
+            }
+            // The write landed; the readback is a pure read. A failed
+            // read retries the read once — never the write, which would
+            // append the paragraph twice (C16).
+            do {
+                let resp: NotePageResponse
+                do {
+                    resp = try await Task.blocking {
+                        try fetchers.page(id, group)
+                    }.value
+                } catch {
+                    resp = try await Task.blocking {
+                        try fetchers.page(id, group)
+                    }.value
+                }
+                guard gen == appendGen else { return }
                 appending = false
                 page = resp
             } catch {
-                guard gen == generation else { return }
+                guard gen == appendGen else { return }
                 appending = false
                 appendError = Self.message(for: error)
             }

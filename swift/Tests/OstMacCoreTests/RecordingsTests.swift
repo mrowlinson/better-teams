@@ -382,6 +382,17 @@ final class RecordingsTests: XCTestCase {
         XCTAssertEqual(opened.value, ["https://x/r1"])
     }
 
+    func testOpenRefusesNonHTTPSWebURL() {
+        let opened = Box<[String]>([])
+        let m = Self.model(
+            list: { RecordingsResponse(ok: true, recordings: []) },
+            opened: opened)
+        m.open(RecordingItem(id: "e", name: "e", web_url: "javascript:alert(1)"))
+        m.open(RecordingItem(id: "f", name: "f", web_url: "http://example.com/r"))
+        m.open(RecordingItem(id: "g", name: "g"))
+        XCTAssertTrue(opened.value.isEmpty)
+    }
+
     func testSavePublishesPath() async throws {
         let m = Self.model(
             list: {
@@ -452,5 +463,70 @@ final class RecordingsTests: XCTestCase {
         XCTAssertGreaterThan((attrs[.size] as? UInt64) ?? 0, 0)
         // Second call hits the cache (same path, no re-encode).
         XCTAssertEqual(try DemoClip.url(), url)
+    }
+
+    // MARK: - Demo render bounds (review-vid3 V10)
+
+    func testConcurrentUrlCallsJoinOneRender() throws {
+        // Fresh render, then two racing callers: the second joins the
+        // in-flight render instead of racing a second writer at the path.
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory
+            .appendingPathComponent("om-recordings-demo", isDirectory: true)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        try? fm.removeItem(at: dir.appendingPathComponent("demo-meeting.mp4"))
+        let got = LockedBox<[URL]>([])
+        let errs = LockedBox<[Error]>([])
+        let g = DispatchGroup()
+        for _ in 0 ..< 2 {
+            g.enter()
+            DispatchQueue.global().async {
+                defer { g.leave() }
+                do { try got.mutate { $0.append(try DemoClip.url()) } } catch {
+                    try? errs.mutate { $0.append(error) }
+                }
+            }
+        }
+        XCTAssertEqual(g.wait(timeout: .now() + TestWait.hangCeiling), .success)
+        XCTAssertTrue(errs.value.isEmpty, "\(errs.value)")
+        XCTAssertEqual(got.value.count, 2)
+        XCTAssertEqual(got.value[0], got.value[1])
+        XCTAssertTrue(DemoClip.isCompleteClip(at: got.value[0]))
+    }
+
+    func testIsCompleteClipRejectsGarbage() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("demo-clip-probe-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        XCTAssertFalse(DemoClip.isCompleteClip(
+            at: dir.appendingPathComponent("missing.mp4")))
+        let empty = dir.appendingPathComponent("empty.mp4")
+        XCTAssertTrue(FileManager.default.createFile(
+            atPath: empty.path, contents: Data()))
+        XCTAssertFalse(DemoClip.isCompleteClip(at: empty))
+        let junk = dir.appendingPathComponent("junk.mp4")
+        try Data("not a clip".utf8).write(to: junk)
+        XCTAssertFalse(DemoClip.isCompleteClip(at: junk))
+        XCTAssertTrue(DemoClip.isCompleteClip(at: try DemoClip.url()))
+    }
+
+    func testCorruptCacheEntryReRenders() throws {
+        // A corrupt file at the published path (failed render, legacy
+        // partial) must be replaced, never returned.
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("om-recordings-demo", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: dir, withIntermediateDirectories: true)
+        let out = dir.appendingPathComponent("demo-meeting.mp4")
+        try Data("corrupt partial".utf8).write(to: out)
+        XCTAssertFalse(DemoClip.isCompleteClip(at: out))
+        let url = try DemoClip.url()
+        XCTAssertEqual(url, out)
+        XCTAssertTrue(DemoClip.isCompleteClip(at: url))
+        let size = (try? FileManager.default.attributesOfItem(
+            atPath: url.path)[.size] as? UInt64) ?? 0
+        XCTAssertGreaterThan(size, 15, "corrupt entry must be replaced")
     }
 }

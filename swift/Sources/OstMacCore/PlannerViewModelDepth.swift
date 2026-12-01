@@ -85,45 +85,50 @@ extension PlannerViewModel {
         return (rows, unlabeled)
     }
 
-    /// Schedule buckets: overdue, today, this week, later, no due date.
-    /// Dated groups sort oldest-first; completed tasks stay with their
-    /// date (done is a state, not a schedule).
+    /// Schedule buckets: overdue, today, this week, later, completed,
+    /// no due date. "This week" is the calendar week containing `now`
+    /// (not a rolling 7 days); a completed task due before that week
+    /// sits in "Completed", not "This week". Each due date parses once
+    /// and dated groups sort oldest-first.
     public nonisolated static func scheduleGroups(
         _ tasks: [PlannerTask], now: Date, calendar: Calendar = .current
     ) -> [PlannerScheduleGroup] {
+        let startOfToday = calendar.startOfDay(for: now)
+        let week = calendar.dateInterval(of: .weekOfYear, for: now)
+        let weekStart = week?.start ?? startOfToday
+        let weekEnd = week?.end ?? calendar.date(byAdding: .day, value: 7, to: startOfToday) ?? now
+        // (task, parsed due): one parse per task, one sort overall.
+        let dated = tasks.map { ($0, $0.due.flatMap(depthDueDate)) }
+            .sorted { ($0.1 ?? .distantFuture) < ($1.1 ?? .distantFuture) }
         var overdue: [PlannerTask] = []
         var today: [PlannerTask] = []
-        var week: [PlannerTask] = []
+        var weekTasks: [PlannerTask] = []
         var later: [PlannerTask] = []
+        var done: [PlannerTask] = []
         var none: [PlannerTask] = []
-        let startOfToday = calendar.startOfDay(for: now)
-        let weekEnd = calendar.date(byAdding: .day, value: 7, to: startOfToday) ?? now
-        for task in tasks {
-            guard let due = depthDueDate(task.due) else {
+        for (task, due) in dated {
+            guard let due else {
                 none.append(task)
                 continue
             }
             if !task.completed, due < startOfToday {
                 overdue.append(task)
+            } else if task.completed, due < weekStart {
+                done.append(task)
             } else if calendar.isDate(due, inSameDayAs: now) {
                 today.append(task)
             } else if due < weekEnd {
-                week.append(task)
+                weekTasks.append(task)
             } else {
                 later.append(task)
             }
         }
-        let byDue: ([PlannerTask]) -> [PlannerTask] = {
-            $0.sorted {
-                depthDueDate($0.due) ?? .distantFuture
-                    < depthDueDate($1.due) ?? .distantFuture
-            }
-        }
         var out: [PlannerScheduleGroup] = []
-        if !overdue.isEmpty { out.append(PlannerScheduleGroup(title: "Overdue", tasks: byDue(overdue))) }
-        if !today.isEmpty { out.append(PlannerScheduleGroup(title: "Today", tasks: byDue(today))) }
-        if !week.isEmpty { out.append(PlannerScheduleGroup(title: "This week", tasks: byDue(week))) }
-        if !later.isEmpty { out.append(PlannerScheduleGroup(title: "Later", tasks: byDue(later))) }
+        if !overdue.isEmpty { out.append(PlannerScheduleGroup(title: "Overdue", tasks: overdue)) }
+        if !today.isEmpty { out.append(PlannerScheduleGroup(title: "Today", tasks: today)) }
+        if !weekTasks.isEmpty { out.append(PlannerScheduleGroup(title: "This week", tasks: weekTasks)) }
+        if !later.isEmpty { out.append(PlannerScheduleGroup(title: "Later", tasks: later)) }
+        if !done.isEmpty { out.append(PlannerScheduleGroup(title: "Completed", tasks: done)) }
         if !none.isEmpty { out.append(PlannerScheduleGroup(title: "No due date", tasks: none)) }
         return out
     }

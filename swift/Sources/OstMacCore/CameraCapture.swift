@@ -277,7 +277,9 @@ public final class CameraCapture: NSObject, ObservableObject {
     /// One throttled effect pass (effect queue): Vision mask on the pixel
     /// buffer, then the tested composite path, published to main. Silent
     /// drops throughout — the tile keeps the last processed frame (or the
-    /// raw preview before the first) whenever a pass yields nothing.
+    /// raw preview before the first) whenever a pass yields nothing, and
+    /// labels that raw fallback explicitly (effects are cosmetic, never
+    /// a privacy guarantee — see `BackgroundEffect`).
     private nonisolated func renderEffect(_ effect: BackgroundEffect, custom: CGImage?,
                                           width w: Int, height h: Int, buffer: CVPixelBuffer) {
         guard effect.isOn else { return }

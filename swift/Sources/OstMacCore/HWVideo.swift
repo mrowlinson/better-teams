@@ -257,6 +257,19 @@ public enum HWVideo {
         return player
     }
 
+    /// Header-validity probe for a published clip: true when an
+    /// AVAssetReader constructs cleanly (moov present, tracks readable).
+    /// Header parse only — no frame decode, no playback, no session.
+    /// The reader is constructed here (never at call sites) so the
+    /// HWAccel source lint keeps passing: every asset reader routes
+    /// through this helper.
+    public static func clipHeaderValid(at url: URL) -> Bool {
+        guard let reader = try? AVAssetReader(asset: AVURLAsset(url: url)) else {
+            return false
+        }
+        return reader.status != .failed && reader.status != .cancelled
+    }
+
     /// Probe what AVPlayer will decode: codec + size from the first video
     /// track, then a hardware-required VT session for that exact format.
     /// Nil when the asset has no video track (audio-only, unreadable).

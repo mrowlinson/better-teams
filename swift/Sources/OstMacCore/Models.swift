@@ -403,6 +403,39 @@ public struct TeamCreateResponse: Decodable, Sendable {
 
 // MARK: - Channel tabs (om-h4-tabs lane)
 
+/// Action-boundary URL gate for open-in-browser / render-in-frame paths
+/// (tabs, files, recordings, transcripts, recap notes). Parseable is not
+/// openable: every site validates scheme + host before acting, so a
+/// `javascript:`/`file:`/custom-scheme string can never reach a webview
+/// or `openURL`.
+public enum ExternalOpen {
+    /// A service link that may be opened: https only, with a host.
+    /// SharePoint/Loop/Stream addresses are https in practice; anything
+    /// else no-ops at the caller.
+    public static func validated(_ raw: String?) -> URL? {
+        guard let s = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !s.isEmpty,
+              let url = URL(string: s),
+              url.scheme?.lowercased() == "https",
+              let host = url.host, !host.isEmpty
+        else { return nil }
+        return url
+    }
+
+    /// A tab page that may be shown: http(s) with a host. Tenant intranet
+    /// pages can be plain http; every other scheme is rejected.
+    public static func webPage(_ raw: String?) -> URL? {
+        guard let s = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !s.isEmpty,
+              let url = URL(string: s),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "https" || scheme == "http",
+              let host = url.host, !host.isEmpty
+        else { return nil }
+        return url
+    }
+}
+
 /// Where one channel tab deep-links. Posts/Files/Notes land in the
 /// conversation view's own Chat/Shared/Notes tabs; website tabs open in
 /// the browser; unknown tabs with no URL go nowhere (rendered dimmed).
@@ -464,14 +497,15 @@ public struct ChannelTab: Decodable, Sendable, Identifiable, Equatable {
 
     /// Deep-link target: well-known tabs by app id (name fallback for
     /// tenants that omit it), then content/website URL, else nowhere.
+    /// A parseable string is not an openable page: only http(s) URLs
+    /// with a host become `.web`, and a blank/invalid content URL falls
+    /// back to the website URL (never the reverse: content wins).
     public var target: ChannelTabTarget {
         let n = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if n == "posts" { return .chat }
         if appID == Self.filesAppID || n == "files" { return .shared }
         if appID == Self.notesAppID || n == "notes" { return .notes }
-        if let s = contentURL ?? websiteURL,
-           let url = URL(string: s), url.scheme != nil
-        {
+        if let url = ExternalOpen.webPage(contentURL) ?? ExternalOpen.webPage(websiteURL) {
             return .web(url)
         }
         return .none

@@ -31,6 +31,23 @@ final class SharedFilesTests: XCTestCase {
         XCTAssertNil(f.modified)
     }
 
+    func testOpenRefusesNonHTTPSWebURL() {
+        let opened = LockedBox<[String]>([])
+        let store = SharedFilesStore(openURL: { url in
+            opened.mutate { $0.append(url.absoluteString) }
+            return true
+        })
+        XCTAssertNil(store.open(SharedFile(id: "e1", name: "e", web_url: "javascript:alert(1)")))
+        XCTAssertNil(store.open(SharedFile(id: "e2", name: "e", web_url: "file:///etc/passwd")))
+        XCTAssertNil(store.open(SharedFile(id: "e3", name: "e", web_url: "http://example.com/f")))
+        XCTAssertNil(store.open(SharedFile(id: "e4", name: "e")))
+        XCTAssertTrue(opened.value.isEmpty)
+        XCTAssertEqual(
+            store.open(SharedFile(id: "g", name: "g", web_url: "https://w/deck"))?.absoluteString,
+            "https://w/deck")
+        XCTAssertEqual(opened.value, ["https://w/deck"])
+    }
+
     func testSizeLabelBoundaries() {
         XCTAssertEqual(SharedFile.sizeLabel(0), "0 bytes")
         XCTAssertEqual(SharedFile.sizeLabel(1023), "1 KB")

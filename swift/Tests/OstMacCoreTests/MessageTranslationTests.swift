@@ -85,6 +85,54 @@ final class MessageTranslationTests: XCTestCase {
         XCTAssertFalse(MessageTranslation.sameLanguage("", "en"))
     }
 
+    func testSameLanguageDistinguishesScripts() {
+        // zh-Hans and zh-Hant share the base language but are different
+        // scripts: never a no-op (was conflated to same).
+        XCTAssertFalse(MessageTranslation.sameLanguage("zh-Hans", "zh-Hant"))
+        XCTAssertFalse(MessageTranslation.sameLanguage("zh-Hant", "zh-Hans"))
+        XCTAssertTrue(MessageTranslation.sameLanguage("zh-Hans", "zh-Hans"))
+        // Bare "zh" implies Hans, so it matches Hans but not Hant.
+        XCTAssertTrue(MessageTranslation.sameLanguage("zh", "zh-Hans"))
+        XCTAssertFalse(MessageTranslation.sameLanguage("zh", "zh-Hant"))
+    }
+
+    func testToggleRetranslatesAfterTargetSwitch() async {
+        let stub = StubMessageTranslator(mapping: ["Hola equipo": "Hello team"])
+        let store = TranslationStore(provider: stub, defaults: .emptyTranslationDefaults())
+        store.targetLanguageCode = "en"
+        let m = msg(content: "Hola equipo")
+        await store.toggle(m)
+        XCTAssertEqual(store.entry(for: "m1")?.state, .translated)
+        await store.toggle(m)
+        XCTAssertEqual(store.entry(for: "m1")?.isVisible, false)
+        // Switch target: the cached entry is stale, so toggling
+        // retranslates instead of flipping the old entry visible.
+        store.targetLanguageCode = "fr"
+        await store.toggle(m)
+        XCTAssertEqual(stub.calls, 2)
+        XCTAssertEqual(store.entry(for: "m1")?.targetCode, "fr")
+        XCTAssertEqual(store.entry(for: "m1")?.isVisible, true)
+    }
+
+    func testStaleInFlightResponseDroppedOnTargetSwitch() async {
+        let store = TranslationStore(provider: SleepyTranslator(), defaults: .emptyTranslationDefaults())
+        store.targetLanguageCode = "en"
+        let m = msg(content: "Hola equipo de trabajo")
+        let t = Task { await store.translate(m) }
+        // Let the translate reach its provider wait, then switch.
+        try? await Task.sleep(for: .seconds(0.05))
+        store.targetLanguageCode = "fr"
+        await t.value
+        // The stale "en" response drops on the generation gate: the
+        // entry never flips to a translated "en" entry.
+        XCTAssertEqual(store.entry(for: "m1")?.state, .pending)
+        XCTAssertEqual(store.entry(for: "m1")?.targetCode, "en")
+        // Toggling restarts the orphaned pending entry for "fr".
+        await store.toggle(m)
+        XCTAssertEqual(store.entry(for: "m1")?.state, .translated)
+        XCTAssertEqual(store.entry(for: "m1")?.targetCode, "fr")
+    }
+
     // MARK: - Default target (accept 4)
 
     func testDefaultTargetIsSystemLanguage() {
@@ -230,6 +278,17 @@ final class MessageTranslationTests: XCTestCase {
         store.targetLanguageCode = "en"
         await store.translate(msg(content: "Bonjour"))
         XCTAssertEqual(store.entry(for: "m1")?.text, "Hello")
+    }
+}
+
+/// Slow provider: holds a translate in flight so the test can switch
+/// targets mid-flight and prove the stale response is dropped.
+private final class SleepyTranslator: MessageTranslator, @unchecked Sendable {
+    func translate(
+        _ text: String, from sourceCode: String?, to _: String
+    ) async throws -> TranslatedText {
+        try await Task.sleep(for: .seconds(0.2))
+        return TranslatedText(text: "⟦\(text)⟧", sourceCode: sourceCode)
     }
 }
 
