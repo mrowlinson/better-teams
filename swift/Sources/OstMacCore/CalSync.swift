@@ -43,6 +43,10 @@ public enum CalSyncError: Error, Equatable, Sendable {
     /// config no longer propagates them. Rechecked at execution because
     /// the flag can change between preview and apply.
     case deletesDisabled
+    /// Live execution refused: `now` falls outside the plan's window, so
+    /// the plan's freshness (not just its radius) is no longer proven.
+    /// Re-preview before executing.
+    case stalePlan
     /// Live execution applied one side then failed on the other. Counts
     /// are per-side checkpoints: `ekApplied`/`graphApplied` ops are
     /// confirmed on their side; rerun only the unconfirmed side.
@@ -364,9 +368,11 @@ public enum CalSyncPlanner {
         case let (s?, e?):
             if s < window.end, e > window.start { return true }
         case let (s?, nil):
-            if s < window.end { return true }
+            // One bound proves nothing about duration, so only the
+            // known instant itself counts: it must lie in the window.
+            if window.start <= s, s < window.end { return true }
         case let (nil, e?):
-            if e > window.start { return true }
+            if window.start < e, e <= window.end { return true }
         case (nil, nil):
             add("undated", "event \(id) has no times; kept without window check")
             return true
@@ -409,11 +415,25 @@ public enum CalSyncPlanner {
         var held: [HeldDelete] = []
         for ev in delta.events {
             if ev.deleted {
-                // Undated tombstones carry no times to check; record
-                // provenance (known mirror vs unknown id) either way.
+                // A tombstone with no verified mirror mapping is
+                // ambiguous (nothing proves which local row — if any —
+                // it names), so it is held even when propagation is on.
+                // Dated tombstones additionally prove window membership
+                // first; a provably out-of-window tombstone is dropped.
                 let known = knownGraphIDs.contains(ev.id)
+                if ev.start != nil || ev.end != nil,
+                   !inWindow(start: ev.start, end: ev.end, id: ev.id) {
+                    continue
+                }
                 add("tombstone",
                     "inbound delete \(ev.id) (\(known ? "known mirror" : "unknown locally; no-op if absent"))")
+                guard known else {
+                    held.append(HeldDelete(
+                        direction: "inbound", graphID: ev.id,
+                        reason: "unknown locally; no mirror mapping"))
+                    add("delete-held", "inbound delete HELD \(ev.id) (unknown id)")
+                    continue
+                }
                 if config.deletionPropagationEnabled {
                     ops.append(.delete(graphID: ev.id))
                     add("delete", "inbound delete planned \(ev.id)")
@@ -491,6 +511,14 @@ public enum CalSyncPlanner {
                         "local delete \(ch.localID) has no graphID; nothing to propagate")
                     continue
                 }
+                // Like inbound: a dated delete that provably misses the
+                // window is dropped, not propagated.
+                if ch.start != nil || ch.end != nil,
+                   !inWindow(
+                       start: ch.start, end: ch.end,
+                       id: ch.graphID ?? "local=\(ch.localID)") {
+                    continue
+                }
                 add("tombstone",
                     "outbound delete \(gid) (local \(ch.localID))")
                 if config.deletionPropagationEnabled {
@@ -549,7 +577,11 @@ public enum CalSyncPlanner {
             changes: localChanges, config: config, accountUPN: accountUPN,
             now: now)
 
-        let inboundIDs = Set(delta.events.map(\.id))
+        // Conflict scope is the APPLICABLE inbound ops (planned writes),
+        // never the raw feed: an event dropped as out-of-window, or a
+        // tombstone held for lack of mapping, must not poison the local
+        // change for the same id.
+        let inboundIDs = Set(inbound.ekOps.map(\.graphID))
         let inboundUpdated = Dictionary(
             delta.events.map { ($0.id, $0.updatedAt) },
             uniquingKeysWith: { a, _ in a })
@@ -692,7 +724,16 @@ public enum CalSyncExecutor {
                 heldDeletes: plan.heldDeletes.count,
                 dryRun: true, log: log)
         }
-        // 2. Recheck the live-only policy: narrower window or disabled
+        // 2. Freshness: the plan's window must still contain `now`. A
+        // plan previewed days ago (or with a forged window) is stale
+        // even when the radius bound still passes — re-preview first.
+        guard plan.window.start <= now, now <= plan.window.end else {
+            log.append(CalSyncLogEntry(
+                at: now, kind: "refuse-stale",
+                detail: "plan window no longer contains now; executed 0"))
+            throw CalSyncError.stalePlan
+        }
+        // 3. Recheck the live-only policy: narrower window or disabled
         // deletes since planning refuses the whole plan, zero calls.
         let radius = try config.validatedWindowRadius()
         guard plan.window.radiusDays <= radius else {
@@ -707,7 +748,7 @@ public enum CalSyncExecutor {
                 detail: "plan carries deletes but propagation is now OFF; executed 0"))
             throw CalSyncError.deletesDisabled
         }
-        // 3. Apply per side. Empty op lists skip the sink entirely
+        // 4. Apply per side. Empty op lists skip the sink entirely
         // (zero calls for an idle side). A throw after the first side
         // applied carries that side's confirmed count.
         let ek: Int

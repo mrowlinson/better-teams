@@ -16,12 +16,35 @@ public struct Route: Equatable, Sendable {
         self.query = query
     }
 
-    /// Parses `a/b?x=1&y=2` (also accepts a `betterteams://` prefix).
-    /// Nil for an empty path.
+    /// Parses `a/b?x=1&y=2`. A `betterteams://` URL parses by
+    /// components (scheme matched case-insensitively, host = head,
+    /// path segments = tail, query items = query, fragment ignored);
+    /// anything else parses as a bare path. Nil for an empty path.
+    /// (msg-s2d M17: the old code stripped only a lowercase prefix and
+    /// leaked the fragment into the query.)
     public init?(string raw: String) {
-        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if s.hasPrefix("betterteams://") { s.removeFirst("betterteams://".count) }
-        let parts = s.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false)
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return nil }
+        if let c = URLComponents(string: s), c.scheme?.lowercased() == "betterteams",
+           let host = c.host, !host.isEmpty {
+            var path = c.percentEncodedPath.split(separator: "/").map { Self.decode(String($0)) }
+            path.insert(host.lowercased(), at: 0)
+            var q: [String: String] = [:]
+            for item in c.queryItems ?? [] {
+                guard !item.name.isEmpty else { continue }
+                q[item.name] = item.value ?? ""
+            }
+            self.path = path
+            self.query = q
+            return
+        }
+        var t = s
+        // Hostless betterteams form ("betterteams://", "betterteams://?x=1"):
+        // drop the scheme prefix (any case) so the remainder decides,
+        // exactly as the old lowercase strip did.
+        if t.lowercased().hasPrefix("betterteams://") { t = String(t.dropFirst("betterteams://".count)) }
+        if let h = t.firstIndex(of: "#") { t = String(t[..<h]) }
+        let parts = t.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false)
         let path = parts.first.map { $0.split(separator: "/").map { Self.decode(String($0)) } } ?? []
         guard !path.isEmpty else { return nil }
         var q: [String: String] = [:]
@@ -85,9 +108,49 @@ public struct Route: Equatable, Sendable {
     public var inspector: String? { query["inspector"] }
 
     public var description: String {
-        let p = path.joined(separator: "/")
+        let p = path.map { $0.addingPercentEncoding(withAllowedCharacters: Self.pathAllowed) ?? $0 }
+            .joined(separator: "/")
         guard !query.isEmpty else { return p }
-        return p + "?" + query.keys.sorted().map { "\($0)=\(query[$0] ?? "")" }.joined(separator: "&")
+        return p + "?" + query.keys.sorted().map {
+            let k = $0.addingPercentEncoding(withAllowedCharacters: Self.queryAllowed) ?? $0
+            let v = (query[$0] ?? "").addingPercentEncoding(withAllowedCharacters: Self.queryAllowed) ?? ""
+            return "\(k)=\(v)"
+        }.joined(separator: "&")
+    }
+
+    /// Path segments escape everything outside the pchar set, so an
+    /// encoded `/`, `?` or `#` inside a segment re-parses to the same
+    /// route instead of splitting it (msg-s2d M17).
+    private static let pathAllowed: CharacterSet = {
+        var s = CharacterSet.alphanumerics
+        s.insert(charactersIn: "-._~!$'()*+,;:@")
+        return s
+    }()
+
+    /// Query keys/values additionally escape `&=?+#` (and `+`, which
+    /// form-decoding reads as a space), so a description re-parses to
+    /// the same query (msg-s2d M17).
+    private static let queryAllowed: CharacterSet = {
+        var s = CharacterSet.alphanumerics
+        s.insert(charactersIn: "-._~")
+        return s
+    }()
+
+    /// Query keys only evidence captures consume (demo-only chrome the
+    /// product never shows live). External `betterteams://` links strip
+    /// these at the router boundary (msg-s2d M17), so a pasted/clicked
+    /// link can never force pane states, sheets, or find UI; launch
+    /// flags (`--route`) keep them for captures.
+    public static let evidenceOnlyQueryKeys: Set<String> = [
+        "state", "connection", "sheet", "find", "recapTab", "window",
+        "contact", "port", "from", "in", "then", "pins", "apptab",
+    ]
+
+    /// Copy without the evidence-only modifiers.
+    public func strippingEvidenceModifiers() -> Route {
+        var r = self
+        r.query = r.query.filter { !Self.evidenceOnlyQueryKeys.contains($0.key) }
+        return r
     }
 }
 

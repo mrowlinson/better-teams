@@ -77,6 +77,10 @@ final class AccountWindowController: NSWindowController, NSWindowDelegate {
         let presenter = SheetPresenter(model: side) { [weak window] in window?.contentViewController }
         sheets = presenter
         side.presenter = presenter
+        // Removal closes the visible window via the registry's
+        // onWillDropAccount hook (msg-b07 B13, installed in show):
+        // drop() closes the live window synchronously before evicting
+        // the graph it holds strongly.
     }
 
     @available(*, unavailable)

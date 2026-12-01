@@ -450,6 +450,8 @@ public final class ShellWindowController: NSWindowController, NSWindowDelegate, 
                 showShell()
                 navigator.resyncSelection()
             }
+            // Cold-start deep links queued before auth land now.
+            AppDelegate.drainPendingDeepLinks(shell: self)
         } else if showingShell, model.graph.chats.chats.isEmpty {
             // Never swap back while the account has data (§5.7).
             showSignIn()

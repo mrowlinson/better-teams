@@ -271,7 +271,7 @@ final class CalendarWeekTests: XCTestCase {
         let store = CalendarWeekStore(
             weekStart: Self.monday(), calendar: Self.utcMonday(),
             weekFetcher: { _ in Self.weekJSON() },
-            scheduleRunner: { _, _, _, _, _ in
+            scheduleRunner: { _, _, _, _, _, _ in
                 box.calls += 1
                 return Self.eventJSON()
             })
@@ -289,7 +289,7 @@ final class CalendarWeekTests: XCTestCase {
         let store = CalendarWeekStore(
             weekStart: Self.monday(), calendar: Self.utcMonday(),
             weekFetcher: { _ in Self.weekJSON() },
-            scheduleRunner: { _, _, _, _, _ in Self.eventJSON() })
+            scheduleRunner: { _, _, _, _, _, _ in Self.eventJSON() })
         await store.load()
         let before = store.meetings.count
         store.showSchedule = true
@@ -318,7 +318,7 @@ final class CalendarWeekTests: XCTestCase {
         let store = CalendarWeekStore(
             weekStart: Self.monday(), calendar: Self.utcMonday(),
             weekFetcher: { _ in Self.weekJSON() },
-            scheduleRunner: { _, _, _, _, _ in
+            scheduleRunner: { _, _, _, _, _, _ in
                 throw CoreCallError.failed("403 forbidden")
             })
         await store.load()

@@ -49,6 +49,12 @@ enum SignInPageCheck {
         "AADSTS53003", // blocked by conditional access
     ]
 
+    /// Dot-bounded host match (msg-s2d M14): an unbounded suffix
+    /// would also match `evil-login.microsoft.com`.
+    static func matchesHost(_ host: String, _ base: String) -> Bool {
+        host == base || host.hasSuffix("." + base)
+    }
+
     /// True when the page at `url` (with visible text `pageText`) is a
     /// step the embedded view can't complete.
     static func needsBrowser(url: URL?, pageText: String) -> Bool {
@@ -57,7 +63,7 @@ enum SignInPageCheck {
             // Certificate-based auth runs on a certauth.* host.
             if host.hasPrefix("certauth.") { return true }
             // Passkey / FIDO2 security-key step.
-            if host.hasSuffix("login.microsoft.com") || host.hasSuffix("login.microsoftonline.com"),
+            if (matchesHost(host, "login.microsoft.com") || matchesHost(host, "login.microsoftonline.com")),
                url.path.lowercased().contains("/fido/") { return true }
         }
         let text = pageText.uppercased()
@@ -83,6 +89,30 @@ final class SignInWebChrome: ObservableObject {
     /// The current page finished loading and was checked (or failed).
     /// Evidence captures wait for it.
     var pageChecked = false
+    /// Navigation generation (msg-s2d M14): each main-frame navigation
+    /// starts a generation; the page-text probe belongs to the
+    /// generation that started it. A stale probe (an earlier page's
+    /// JavaScript landing after the next page started) is discarded,
+    /// and a new page clears the previous page's problem state.
+    private(set) var generation = 0
+
+    /// A new main-frame navigation started: clear the previous page's
+    /// problem state. Stale in-flight probes are discarded by
+    /// generation in `completeCheck`.
+    func beginNavigation() {
+        generation += 1
+        problem = nil
+        pageChecked = false
+    }
+
+    /// Record the page-text verdict for the generation that started
+    /// the probe. Stale generations (a newer navigation began) and
+    /// finished flows publish nothing.
+    func completeCheck(generation: Int, url: URL?, pageText: String, finished: Bool) {
+        guard !finished, generation == self.generation else { return }
+        pageChecked = true
+        if SignInPageCheck.needsBrowser(url: url, pageText: pageText) { problem = .needsBrowser }
+    }
 }
 
 @MainActor
@@ -159,8 +189,7 @@ final class SignInWebController: NSViewController, WKNavigationDelegate {
     }
 
     func retry() {
-        chrome.problem = nil
-        chrome.pageChecked = false
+        chrome.beginNavigation()
         web.load(URLRequest(url: start))
     }
 
@@ -175,7 +204,10 @@ final class SignInWebController: NSViewController, WKNavigationDelegate {
 
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
                  decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void) {
-        if let url = action.request.url?.absoluteString, isBrowserRedirect(url, redirectURI: redirectURI) {
+        let isMainFrame = action.targetFrame?.isMainFrame ?? true
+        if isMainFrame { chrome.beginNavigation() }
+        if let url = action.request.url?.absoluteString,
+           shouldInterceptAuthRedirect(url: url, redirectURI: redirectURI, isMainFrame: isMainFrame) {
             decisionHandler(.cancel)
             finish(url)
             return
@@ -194,14 +226,15 @@ final class SignInWebController: NSViewController, WKNavigationDelegate {
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         // Visible text only (never logged): Entra error pages carry
-        // their AADSTS code in the page body.
+        // their AADSTS code in the page body. Generation-pinned: a
+        // newer navigation discards this probe (msg-s2d M14).
         let url = webView.url
+        let generation = chrome.generation
         webView.evaluateJavaScript("document.body ? document.body.innerText.slice(0, 20000) : ''") { [weak self] result, _ in
             let text = result as? String ?? ""
             MainActor.assumeIsolated {
-                guard let self, !self.finished else { return }
-                self.chrome.pageChecked = true
-                if SignInPageCheck.needsBrowser(url: url, pageText: text) { self.chrome.problem = .needsBrowser }
+                guard let self else { return }
+                self.chrome.completeCheck(generation: generation, url: url, pageText: text, finished: self.finished)
             }
         }
     }

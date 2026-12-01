@@ -98,8 +98,18 @@ final class CalendarRemnantTests: XCTestCase {
         XCTAssertFalse(content.contains("Join the meeting"))
     }
 
+    /// Demo schedule lands the event in its actual (shown) week.
+    static func demoWeek() -> (start: Date, calendar: Calendar) {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "UTC")!
+        cal.firstWeekday = 2
+        return (Date(timeIntervalSince1970: 1_790_553_600), cal) // Mon 2026-09-28
+    }
+
     func testScheduleWithChannelRecordsAnnouncementInDemo() {
+        let (monday, utcMonday) = Self.demoWeek()
         let store = CalendarWeekStore(
+            weekStart: monday, calendar: utcMonday,
             weekFetcher: { _ in CalWeekResponse(ok: true, weekStart: 0, days: 7, meetings: []) },
             localEdits: true)
         let channel = ChannelTarget(teamID: "T1", channelID: "C1", teamName: "Team", channelName: "General")
@@ -112,9 +122,11 @@ final class CalendarRemnantTests: XCTestCase {
 
     func testScheduleAnnounceFailureKeepsEventAndSurfacesError() async {
         let created = Self.event("NEW")
+        let (monday, utcMonday) = Self.demoWeek()
         let store = CalendarWeekStore(
+            weekStart: monday, calendar: utcMonday,
             weekFetcher: { _ in CalWeekResponse(ok: true, weekStart: 0, days: 7, meetings: []) },
-            scheduleRunner: { _, _, _, _, _ in CalEventResult(ok: true, event: created) },
+            scheduleRunner: { _, _, _, _, _, _ in CalEventResult(ok: true, event: created) },
             announceRunner: { _, _, _, _, _, _ in throw CoreCallError.failed("nope") })
         let channel = ChannelTarget(teamID: "T1", channelID: "C1", teamName: "Team", channelName: "General")
         store.schedule(subject: "test (BetterTeams lane)", start: "2026-09-30T13:00:00",
@@ -123,6 +135,8 @@ final class CalendarRemnantTests: XCTestCase {
         XCTAssertEqual(store.meetings.map(\.id), ["NEW"], "event kept")
         XCTAssertNil(store.lastAnnouncedChannel)
         XCTAssertTrue(store.scheduleError?.contains("channel post") == true, store.scheduleError ?? "nil")
+        XCTAssertNotNil(store.pendingPost, "partial success is explicit")
+        XCTAssertEqual(store.pendingPost?.event.id, "NEW")
     }
 
     // MARK: multi-calendar overlay (read-only)

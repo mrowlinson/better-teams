@@ -714,6 +714,16 @@ public enum AccountInitials {
 /// and hosts must match too, so a host-suffix game or a
 /// differently-cased path never counts as a hit. The code/state
 /// parse + state verify happen in core, never here.
+/// Whether a navigation finishes an auth-web flow (sign-in, consent,
+/// auth window) with the redirect URL: the URL must match the
+/// registered redirect AND the navigation must be the main frame.
+/// A subframe/iframe hit never ends the flow (msg-s2d M14).
+public func shouldInterceptAuthRedirect(
+    url: String, redirectURI: String, isMainFrame: Bool
+) -> Bool {
+    isMainFrame && isBrowserRedirect(url, redirectURI: redirectURI)
+}
+
 public func isBrowserRedirect(_ urlString: String, redirectURI: String) -> Bool {
     guard let url = URL(string: urlString), let redir = URL(string: redirectURI),
           let scheme = url.scheme?.lowercased(), let rscheme = redir.scheme?.lowercased(),

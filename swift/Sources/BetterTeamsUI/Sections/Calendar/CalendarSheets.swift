@@ -374,6 +374,36 @@ struct EditEventSheet: View {
             || (presenters != nil && presenters != sel?.presenters)
     }
 
+    /// The options write the user asked for, when both sides resolve to a
+    /// performable choice. Nil when nothing changed — see `optionsBlocked`
+    /// for the requested-but-unperformable case.
+    private var optionsRequest: (lobby: MeetingLobbyBypass, presenters: MeetingPresenters)? {
+        guard optionsChanged else { return nil }
+        let sel = week.optionsSelections[meeting.id]
+        guard let l = lobby ?? sel?.lobby, let pr = presenters ?? sel?.presenters else { return nil }
+        // "Specific people" can only be echoed back untouched (the app
+        // collects no presenter identities); newly choosing it is blocked.
+        if pr == .specific, sel?.presenters != .specific { return nil }
+        return (l, pr)
+    }
+
+    /// An options change was requested but cannot be performed yet (a side
+    /// never loaded, failed to load, came back unrecognized, or newly
+    /// picks "Specific people"). Save stays off until it resolves — the
+    /// sheet never skips the write silently.
+    private var optionsBlocked: Bool { optionsChanged && optionsRequest == nil }
+
+    /// Why the options write is blocked (shown inline while blocked).
+    private var optionsBlockedNote: String? {
+        guard optionsBlocked else { return nil }
+        let sel = week.optionsSelections[meeting.id]
+        if !(sel?.unrecognized.isEmpty ?? true) {
+            return "The server sent meeting options this app doesn’t recognize — they can’t be saved yet."
+        }
+        if week.optionsLoading.contains(meeting.id) { return "Meeting options are still loading." }
+        return "Meeting options didn’t load — they can’t be saved yet."
+    }
+
     /// Picker bindings: the user's pick, else the last loaded choice (the
     /// sheet opens before the load lands, so `@State` alone stays blank).
     private var lobbyBinding: Binding<MeetingLobbyBypass?> {
@@ -410,7 +440,7 @@ struct EditEventSheet: View {
 
     var body: some View {
         CalendarSheetFrame(title: "Edit Meeting", action: "Save",
-                           enabled: !trimmed(subject).isEmpty && end > start && (!patch.isEmpty || optionsChanged),
+                           enabled: !trimmed(subject).isEmpty && end > start && (!patch.isEmpty || optionsChanged) && !optionsBlocked,
                            busy: week.updating || week.savingOptionsID != nil ? "Saving\u{2026}" : nil,
                            error: week.updateError ?? week.optionsError, perform: save) {
             Form {
@@ -441,6 +471,11 @@ struct EditEventSheet: View {
                                 ProgressView("Loading meeting options")
                                     .controlSize(.small)
                             } else {
+                                if let note = optionsBlockedNote {
+                                    Text(note)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
                                 Picker("Who can bypass the lobby", selection: lobbyBinding) {
                                     ForEach(MeetingLobbyBypass.allCases, id: \.self) { v in
                                         Text(MeetingLobbyLabel.label(v)).tag(Optional(v))
@@ -448,9 +483,14 @@ struct EditEventSheet: View {
                                 }
                                 Picker("Who can present", selection: presentersBinding) {
                                     ForEach(MeetingPresenters.allCases, id: \.self) { v in
-                                        Text(MeetingLobbyLabel.label(v)).tag(Optional(v))
+                                        Text(MeetingLobbyLabel.label(v))
+                                            .tag(Optional(v))
+                                            .disabled(v == .specific)
                                     }
                                 }
+                                Text("“Specific people” isn’t offered — the app collects no presenter names yet.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
                             }
                         }
                     }
@@ -474,15 +514,19 @@ struct EditEventSheet: View {
 
     private func save() {
         let p = patch
-        let sel = week.optionsSelections[meeting.id]
-        let l = lobby ?? sel?.lobby, pr = presenters ?? sel?.presenters
+        let request = optionsRequest
         let wantOptions = optionsChanged
         Task {
             if !p.isEmpty {
                 guard await week.update(meeting, patch: p, series: wholeSeries) else { return }
             }
-            if wantOptions, let l, let pr {
-                guard await week.saveOptions(meeting, lobby: l, presenters: pr) != nil else { return }
+            if wantOptions {
+                // Never silently skip: without a performable request the
+                // sheet stays open on the inline note instead of
+                // dismissing a change it never wrote.
+                guard let request,
+                      await week.saveOptions(meeting, lobby: request.lobby, presenters: request.presenters) != nil
+                else { return }
             }
             model?.dismissSheet()
         }

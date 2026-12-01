@@ -26,6 +26,21 @@ public struct ChannelTarget: Sendable, Hashable {
     }
 }
 
+/// A created event whose channel announcement still has to land: the
+/// post-only retry replays exactly this (event, channel, zone).
+public struct PendingChannelPost: Sendable, Equatable {
+    public var event: MeetingItem
+    public var channel: ChannelTarget
+    /// IANA zone the wall-clock start/end were submitted in.
+    public var timeZone: String
+
+    public init(event: MeetingItem, channel: ChannelTarget, timeZone: String) {
+        self.event = event
+        self.channel = channel
+        self.timeZone = timeZone
+    }
+}
+
 /// Week-grid state machine + schedule/cancel flows for one week window.
 @MainActor
 public final class CalendarWeekStore: ObservableObject {
@@ -33,8 +48,11 @@ public final class CalendarWeekStore: ObservableObject {
     public static let readOnlyOverlayMessage = "Other calendars are read-only"
     /// Sync week fetch (runs off-main). Throws `CoreCallError` on failure.
     public typealias WeekFetcher = @Sendable (Int64) throws -> CalWeekResponse
+    /// `(subject, start, end, timeZone, online, idempotencyKey)`: one key
+    /// per user submission, stable across the create and any post-only
+    /// retry, so a re-tap or transport retry never creates a second event.
     public typealias ScheduleRunner = @Sendable (
-        String, String, String, String, Bool
+        String, String, String, String, Bool, String
     ) throws -> CalEventResult
     public typealias CancelRunner = @Sendable (String) throws -> CalCancelResult
     /// `(team id, channel id, subject, start, end, join URL?)` → channel post.
@@ -56,6 +74,15 @@ public final class CalendarWeekStore: ObservableObject {
     @Published public private(set) var scheduling = false
     /// Last schedule failure (user-facing). Nil when clear.
     @Published public private(set) var scheduleError: String?
+    /// Idempotency key of the open schedule submission (nil when idle):
+    /// one key per user tap, stable across the create and any post-only
+    /// retry, fresh on every new submission.
+    @Published public private(set) var scheduleIdempotencyKey: String?
+    /// Explicit partial success: the event was created but the channel
+    /// post failed. The event stays in the grid; `retryPendingPost()`
+    /// retries only the post (re-tapping Schedule routes there too, so a
+    /// retry can never create a second event). Nil when there is none.
+    @Published public private(set) var pendingPost: PendingChannelPost?
     /// Event id with a cancel in flight (nil when idle).
     @Published public private(set) var cancelingID: String?
     /// Last cancel failure (user-facing). Nil when clear.
@@ -76,7 +103,17 @@ public final class CalendarWeekStore: ObservableObject {
     /// A month's weeks are fetching behind the month on screen.
     @Published public internal(set) var isLoadingMonth = false
     /// The month grid has data (false until the first month lands).
+    /// Only a fully loaded month sets this: a partial grid never paints
+    /// as complete (missing weeks stay missing, never empty).
     @Published public internal(set) var monthLoaded = false
+    /// First of the month the UI asked for. While its weeks load, the
+    /// last complete month stays on screen; on failure the failed weeks
+    /// are explicit (`monthMissingWeeks`, `monthError` + Retry).
+    @Published public internal(set) var requestedMonthStart: Date?
+    /// Requested-month week starts with no usable data (explicit partial).
+    @Published public internal(set) var monthMissingWeeks: [Date] = []
+    /// Last month-grid failure (user-facing). Nil when clear.
+    @Published public internal(set) var monthError: String?
     /// Details read per event id (body, attachments, fresh responses).
     @Published public internal(set) var details: [String: CalendarEventDetail] = [:]
     @Published public internal(set) var detailLoading: Set<String> = []
@@ -180,6 +217,8 @@ public final class CalendarWeekStore: ObservableObject {
                 overlayMonthError = nil
                 freeBusyError = nil
                 scheduleError = nil
+                scheduleIdempotencyKey = nil
+                pendingPost = nil
                 cancelError = nil
                 rsvpError = nil
                 updateError = nil
@@ -198,6 +237,9 @@ public final class CalendarWeekStore: ObservableObject {
                 state = .loading
                 monthMeetings = []
                 monthLoaded = false
+                requestedMonthStart = nil
+                monthMissingWeeks = []
+                monthError = nil
                 weekCache = [:]
                 prefetching.removeAll()
                 pendingWeekStart = nil
@@ -513,11 +555,6 @@ public final class CalendarWeekStore: ObservableObject {
         }
     }
 
-    /// Drop the shown week's cache entry after a local schedule/cancel.
-    private func invalidateShownWeek() {
-        weekCache[key(weekStart)] = nil
-    }
-
     /// Pure stale-drop rule: a load result applies only when it is the
     /// newest load and was fetched for the week currently shown.
     nonisolated static func isCurrent(
@@ -557,9 +594,12 @@ public final class CalendarWeekStore: ObservableObject {
 
     /// Schedule one meeting (`start`/`end` are Graph datetimes). Empty
     /// subjects and inverted ranges fail locally; on success the created
-    /// event appends and the sheet closes. `channel`: also announce the
+    /// event lands through the one upsert path over its actual range
+    /// (`insert`) and the sheet closes. `channel`: also announce the
     /// meeting in that channel (the event itself is created on the
-    /// organizer calendar; the post is the channel leg).
+    /// organizer calendar; the post is the channel leg). A re-tap while
+    /// the create runs is dropped; a re-tap after a partial success
+    /// retries only the channel post, never a second create.
     public func schedule(subject: String, start: String, end: String, online: Bool,
                          channel: ChannelTarget? = nil) {
         let trimmed = subject.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -571,60 +611,88 @@ public final class CalendarWeekStore: ObservableObject {
             scheduleError = "End must be after start"
             return
         }
+        // A pending post means a same-shaped event already exists:
+        // retry only the post, never a second create. A different
+        // submission abandons the stale retry and proceeds (its failure
+        // is replaced below).
+        if let pending = pendingPost {
+            let same = pending.event.subject == trimmed
+                && pending.event.start?.prefix(19) == start.prefix(19)
+                && pending.event.end?.prefix(19) == end.prefix(19)
+                && pending.channel == channel
+            if same {
+                retryPendingPost()
+                return
+            }
+            pendingPost = nil
+        }
+        guard !scheduling else { return }
         if localEdits {
-            meetings.append(MeetingItem(
+            insert(MeetingItem(
                 meetingId: "demo-cal-local-\(meetings.count + 1)",
                 subject: trimmed, start: start, end: end,
                 isOrganizer: true, isOnline: online))
             lastAnnouncedChannel = channel
             scheduleError = nil
             showSchedule = false
-            if state == .empty { state = .loaded }
-            invalidateShownWeek()
             return
         }
         let runner = scheduleRunner
         let announcer = announceRunner
         let timeZone = TimeZone.current.identifier
+        let idempotencyKey = UUID().uuidString
         scheduleError = nil
+        pendingPost = nil
         lastAnnouncedChannel = nil
+        scheduleIdempotencyKey = idempotencyKey
         scheduling = true
         let account = accountID
         Task.blocking { [weak self] in
             do {
-                let created = try runner(trimmed, start, end, timeZone, online)
-                let outcome: (announced: ChannelTarget?, error: String?) = {
-                    guard let channel else { return (nil, nil) }
+                let created = try runner(trimmed, start, end, timeZone, online, idempotencyKey)
+                let postError: String? = {
+                    guard let channel else { return nil }
                     do {
-                        guard let s = CalendarTime.instant(start, zone: timeZone),
-                              let e = CalendarTime.instant(end, zone: timeZone) else {
-                            throw CoreCallError.failed("calendar: bad meeting time")
-                        }
-                        try announcer(channel.teamID, channel.channelID, trimmed, s, e,
-                                      created.event.joinURL)
-                        return (channel, nil)
+                        try Self.post(created.event, to: channel, zone: timeZone, announcer: announcer)
+                        return nil
                     } catch {
-                        return (nil, "Scheduled, but the channel post failed: \(Self.message(for: error))")
+                        return Self.partialPostMessage(for: error)
                     }
                 }()
                 await MainActor.run { [weak self] in
                     guard let self else { return }
                     // A creation that lands after an account switch
-                    // belongs to the old mailbox: never append its row
+                    // belongs to the old mailbox: never plant its row
                     // here, only release the sheet state.
                     self.scheduling = false
                     self.showSchedule = false
                     guard account == self.accountID else { return }
-                    self.meetings.append(created.event)
-                    self.invalidateShownWeek()
-                    self.lastAnnouncedChannel = outcome.announced
-                    self.scheduleError = outcome.error
-                    if self.state == .empty { self.state = .loaded }
+                    if !self.insert(created.event) {
+                        // Unplaceable date (never happens for validated
+                        // input): keep the old visible-append so a
+                        // created event is never silently lost.
+                        self.meetings.append(created.event)
+                        if self.state == .empty { self.state = .loaded }
+                    }
+                    if let channel, let postError {
+                        // Explicit partial success: the event is created
+                        // and shown; only the post is still outstanding.
+                        self.pendingPost = PendingChannelPost(
+                            event: created.event, channel: channel, timeZone: timeZone)
+                        self.lastAnnouncedChannel = nil
+                        self.scheduleError = postError
+                    } else {
+                        self.pendingPost = nil
+                        self.scheduleIdempotencyKey = nil
+                        self.lastAnnouncedChannel = channel
+                        self.scheduleError = nil
+                    }
                 }
             } catch {
                 await MainActor.run { [weak self] in
                     guard let self else { return }
                     self.scheduling = false
+                    self.scheduleIdempotencyKey = nil
                     guard account == self.accountID else { return }
                     self.scheduleError = Self.message(for: error)
                 }
@@ -632,14 +700,72 @@ public final class CalendarWeekStore: ObservableObject {
         }
     }
 
-    /// Dismiss the schedule sheet and clear its error.
+    /// Retry only the outstanding channel post (the event already exists:
+    /// the create runner is never called again). No-op without a pending
+    /// post or while a post runs.
+    public func retryPendingPost() {
+        guard let pending = pendingPost, !scheduling else { return }
+        let announcer = announceRunner
+        scheduling = true
+        let account = accountID
+        Task.blocking { [weak self] in
+            let postError: String?
+            do {
+                try Self.post(pending.event, to: pending.channel,
+                              zone: pending.timeZone, announcer: announcer)
+                postError = nil
+            } catch {
+                postError = Self.partialPostMessage(for: error)
+            }
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.scheduling = false
+                guard account == self.accountID else { return }
+                if let postError {
+                    self.scheduleError = postError
+                } else {
+                    self.pendingPost = nil
+                    self.scheduleIdempotencyKey = nil
+                    self.lastAnnouncedChannel = pending.channel
+                    self.scheduleError = nil
+                }
+            }
+        }
+    }
+
+    /// One channel-post attempt for an already-created event.
+    private nonisolated static func post(
+        _ event: MeetingItem, to channel: ChannelTarget, zone: String,
+        announcer: AnnounceRunner
+    ) throws {
+        guard let s = CalendarTime.instant(event.start ?? "", zone: zone),
+              let e = CalendarTime.instant(event.end ?? "", zone: zone) else {
+            throw CoreCallError.failed("calendar: bad meeting time")
+        }
+        try announcer(channel.teamID, channel.channelID, event.subject, s, e,
+                      event.joinURL)
+    }
+
+    /// The explicit partial-success copy (kept exact: tests pin it).
+    private nonisolated static func partialPostMessage(for error: Error) -> String {
+        "Scheduled, but the channel post failed: \(message(for: error))"
+    }
+
+    /// Dismiss the schedule sheet and clear its error and any pending
+    /// post (the created event stays in the grid; leaving the flow drops
+    /// the post-only retry).
     public func dismissSchedule() {
         showSchedule = false
         scheduleError = nil
+        pendingPost = nil
+        if !scheduling { scheduleIdempotencyKey = nil }
     }
 
-    /// Cancel one meeting. On success the row drops; on failure the row
-    /// stays and `cancelError` surfaces. No-op while a cancel runs.
+    /// Cancel one meeting. On success every copy of the affected
+    /// occurrence (or the master plus its occurrences) drops — the week
+    /// grid, the month grid, every cached week, the detail rows and the
+    /// series lists — through the one removal path; on failure the rows
+    /// stay and `cancelError` surfaces. No-op while a cancel runs.
     /// Overlaid-calendar rows are read-only: cancelling is refused.
     public func cancel(eventID: String) {
         guard cancelingID == nil else { return }
@@ -647,11 +773,14 @@ public final class CalendarWeekStore: ObservableObject {
             cancelError = Self.readOnlyOverlayMessage
             return
         }
+        // A master cancel drops its occurrences too; an occurrence
+        // cancel leaves the master and its siblings alone.
+        let match: (MeetingItem) -> Bool = {
+            $0.id == eventID || $0.info?.seriesMasterID == eventID
+        }
         if localEdits {
-            meetings.removeAll { $0.id == eventID }
-            invalidateShownWeek()
+            mutateRows(match, { _ in nil })
             cancelError = nil
-            if meetings.isEmpty { state = .empty }
             return
         }
         let runner = cancelRunner
@@ -669,9 +798,7 @@ public final class CalendarWeekStore: ObservableObject {
                     // A cancel that lands after an account switch must
                     // not mutate the new account's grid.
                     guard account == self.accountID else { return }
-                    self.meetings.removeAll { $0.id == eventID }
-                    self.invalidateShownWeek()
-                    if self.meetings.isEmpty { self.state = .empty }
+                    self.mutateRows(match, { _ in nil })
                 }
             } catch {
                 await MainActor.run { [weak self] in

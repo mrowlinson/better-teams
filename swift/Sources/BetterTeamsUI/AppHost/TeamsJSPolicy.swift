@@ -206,6 +206,19 @@ public enum TeamsJSPolicy {
         why.contains("AADSTS65001") || why.localizedCaseInsensitiveContains("consent_required")
     }
 
+    /// Whether a consent-sheet callback URL is a real grant: the
+    /// redirect back must carry an actual (nonempty) `code` query item
+    /// and no `error` item. A substring test (`contains("code=")`) is
+    /// not enough — an error page or a parameter merely mentioning the
+    /// code would count as acceptance (msg-s2d M14). Core PKCE/state
+    /// verification still happens when the code is redeemed; this only
+    /// decides whether the sheet saw acceptance (vs cancel/deny).
+    public static func consentGranted(callbackURL: String) -> Bool {
+        guard let items = URLComponents(string: callbackURL)?.queryItems else { return false }
+        guard items.contains(where: { $0.name == "code" && !($0.value?.isEmpty ?? true) }) else { return false }
+        return !items.contains(where: { $0.name == "error" })
+    }
+
     /// The Microsoft consent page for the Teams client to call `resource`
     /// (the user accepts there; the redirect back ends the sheet).
     public static func consentURL(resource: String, tenant: String, loginHint: String) -> URL? {

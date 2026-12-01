@@ -1952,7 +1952,7 @@ public final class FrameHost {
             let sheet = WebAuthSheet(web: web, start: start, redirectURI: TeamsJSPolicy.nativeRedirect) { [weak self] cb in
                 if self?.popup === web { self?.popup = nil }
                 self?.window?.dismissSheet()
-                cont.resume(returning: cb.map { $0.contains("code=") } ?? false)
+                cont.resume(returning: cb.map(TeamsJSPolicy.consentGranted(callbackURL:)) ?? false)
             }
             sheet.guardHost = self
             guard window.presenter?.present(sheet, request: SheetRequest("webPopup", in: window.nav.section)) == true

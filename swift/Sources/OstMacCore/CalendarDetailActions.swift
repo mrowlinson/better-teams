@@ -48,7 +48,12 @@ extension CalendarWeekStore {
                 guard gen == personalGen[id], account == accountID else { return true }
                 if let fresh { updated = fresh.event }
                 if updated.info?.reminderMinutes != nil {
+                    // The write did not stick: report failure, not
+                    // success-with-an-error-message.
                     personalError = "Outlook kept the reminder on for this event"
+                    let final = updated
+                    mutateRows({ $0.id == row.id }, { _ in final })
+                    return false
                 }
             }
             // A write that lands after an account switch still landed,
@@ -170,11 +175,10 @@ extension CalendarWeekStore {
         let match: (MeetingItem) -> Bool = series && master != nil
             ? { $0.info?.seriesMasterID == master || $0.id == row.id }
             : { $0.id == row.id }
-        // Snapshot the removed rows by id: on failure only these come
-        // back (a concurrent re-fetch or edit of any copy wins).
-        let ids = Array(Set((meetings + monthMeetings).filter(match).map(\.id)))
-        let snaps = ids.map { snapshotEntity(id: $0) }
-        let stateBefore = state
+        // Snapshot the removed rows by match (every copy in every
+        // collection): on failure only these come back (a concurrent
+        // re-fetch or edit of any copy wins).
+        let snap = snapshotEntity(matching: match)
         let removeChange: (MeetingItem) -> MeetingItem? = { _ in nil }
         mutateRows(match, removeChange)
         let stateAfterMutation = state
@@ -189,10 +193,8 @@ extension CalendarWeekStore {
                 // a failure landing after a switch must not restore the
                 // old mailbox's rows over the new account.
                 guard account == accountID else { return }
-                for (id, snap) in zip(ids, snaps) {
-                    _ = restoreEntity(snap, id: id, change: removeChange)
-                }
-                if state == stateAfterMutation { state = stateBefore }
+                _ = restoreEntity(snap, change: removeChange)
+                if state == stateAfterMutation { state = snap.stateBefore }
                 removeError = Self.message(for: error)
             }
         }

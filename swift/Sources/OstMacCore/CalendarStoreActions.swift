@@ -123,7 +123,10 @@ public struct CalendarRunners: Sendable {
     }
 
     /// New-meeting sheet over Graph (`start`/`end` local datetimes in `tz`).
-    public static let graphSchedule: CalendarWeekStore.ScheduleRunner = { subject, start, end, tz, online in
+    /// Graph event create has no idempotent-create affordance, so the key
+    /// is accepted at the seam (mocks/tests assert it) and client-side
+    /// guards — one open submission, post-only retry — prevent duplicates.
+    public static let graphSchedule: CalendarWeekStore.ScheduleRunner = { subject, start, end, tz, online, _ in
         guard let s = CalendarTime.instant(start, zone: tz), let e = CalendarTime.instant(end, zone: tz) else {
             throw CoreCallError.failed("calendar: bad meeting time")
         }
@@ -208,20 +211,36 @@ extension CalendarWeekStore {
         (0 ..< monthWeeks * 7).map { dayKey(calendar.date(byAdding: .day, value: $0, to: monthGridStart) ?? monthGridStart) }
     }
 
+    /// Retry the requested month (the month-grid's Try Again).
+    /// Falls back to the focused day when no month was requested.
+    public func retryMonth() {
+        showMonth(containing: requestedMonthStart ?? focusDay)
+    }
+
     /// Show the month containing `date`: its weeks from cache at once,
-    /// missing weeks fetched behind the month on screen (which stays
-    /// until they all land). Neighbor months prefetch afterwards.
+    /// missing or stale weeks fetched behind the month on screen (the
+    /// last complete month stays until the new one lands whole).
+    /// Neighbor months prefetch afterwards.
     public func showMonth(containing date: Date) {
         let grid = monthGrid(containing: date)
+        requestedMonthStart = grid.first
         monthGeneration &+= 1
         let generation = monthGeneration
         let account = accountID
         let keys = grid.weeks.map(key)
+        // Requested-month completeness and per-week freshness are
+        // tracked independently: cached weeks older than `weekFreshness`
+        // always revalidate (a loaded month never blocks revalidation).
         let missing = keys.filter { k in
             guard let hit = weekCache[k] else { return true }
-            return Date().timeIntervalSince(hit.at) > Self.weekFreshness && !monthLoaded
+            return Date().timeIntervalSince(hit.at) > Self.weekFreshness
         }
         if missing.isEmpty {
+            monthMissingWeeks = []
+            monthError = nil
+            // A superseded fetch may still be in flight for an older
+            // request; nothing loads for this one anymore.
+            isLoadingMonth = false
             applyMonth(grid)
             prefetchNeighborMonths(of: grid.first)
             return
@@ -234,10 +253,21 @@ extension CalendarWeekStore {
             for (k, resp) in fetched { weekCache[k] = (resp, Date()) }
             if !fetched.isEmpty { saveSnapshot() }
             isLoadingMonth = false
-            if fetched.count < missing.count, !monthLoaded {
-                state = .error("Couldn't load this month")
+            let stillMissing = grid.weeks.filter { weekCache[key($0)] == nil }
+            if !stillMissing.isEmpty {
+                // Explicit partial: keep the last complete month on
+                // screen (missing weeks are never painted empty); the
+                // failure, its weeks, and the retry are all surfaced.
+                monthMissingWeeks = stillMissing
+                monthError = "Couldn't load this month"
+                if !monthLoaded {
+                    state = .error("Couldn't load this month")
+                }
+            } else {
+                monthMissingWeeks = []
+                monthError = nil
+                applyMonth(grid)
             }
-            applyMonth(grid)
             prefetchNeighborMonths(of: grid.first)
         }
     }
@@ -362,7 +392,8 @@ extension CalendarWeekStore {
     }
 
     /// Apply `change` to every shown/cached copy of rows matching `match`
-    /// (nil result removes the row).
+    /// (nil result removes the row): the week grid, the month grid, every
+    /// cached week, the detail rows, and the series-occurrence lists.
     func mutateRows(_ match: (MeetingItem) -> Bool, _ change: (MeetingItem) -> MeetingItem?) {
         func apply(_ rows: [MeetingItem]) -> [MeetingItem] {
             rows.compactMap { match($0) ? change($0) : $0 }
@@ -372,6 +403,14 @@ extension CalendarWeekStore {
         for (k, w) in weekCache {
             weekCache[k] = (CalWeekResponse(ok: w.response.ok, weekStart: w.response.weekStart, days: w.response.days,
                                             meetings: apply(w.response.meetings)), w.at)
+        }
+        for (master, rows) in seriesInstances {
+            let kept = apply(rows)
+            if kept.isEmpty {
+                seriesInstances[master] = nil
+            } else {
+                seriesInstances[master] = kept
+            }
         }
         for (id, d) in details where match(d.event) {
             if let changed = change(d.event) {
@@ -396,6 +435,7 @@ extension CalendarWeekStore {
         var meetings: [Slot] = []
         var monthMeetings: [Slot] = []
         var weekCache: [Int64: [Slot]] = [:]
+        var seriesInstances: [String: [Slot]] = [:]
         /// Full prior detail per touched key (a whole value: the
         /// failing op must not drop a concurrently refetched body).
         var details: [String: CalendarEventDetail] = [:]
@@ -404,8 +444,13 @@ extension CalendarWeekStore {
 
     /// Capture every current copy of the row(s) with `id`.
     func snapshotEntity(id: String) -> EntitySnapshot {
+        snapshotEntity(matching: { $0.id == id })
+    }
+
+    /// Capture every current copy of the row(s) matching `match`
+    /// (one id, or a series master plus its occurrences).
+    func snapshotEntity(matching match: (MeetingItem) -> Bool) -> EntitySnapshot {
         var snap = EntitySnapshot(stateBefore: state)
-        let match: (MeetingItem) -> Bool = { $0.id == id }
         snap.meetings = meetings.enumerated().compactMap {
             match($0.element) ? EntitySnapshot.Slot(index: $0.offset, prior: $0.element) : nil
         }
@@ -417,6 +462,12 @@ extension CalendarWeekStore {
                 match($0.element) ? EntitySnapshot.Slot(index: $0.offset, prior: $0.element) : nil
             }
             if !slots.isEmpty { snap.weekCache[k] = slots }
+        }
+        for (master, rows) in seriesInstances {
+            let slots = rows.enumerated().compactMap {
+                match($0.element) ? EntitySnapshot.Slot(index: $0.offset, prior: $0.element) : nil
+            }
+            if !slots.isEmpty { snap.seriesInstances[master] = slots }
         }
         for (key, d) in details where match(d.event) {
             snap.details[key] = d
@@ -436,17 +487,27 @@ extension CalendarWeekStore {
         _ snap: EntitySnapshot, id: String,
         change: (MeetingItem) -> MeetingItem?
     ) -> MeetingsState {
+        restoreEntity(snap, change: change)
+    }
+
+    /// Match-based restore: slot identity comes from each saved prior,
+    /// so a series snapshot (master plus occurrences) restores per row.
+    @discardableResult
+    func restoreEntity(
+        _ snap: EntitySnapshot,
+        change: (MeetingItem) -> MeetingItem?
+    ) -> MeetingsState {
         func restoreArray(
             _ rows: [MeetingItem], _ saved: [EntitySnapshot.Slot]
         ) -> [MeetingItem] {
             var out = rows
             for s in saved {
                 if let expected = change(s.prior) {
-                    if let i = out.firstIndex(where: { $0.id == id }),
+                    if let i = out.firstIndex(where: { $0.id == s.prior.id }),
                        out[i] == expected {
                         out[i] = s.prior
                     }
-                } else if out.firstIndex(where: { $0.id == id }) == nil {
+                } else if out.firstIndex(where: { $0.id == s.prior.id }) == nil {
                     out.insert(s.prior, at: min(s.index, out.count))
                 }
             }
@@ -462,6 +523,14 @@ extension CalendarWeekStore {
                         days: w.response.days,
                         meetings: restoreArray(w.response.meetings, slots)),
                     at: w.at)
+            }
+        }
+        for (master, slots) in snap.seriesInstances {
+            let restored = restoreArray(seriesInstances[master] ?? [], slots)
+            if restored.isEmpty {
+                seriesInstances[master] = nil
+            } else {
+                seriesInstances[master] = restored
             }
         }
         for (key, prior) in snap.details {
@@ -550,8 +619,11 @@ extension CalendarWeekStore {
     // MARK: RSVP
 
     /// Accept / tentative / decline `row` (or its whole series). The
-    /// rows update at once; a decline removes them (Outlook drops
-    /// declined events from the calendar). A failure restores them.
+    /// rows update at once — the response, show-as, and the signed-in
+    /// attendee's own row, so Tracking and "Your response" agree; a
+    /// decline removes them (Outlook drops declined events from the
+    /// calendar). A failure rolls back only this entity's copies, in
+    /// this mailbox, leaving concurrent edits of other rows alone.
     public func respond(to row: MeetingItem, _ action: RSVPAction, series: Bool = false) {
         guard respondingID == nil, !row.isOrganizer else { return }
         guard overlayCalendarID(for: row.id) == nil else {
@@ -567,14 +639,24 @@ extension CalendarWeekStore {
         // snapshot must never be restored over B's rows, and A's error
         // must not surface under B.
         let account = accountID
-        let saved = (meetings, monthMeetings, weekCache, details, state)
-        mutateRows(match) { m in
+        let snap = snapshotEntity(matching: match)
+        let change: (MeetingItem) -> MeetingItem? = { m in
             guard action != .decline else { return nil }
             var m = m
             m.info?.myResponse = action.response
             m.info?.showAs = action == .tentativelyAccept ? "tentative" : "busy"
+            if var info = m.info {
+                info.attendees = info.attendees.map { a in
+                    guard a.isMe else { return a }
+                    return EventAttendee(name: a.name, email: a.email, type: a.type,
+                                         response: action.response, isMe: true)
+                }
+                m.info = info
+            }
             return m
         }
+        mutateRows(match, change)
+        let stateAfterMutation = state
         rsvpError = nil
         if localEdits { return }
         respondingID = row.id
@@ -583,13 +665,14 @@ extension CalendarWeekStore {
             do {
                 try await Task.blocking { try runner(target, action) }.value
             } catch {
-                respondingID = nil
-                // B10: stale failure — leave B's rows and error state
-                // alone. respondingID still clears: the op is over.
-                guard account == accountID else { return }
-                (meetings, monthMeetings, weekCache, details, state) = saved
+                // B10 stale failure: leave B's rows and error state
+                // alone; the in-flight marker still clears (the op is
+                // over). Same-mailbox failure rolls back only this
+                // entity's copies, never unrelated concurrent edits.
+                guard account == accountID else { respondingID = nil; return }
+                _ = restoreEntity(snap, change: change)
+                if state == stateAfterMutation { state = snap.stateBefore }
                 rsvpError = Self.message(for: error)
-                return
             }
             respondingID = nil
         }
@@ -696,6 +779,15 @@ extension CalendarWeekStore {
                             presenters: MeetingPresenters) async -> MeetingOptionsReader.Selection? {
         guard row.isOrganizer, overlayCalendarID(for: row.id) == nil,
               savingOptionsID == nil else { return nil }
+        // "Specific people" names no one: the middle-tier write carries
+        // only the presenter enum, and no UI collects presenter
+        // identities. Refuse a NEW choice of it rather than post a
+        // choice the server cannot honor as shown; echoing the server's
+        // own current value back alongside a lobby change is a no-op.
+        guard presenters != .specific || optionsSelections[row.id]?.presenters == .specific else {
+            optionsError = "“Specific people” needs presenter names this app doesn’t collect yet — pick another option"
+            return nil
+        }
         // B10 initiation binding: a switch mid-flight drops the
         // read-back and the error instead of applying them under B.
         let account = accountID
@@ -791,8 +883,11 @@ extension CalendarWeekStore {
     }
 
     /// Add a created row to the week/month shown and the week cache.
-    func insert(_ row: MeetingItem) {
-        guard let k = CalWeek.dayKey(of: row), let day = date(forKey: k) else { return }
+    /// False when the row has no placeable date (the caller keeps the
+    /// old visible-append so a created event is never silently lost).
+    @discardableResult
+    func insert(_ row: MeetingItem) -> Bool {
+        guard let k = CalWeek.dayKey(of: row), let day = date(forKey: k) else { return false }
         let wk = key(calendar.startOfDay(for: CalWeek.startOfWeek(containing: day, calendar: calendar)))
         if wk == key(weekStart) {
             meetings.append(row)
@@ -802,5 +897,6 @@ extension CalendarWeekStore {
             weekCache[wk] = (CalWeekResponse(ok: true, weekStart: wk, days: 7, meetings: w.response.meetings + [row]), w.at)
         }
         if monthLoaded, monthDayKeys.contains(k) { monthMeetings.append(row) }
+        return true
     }
 }

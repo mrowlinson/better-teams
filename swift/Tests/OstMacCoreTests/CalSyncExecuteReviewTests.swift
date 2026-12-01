@@ -49,8 +49,10 @@ final class CalSyncExecuteReviewTests: XCTestCase {
         var c = config()
         c.dryRun = false; c.liveWritesEnabled = true
         c.deletionPropagationEnabled = true
+        // g-gone is a verified mirror here: unknown ids are held, never
+        // planned (msg-s6c row 9).
         let plan = try CalSyncPlanner.planInbound(
-            delta: deltaPage(), knownGraphIDs: ["g1"], config: c,
+            delta: deltaPage(), knownGraphIDs: ["g1", "g-gone"], config: c,
             accountUPN: upn, now: now)
         XCTAssertTrue(plan.ekOps.contains { $0.isDelete })
         var off = c

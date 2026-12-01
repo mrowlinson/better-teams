@@ -195,7 +195,7 @@ struct CalendarDetailPane: View {
         let state = paneState(week, sel.view, m)
         if state != .meetings {
             CalendarStatePane(state: state, emptyTitle: sel.view == .month ? "No Meetings This Month" : "No Meetings This Week") {
-                if sel.view == .month { week.showMonth(containing: week.focusDay) } else { week.refresh() }
+                if sel.view == .month { week.retryMonth() } else { week.refresh() }
             }
         } else {
             let failure = CalendarPaneState.failure(week.state)

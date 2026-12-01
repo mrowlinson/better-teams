@@ -280,18 +280,26 @@ public enum MeetingOptionsReader {
     }
 
     /// The lobby + presenter choice read back after a load or save.
+    /// `unrecognized` names the rows the server sent but this app cannot
+    /// interpret (row present, value unknown) — distinct from a row the
+    /// server never sent (unsupported, absent from `rows`) and from a
+    /// loaded choice. A save touching an unrecognized side is refused
+    /// rather than guessed.
     public struct Selection: Sendable, Equatable {
         public var lobby: MeetingLobbyBypass?
         public var presenters: MeetingPresenters?
         public var lobbyRowName: String?
         public var presenterRowName: String?
+        public var unrecognized: [String]
 
         public init(lobby: MeetingLobbyBypass? = nil, presenters: MeetingPresenters? = nil,
-                    lobbyRowName: String? = nil, presenterRowName: String? = nil) {
+                    lobbyRowName: String? = nil, presenterRowName: String? = nil,
+                    unrecognized: [String] = []) {
             self.lobby = lobby
             self.presenters = presenters
             self.lobbyRowName = lobbyRowName
             self.presenterRowName = presenterRowName
+            self.unrecognized = unrecognized
         }
     }
 
@@ -367,9 +375,21 @@ public enum MeetingOptionsReader {
         guard !rows.isEmpty else {
             throw CoreCallError.failed("calendar: the server sent no meeting options")
         }
+        // Unknown but present: the server named a lobby/presenter row
+        // whose value this app does not speak. Record it so callers can
+        // tell "sent, not understood" from "never sent" (unsupported).
+        var unrecognized: [String] = []
+        let lobbyR = lobbyRow(in: rows), presenterR = presenterRow(in: rows)
+        if let r = lobbyR, MeetingLobbyBypass(rawValue: r.currentValue) == nil {
+            unrecognized.append(r.name)
+        }
+        if let r = presenterR, MeetingPresenters(rawValue: r.currentValue) == nil {
+            unrecognized.append(r.name)
+        }
         return Selection(lobby: lobby(of: rows), presenters: presenters(of: rows),
-                         lobbyRowName: lobbyRow(in: rows)?.name,
-                         presenterRowName: presenterRow(in: rows)?.name)
+                         lobbyRowName: lobbyR?.name,
+                         presenterRowName: presenterR?.name,
+                         unrecognized: unrecognized)
     }
 
     static func postRaw(slots: TokenSlots, now: UInt64, coords: MeetingCoordinates,

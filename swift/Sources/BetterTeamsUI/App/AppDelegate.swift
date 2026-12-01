@@ -176,7 +176,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         Task {
             await state.startup()
-            if wc.isShowingShell { wc.navigator.resyncSelection() }
+            if wc.isShowingShell {
+                // Cold-start deep links queued before the shell
+                // existed land now that auth and the window are ready.
+                Self.drainPendingDeepLinks(shell: wc)
+                wc.navigator.resyncSelection()
+            }
             if options.demo, wc.isShowingShell, let route, let name = route.query["sheet"], let s = route.section {
                 // Evidence: `<route>?sheet=<name>` opens a section sheet once
                 // startup has loaded demo content. Sheet bodies resolve
@@ -237,12 +242,41 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         for url in urls { Self.openDeepLink(url, shell: shell) }
     }
 
+    /// Cold-launch deep links (msg-s2d M17): `application(_:open:)`
+    /// can arrive before the shell exists. Valid links wait here
+    /// (bounded) until auth and the correct window are ready; anything
+    /// else is ignored as before.
+    static var pendingDeepLinks: [URL] = []
+    private static let maxPendingDeepLinks = 10
+
     static func openDeepLink(_ url: URL, shell: ShellWindowController?) {
+        guard let shell else {
+            if deepLinkRoute(url) != nil || deepLinkWrappedURL(url) != nil {
+                pendingDeepLinks.append(url)
+                if pendingDeepLinks.count > maxPendingDeepLinks {
+                    pendingDeepLinks.removeFirst(pendingDeepLinks.count - maxPendingDeepLinks)
+                }
+            }
+            return
+        }
+        drainPendingDeepLinks(shell: shell)
+        applyDeepLink(url, shell: shell)
+    }
+
+    /// Apply every queued cold-launch link, oldest first, then clear.
+    /// Only for a ready window (auth done, shell showing) — callers
+    /// check `isShowingShell` first.
+    static func drainPendingDeepLinks(shell: ShellWindowController) {
+        let queued = pendingDeepLinks
+        pendingDeepLinks = []
+        for url in queued { applyDeepLink(url, shell: shell) }
+    }
+
+    private static func applyDeepLink(_ url: URL, shell: ShellWindowController) {
         if let route = deepLinkRoute(url) {
-            guard let shell else { return }
             NSApp.activate()
             shell.window?.makeKeyAndOrderFront(nil)
-            shell.navigator.apply(route)
+            shell.navigator.apply(route.strippingEvidenceModifiers())
         } else if let wrapped = deepLinkWrappedURL(url) {
             TeamsLinkRouter.open(wrapped)
         }
@@ -258,11 +292,25 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     /// The link wrapped in `betterteams://open?url=` (test seam, pure).
+    /// Nil unless the wrapper is exact (host `open`, empty path) and
+    /// the inner URL carries a scheme the router can place (msg-s2d
+    /// M17): Microsoft links (native/refused) plus the system-handoff
+    /// schemes. Anything else under the scheme is ignored.
+    static let deepLinkInnerSchemes: Set<String> = [
+        "https", "http", "msteams", "msteams-beta", "file", "mailto", "tel",
+    ]
+
     static func deepLinkWrappedURL(_ url: URL) -> URL? {
         guard url.scheme?.lowercased() == "betterteams",
+              url.host?.lowercased() == "open",
+              url.path.isEmpty || url.path == "/",
               let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems,
               let inner = items.first(where: { $0.name == "url" })?.value,
-              let wrapped = URL(string: inner), wrapped.scheme != nil else { return nil }
+              let wrapped = URL(string: inner),
+              let scheme = wrapped.scheme?.lowercased(),
+              Self.deepLinkInnerSchemes.contains(scheme),
+              scheme != "https" && scheme != "http" || wrapped.host != nil
+        else { return nil }
         return wrapped
     }
 

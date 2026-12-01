@@ -226,8 +226,16 @@ public final class AccountWindowRegistry: ObservableObject {
     /// windows are never evicted, and graphs holding an undo-delete
     /// draft are exempt (unsent user content outranks the cap).
     private var closedOrder: [String] = []
+
     /// F4: most cached graphs (open + closed).
     public static let maxCachedGraphs = 10
+
+    /// Reopen reconcile (msg-s2d M15): the App sets this. Runs when a
+    /// CACHED graph reopens — ingest serves open windows only, so a
+    /// closed window's list/conversation missed everything that
+    /// arrived meanwhile. Not run on first open (the window's own load
+    /// fills a fresh graph).
+    public var onReopen: ((AccountWindowGraph) -> Void)?
 
     public init() {}
 
@@ -246,11 +254,13 @@ public final class AccountWindowRegistry: ObservableObject {
     ) -> Bool {
         let id = Self.canonical(accountID)
         guard !id.isEmpty else { return false }
+        let reopened = graphs[id] != nil
         if graphs[id] == nil { graphs[id] = make() }
         closedOrder.removeAll { $0 == id }
         guard !openIDs.contains(id) else { return false }
         openIDs.insert(id)
         evictIfNeeded()
+        if reopened, let g = graphs[id] { onReopen?(g) }
         return true
     }
 

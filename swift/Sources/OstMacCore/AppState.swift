@@ -405,6 +405,14 @@ public final class AppState: ObservableObject {
             try profileGate.setActive(id) { try RustCore.profileSet($0) }
         })
         profileGate.seed(accounts.activeID ?? AccountProfile.defaultID)
+        // msg-s2d M15: a reopened cached graph missed every event that
+        // arrived while its window was closed (ingest serves open
+        // windows only) — re-read the list quietly and re-poll the open
+        // conversation instead of showing stale rows.
+        accountWindows.onReopen = { graph in
+            Task { @MainActor in await graph.chats.loadQuietly() }
+            graph.conv.refresh(quiet: true)
+        }
         // The verified-restore account for every per-account namespace
         // below. Default keeps each legacy key (migration-safe).
         let initialAccount = accounts.activeID ?? AccountProfile.defaultID
@@ -4196,6 +4204,17 @@ public final class AppState: ObservableObject {
     /// overlap a slow pass and double-claim).
     private var firingScheduled = false
 
+    /// Delivery batch for one live sweep (msg-s2d M16): the pinned
+    /// owner plus the claimed-due items, or nil when there is nothing
+    /// to do. A nil batch spawns no delivery work (no Task, no claims
+    /// held) — an idle queue costs the sweep nothing.
+    func dueDeliveryBatch(now: Date = Date()) -> (owner: String, items: [ScheduledItem])? {
+        guard signedIn == true, let account = accounts.activeID else { return nil }
+        let due = scheduled.claimForDelivery(now: now, accountID: account)
+        guard !due.isEmpty else { return nil }
+        return (account, due)
+    }
+
     private func fireScheduled(now: Date = Date()) {
         if isDemo {
             let open = openChatID
@@ -4206,14 +4225,13 @@ public final class AppState: ObservableObject {
             }
             return
         }
-        guard signedIn == true, let account = accounts.activeID,
-              !firingScheduled else { return }
+        guard !firingScheduled, let batch = dueDeliveryBatch(now: now) else { return }
         firingScheduled = true
         // B05: pin the fire-time owner for the whole batch. Each item
         // carries its own immutable owner + client id; per-item work
         // re-verifies it instead of re-reading the live active id.
-        let fireOwner = account
-        let due = scheduled.claimForDelivery(now: now, accountID: account)
+        let fireOwner = batch.owner
+        let due = batch.items
         Task { @MainActor [weak self] in
             defer { self?.firingScheduled = false }
             guard let self else { return }

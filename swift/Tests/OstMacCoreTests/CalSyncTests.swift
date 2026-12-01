@@ -186,8 +186,10 @@ final class CalSyncTests: XCTestCase {
 
     func testDeletesFlowWithFlag() throws {
         let c = config { $0.deletionPropagationEnabled = true }
+        // g-gone is a verified mirror here: unknown ids are held, never
+        // planned (msg-s6c row 9).
         let plan = try CalSyncPlanner.planInbound(
-            delta: deltaPage(), knownGraphIDs: ["g1"], config: c,
+            delta: deltaPage(), knownGraphIDs: ["g1", "g-gone"], config: c,
             accountUPN: upn, now: now)
         XCTAssertEqual(plan.heldDeletes.count, 0)
         XCTAssertTrue(plan.ekOps.contains { $0 == .delete(graphID: "g-gone") })

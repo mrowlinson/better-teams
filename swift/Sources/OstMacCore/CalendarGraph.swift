@@ -347,10 +347,16 @@ public struct CalendarGraph: Sendable {
                     json: ["comment": comment, "sendResponse": sendResponse])
     }
 
-    /// PATCH an event; returns the updated row (localized).
+    /// PATCH an event; returns the updated row (localized). Decodes with
+    /// the same self/alias context as the list/detail reads, so the
+    /// read-back keeps `isMe` and the user's own response instead of
+    /// clearing them.
     public func update(id: String, patch: CalendarEventPatch) throws -> MeetingItem {
         let data = try request("PATCH", "/me/events/\(Self.encode(id))", json: patch.body)
-        return try CalendarEvents.single(data, tz: timeZone()).row
+        return try CalendarEvents.single(
+            data, tz: timeZone(),
+            me: lookupSelf ? try? selfAddress() : nil,
+            meAliases: lookupSelf ? (try? selfAddresses()) ?? [] : []).row
     }
 
     /// Create an event in the signed-in user's calendar. `attendees`

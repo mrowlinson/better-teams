@@ -134,9 +134,11 @@ public enum AccountProfile {
     }
 
     /// Fresh profile id for add-account (stable afterwards; the token
-    /// file + cache namespaces key off it permanently).
+    /// file + cache namespaces key off it permanently). Full UUID
+    /// entropy (msg-s2d M15): eight hex digits collide across stored
+    /// and pending ids and `beginAdd` then reused the colliding VM.
     public static func freshID() -> String {
-        "acct-" + UUID().uuidString.prefix(8).lowercased()
+        "acct-" + UUID().uuidString.lowercased()
     }
 }
 
@@ -266,10 +268,22 @@ public final class AccountStore: ObservableObject {
     }
 
     /// Fresh profile id for an add-account flow (VM created
-    /// immediately so the sign-in UI binds to it).
+    /// immediately so the sign-in UI binds to it). The id is unused by
+    /// every stored account and pending VM (msg-s2d M15): a colliding
+    /// fresh id is re-rolled instead of reusing that VM.
     @discardableResult
     public func beginAdd() -> AuthViewModel {
-        vm(for: AccountProfile.freshID())
+        vm(for: nextAddID())
+    }
+
+    /// An unused profile id for an add flow. `make` is the id source
+    /// (a stubbed sequence proves the skip-taken loop in tests).
+    func nextAddID(make: () -> String = AccountProfile.freshID) -> String {
+        var id = make()
+        while accounts.contains(where: { $0.id == id }) || vms[id] != nil {
+            id = make()
+        }
+        return id
     }
 
     /// Drop an add-account VM that never signed in (sheet cancelled or

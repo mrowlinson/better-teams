@@ -92,7 +92,9 @@ final class WebAuthSheet: NSViewController, WKNavigationDelegate {
 
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
                  decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void) {
-        if let url = action.request.url?.absoluteString, isBrowserRedirect(url, redirectURI: redirectURI) {
+        let isMainFrame = action.targetFrame?.isMainFrame ?? true
+        if let url = action.request.url?.absoluteString,
+           shouldInterceptAuthRedirect(url: url, redirectURI: redirectURI, isMainFrame: isMainFrame) {
             decisionHandler(.cancel)
             finish(url)
             return
