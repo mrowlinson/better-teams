@@ -305,12 +305,15 @@ final class AuthTests: XCTestCase {
         // A live core session behind the VM's code state must die with the
         // UI flow, or it could complete late after the user walked away.
         let now: UInt64 = 1_700_000_000
-        let session = DeviceAuth.Sessions.insert(
+        guard let session = DeviceAuth.Sessions.insert(
             DeviceAuth.Pending(
                 deviceCode: "dc-cancel-1", tokenURL: AuthEndpoints.tokenURL,
                 clientID: AuthEndpoints.clientID, createdAt: now,
                 expiresIn: 900, interval: 5, profile: "cancel-vm"),
             now: now)
+        else {
+            return XCTFail("expected insert, got superseded")
+        }
         let d = DeviceStart(
             ok: true, session: session,
             verification_uri: "https://example.com/device",

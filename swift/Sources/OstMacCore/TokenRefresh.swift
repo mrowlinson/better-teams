@@ -57,6 +57,11 @@ public enum TokenRefreshError: Error, Sendable, Equatable {
     case network(String)
     case tokenRejected(String)
     case persist(String)
+    /// The credential generation moved during the grants (logout cleared the
+    /// refresh token, or a newer login/refresh rotated it). Saving this
+    /// stale transaction would resurrect the logout or clobber the newer
+    /// login, so the refresh aborts without writing (P2-B04).
+    case superseded(String)
 }
 
 /// URLSession-backed fetcher for production use. Own ephemeral session
@@ -159,7 +164,19 @@ public enum TokenRefresh {
             }
         }
 
-        // 4. Write-through is part of success (STAY-36 ride the TOML).
+        // 4. Compare-and-commit on the credential generation (P2-B04): the
+        // refresh token we consumed must still be the stored one. A logout
+        // cleared it, or a newer login/refresh rotated it — saving this stale
+        // transaction would resurrect the logout or clobber the newer login.
+        // A superseded refresh never writes, never clears, and never reports
+        // success.
+        let current = store.load(profile: name)
+        guard current.refreshToken == rt else {
+            throw TokenRefreshError.superseded(
+                "refresh superseded by logout or newer login"
+            )
+        }
+        // Write-through is part of success (STAY-36 ride the TOML).
         do {
             try store.save(slots, profile: name)
         } catch {

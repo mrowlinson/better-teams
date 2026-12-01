@@ -65,15 +65,31 @@ public enum DeviceAuth {
             now >= p.createdAt && now - p.createdAt > p.expiresIn
         }
 
-        static func insert(_ p: Pending, now: UInt64) -> String {
+        /// Register a pending session. A new start supersedes other pending
+        /// sessions for the same profile: only the newest login may persist
+        /// tokens (P2-B04). When `expectedEpoch` is given (device-start's
+        /// pre-network generation), a moved generation — logout or newer
+        /// login during the start request — refuses the insert (nil) instead
+        /// of planting a live session under the new epoch.
+        static func insert(
+            _ p: Pending, now: UInt64, expectedEpoch: UInt64? = nil
+        ) -> String? {
             lock.lock(); defer { lock.unlock() }
+            let target = TomlConfig.normalize(p.profile)
+            if let expected = expectedEpoch,
+               (epoch[target] ?? 0) != expected
+            {
+                return nil
+            }
+            map = map.filter { $0.value.profile != target }
+            inFlight = inFlight.filter { map[$0] != nil }
             let id = "dc-\(now)-\(counter)"
             counter += 1
             map[id] = Pending(
                 deviceCode: p.deviceCode, tokenURL: p.tokenURL,
                 clientID: p.clientID, createdAt: p.createdAt,
                 expiresIn: p.expiresIn, interval: p.interval,
-                profile: p.profile, epoch: epoch[p.profile] ?? 0
+                profile: target, epoch: epoch[target] ?? 0
             )
             return id
         }
@@ -94,6 +110,39 @@ public enum DeviceAuth {
                   cur.epoch == p.epoch
             else { return nil }
             return cur
+        }
+
+        /// Compare-and-commit under the logout owner (P2-B04): re-validate
+        /// the session AND run the write while holding the sessions lock, so
+        /// a logout cannot interleave between validation and persistence.
+        /// The commit closure must be synchronous and must not re-enter
+        /// `Sessions` (the store layer never does). Returns false when
+        /// superseded — the caller must then write/clear/report nothing.
+        static func commitIfCurrent(
+            _ id: String, against p: Pending, commit: () throws -> Void
+        ) throws -> Bool {
+            lock.lock(); defer { lock.unlock() }
+            guard let cur = map[id],
+                  cur.deviceCode == p.deviceCode,
+                  cur.epoch == p.epoch
+            else { return false }
+            try commit()
+            return true
+        }
+
+        /// Logout owner (P2-B03/P2-B04): drop the profile's pending sessions,
+        /// bump its generation, and clear its token store — all under the
+        /// sessions lock, so an in-flight commit cannot land between the
+        /// drop and the clear. A store-clear failure throws: sign-out reports
+        /// failure, never a clean logout with credentials still on disk.
+        static func logout(profile: String, store: any TokenStore) throws {
+            let target = TomlConfig.normalize(profile)
+            lock.lock(); defer { lock.unlock() }
+            map = map.filter { $0.value.profile != target }
+            inFlight = inFlight.filter { map[$0] != nil }
+            let (next, overflow) = (epoch[target] ?? 0).addingReportingOverflow(1)
+            epoch[target] = overflow ? UInt64.max : next
+            try store.clear(profile: target)
         }
 
         /// Single-flight: nil while another poll for this session awaits
@@ -218,6 +267,11 @@ public enum DeviceAuth {
         now: @Sendable @escaping () -> UInt64 = { TokenStatus.nowSecs() }
     ) async throws -> DeviceStart {
         let target = TomlConfig.normalize(profile)
+        // Bind this start to the pre-network generation: a logout (or a
+        // newer login) during the device-code request must not plant a live
+        // session under the new epoch (P2-B04). Generation owner: the
+        // sessions epoch (shared with the P2-B05 read-isolation keys).
+        let gen = Sessions.epoch(for: target)
         Sessions.prune(now: now())
         guard let url = URL(string: AuthEndpoints.deviceCodeURL) else {
             throw CoreCallError.failed("device_start: bad devicecode URL")
@@ -269,7 +323,7 @@ public enum DeviceAuth {
         let expiresIn = u64(obj["expires_in"]) ?? 900
         let interval = clampedInterval(u64(obj["interval"]) ?? 5)
         let started = now()
-        let id = Sessions.insert(
+        guard let id = Sessions.insert(
             Pending(
                 deviceCode: deviceCode,
                 tokenURL: AuthEndpoints.tokenURL,
@@ -279,8 +333,12 @@ public enum DeviceAuth {
                 interval: interval,
                 profile: target
             ),
-            now: started
-        )
+            now: started, expectedEpoch: gen
+        ) else {
+            throw CoreCallError.failed(
+                "no_session: superseded by logout or newer login"
+            )
+        }
         return DeviceStart(
             ok: true,
             session: id,
@@ -449,15 +507,37 @@ public enum DeviceAuth {
         if let rt = body["refresh_token"] as? String, !rt.isEmpty {
             slots.refreshToken = rt
         }
+        // Compare-and-commit under the logout owner: the session is
+        // re-validated AND the tokens are written while holding the sessions
+        // lock, so a logout cannot slip between validation and save (P2-B04).
+        // A superseded commit writes nothing and reports nothing complete.
+        let committed: Bool
         do {
-            try store.save(slots, profile: p.profile)
+            committed = try Sessions.commitIfCurrent(session, against: p) {
+                try store.save(slots, profile: p.profile)
+            }
         } catch {
             throw CoreCallError.failed("token_save: \(error)")
         }
-        // Best-effort derived tokens (each warns, never fails login).
+        guard committed else {
+            Sessions.remove(session)
+            throw CoreCallError.failed(
+                "no_session: superseded by logout or newer login"
+            )
+        }
+        // Best-effort derived tokens (each warns, never fails login). The
+        // refresh aborts without writing when it no longer owns the current
+        // credential generation (P2-B04).
         _ = try? await TokenRefresh.refresh(
             profile: p.profile, store: store, fetcher: fetcher, now: now
         )
+        // A logout/login during the fan-out removed this session: a stale
+        // completion must not clear the new owner's caches (P2-B04).
+        guard Sessions.get(session) != nil else {
+            throw CoreCallError.failed(
+                "no_session: superseded by logout or newer login"
+            )
+        }
         Sessions.remove(session)
         CoreReads.whoamiCacheClear(profile: p.profile)
         CoreReads.teamsCacheClear()

@@ -69,21 +69,43 @@ public enum RustCore {
         }
     }
 
+    /// Swift half of the account-qualified sign-out transaction (P2-B03):
+    /// drop the profile's Swift token blob (+TOML mirror + logout tombstone),
+    /// pending device sessions, and read caches. Runs under the sessions
+    /// lock (the logout owner), so an in-flight login commit cannot land
+    /// between the session drop and the store clear. The logout marker fails
+    /// closed: a store-clear failure throws, so sign-out never reports clean
+    /// with credentials still on disk. Call AFTER the FFI core clear, with
+    /// the profile captured BEFORE the FFI.
+    static func clearSignOutState(profile: String, store: any TokenStore) throws {
+        let outgoing = TomlConfig.normalize(profile)
+        try DeviceAuth.Sessions.logout(profile: outgoing, store: store)
+        CoreReads.whoamiCacheClear(profile: outgoing)
+        CoreReads.teamsCacheClear()
+    }
+
     /// Sign one account profile out (clears its tokens, deletes a
     /// non-default profile file; other profiles untouched).
     public static func signOut(profile: String) throws -> SignOutResponse {
-        // Swift whoami slot follows the Rust clear (success or fail: the
-        // FFI always ran the core clear first).
-        defer {
-            CoreReads.whoamiCacheClear(profile: profile)
-            CoreReads.teamsCacheClear()
-            // B18: pending device sessions lived in Rust (`retain` in
-            // `sign_out_json_for`); they live in Swift now. B19 must
-            // preserve this line when sign-out itself moves.
-            DeviceAuth.Sessions.drop(profile: profile)
-        }
-        return try profile.withCString { ptr in
-            try call(ostmac_sign_out_for(ptr), as: SignOutResponse.self)
+        // Capture the outgoing profile BEFORE the FFI: the active profile
+        // may move under us, and the Swift clear must target the account that
+        // was actually signed out (P2-B03).
+        let outgoing = TomlConfig.normalize(profile)
+        do {
+            let resp = try outgoing.withCString { ptr in
+                try call(ostmac_sign_out_for(ptr), as: SignOutResponse.self)
+            }
+            try clearSignOutState(
+                profile: outgoing, store: DeviceAuth.productionStore()
+            )
+            return resp
+        } catch {
+            // The FFI always ran the core clear first: still retire Swift-side
+            // credentials best-effort, then report the original failure.
+            if let store = try? DeviceAuth.productionStore() {
+                try? clearSignOutState(profile: outgoing, store: store)
+            }
+            throw error
         }
     }
 
@@ -109,12 +131,25 @@ public enum RustCore {
     }
 
     public static func signOut() throws -> SignOutResponse {
-        defer {
-            CoreReads.whoamiCacheClear(profile: CoreLocal.activeProfileID())
-            CoreReads.teamsCacheClear()
-            DeviceAuth.Sessions.drop(profile: CoreLocal.activeProfileID())
+        // Capture the outgoing profile BEFORE the FFI (P2-B03): the active
+        // profile may move under us, and the Swift-side clear must target the
+        // account that was actually signed out — not whoever is active when a
+        // deferred read runs.
+        let outgoing = CoreLocal.activeProfileID()
+        do {
+            let resp = try call(ostmac_sign_out(), as: SignOutResponse.self)
+            try clearSignOutState(
+                profile: outgoing, store: DeviceAuth.productionStore()
+            )
+            return resp
+        } catch {
+            // The FFI always ran the core clear first: still retire Swift-side
+            // credentials best-effort, then report the original failure.
+            if let store = try? DeviceAuth.productionStore() {
+                try? clearSignOutState(profile: outgoing, store: store)
+            }
+            throw error
         }
-        return try call(ostmac_sign_out(), as: SignOutResponse.self)
     }
 
     /// Browser-capture start (auth-code + PKCE, no network): returns the

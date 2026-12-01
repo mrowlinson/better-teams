@@ -126,12 +126,15 @@ final class MsgS2cAuthTests: XCTestCase {
     // pending session of the old profile.
     func testRepointDropsDeviceSession() async {
         let now: UInt64 = 1_700_000_001
-        let session = DeviceAuth.Sessions.insert(
+        guard let session = DeviceAuth.Sessions.insert(
             DeviceAuth.Pending(
                 deviceCode: "dc-s2c-repoint", tokenURL: AuthEndpoints.tokenURL,
                 clientID: AuthEndpoints.clientID, createdAt: now,
                 expiresIn: 900, interval: 5, profile: "s2c-repoint"),
             now: now)
+        else {
+            return XCTFail("expected insert, got superseded")
+        }
         let vm = AuthViewModel(start: { s2cDeviceStart(session: session) })
         await vm.signIn()
         guard case .code = vm.state else {
@@ -150,12 +153,15 @@ final class MsgS2cAuthTests: XCTestCase {
     func testLateStartDisposesSession() async {
         let gate = S2CGate()
         let now: UInt64 = 1_700_000_002
-        let session = DeviceAuth.Sessions.insert(
+        guard let session = DeviceAuth.Sessions.insert(
             DeviceAuth.Pending(
                 deviceCode: "dc-s2c-late", tokenURL: AuthEndpoints.tokenURL,
                 clientID: AuthEndpoints.clientID, createdAt: now,
                 expiresIn: 900, interval: 5, profile: "s2c-late"),
             now: now)
+        else {
+            return XCTFail("expected insert, got superseded")
+        }
         let vm = AuthViewModel(start: {
             gate.markEntered()
             gate.wait()
