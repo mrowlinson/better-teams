@@ -458,6 +458,13 @@ public final class AppState: ObservableObject {
         conv.coreRunner = GateAccountRunner(gate: profileGate) {
             try RustCore.profileSet($0)
         }
+        // msg-p04 P2-B07: Shared-tab uploads and attachment lookups run
+        // inside the gate under their initiation-time account, like
+        // conversation sends — a switch mid-upload cannot move the bytes
+        // onto the incoming profile (fail closed when desynchronized).
+        shared.coreRunner = GateAccountRunner(gate: profileGate) {
+            try RustCore.profileSet($0)
+        }
         conv.accountID = accounts.activeID ?? AccountProfile.defaultID
         if !demo {
             // D2: bind the scheduled outbox + Shared tab to the
@@ -913,11 +920,15 @@ public final class AppState: ObservableObject {
             let ringer = CallRinger()
             ringer.mutedCheck = { SystemAudioMute.isOutputMuted() }
             call.ringer = ringer
-            call.onIncomingRing = { info in
+            // The ring banner carries the owning account so Accept/Decline
+            // verify the profile hasn't changed underneath (msg-s4a).
+            call.activeAccountID = { [weak self] in self?.accounts.activeID }
+            call.onIncomingRing = { [weak self] info in
                 let peer = info.displayPeer
                 Notifier.shared.postCall(
                     title: peer.isEmpty ? "Unknown caller" : peer,
-                    body: "Incoming call", callID: info.id)
+                    body: "Incoming call", callID: info.id,
+                    accountID: self?.accounts.activeID)
             }
             call.onRingEnded = { id in
                 Notifier.shared.withdrawCall(callID: id)
@@ -956,9 +967,10 @@ public final class AppState: ObservableObject {
             forName: .omNotifAcceptCall, object: nil, queue: nil
         ) { [weak self] note in
             let id = note.userInfo?["callID"] as? String ?? ""
+            let acct = note.userInfo?["accountID"] as? String
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                if !self.call.acceptCall(expectedID: id) {
+                if !self.call.acceptCall(expectedID: id, expectedAccountID: acct) {
                     Notifier.shared.postSystem(
                         title: "OstMac: call action ignored",
                         body: "That call already ended.")
@@ -969,9 +981,10 @@ public final class AppState: ObservableObject {
             forName: .omNotifAcceptCallVideo, object: nil, queue: nil
         ) { [weak self] note in
             let id = note.userInfo?["callID"] as? String ?? ""
+            let acct = note.userInfo?["accountID"] as? String
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                if !self.call.acceptCallVideo(expectedID: id) {
+                if !self.call.acceptCallVideo(expectedID: id, expectedAccountID: acct) {
                     Notifier.shared.postSystem(
                         title: "OstMac: call action ignored",
                         body: "That call already ended.")
@@ -982,9 +995,10 @@ public final class AppState: ObservableObject {
             forName: .omNotifDeclineCall, object: nil, queue: nil
         ) { [weak self] note in
             let id = note.userInfo?["callID"] as? String ?? ""
+            let acct = note.userInfo?["accountID"] as? String
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                if !self.call.declineCall(expectedID: id) {
+                if !self.call.declineCall(expectedID: id, expectedAccountID: acct) {
                     Notifier.shared.postSystem(
                         title: "OstMac: call action ignored",
                         body: "That call already ended.")
@@ -3789,27 +3803,27 @@ public final class AppState: ObservableObject {
         // fires if install order ever flips Notifier's own delegate
         // back on). The banner's call id rides in; stale ones are
         // rejected loud, never acted on the current slot.
-        Notifier.shared.onAcceptCall = { [weak self] callID in
+        Notifier.shared.onAcceptCall = { [weak self] callID, accountID in
             await MainActor.run { [weak self] in
-                if self?.call.acceptCall(expectedID: callID) == false {
+                if self?.call.acceptCall(expectedID: callID, expectedAccountID: accountID) == false {
                     Notifier.shared.postSystem(
                         title: "OstMac: call action ignored",
                         body: "That call already ended.")
                 }
             }
         }
-        Notifier.shared.onAcceptCallVideo = { [weak self] callID in
+        Notifier.shared.onAcceptCallVideo = { [weak self] callID, accountID in
             await MainActor.run { [weak self] in
-                if self?.call.acceptCallVideo(expectedID: callID) == false {
+                if self?.call.acceptCallVideo(expectedID: callID, expectedAccountID: accountID) == false {
                     Notifier.shared.postSystem(
                         title: "OstMac: call action ignored",
                         body: "That call already ended.")
                 }
             }
         }
-        Notifier.shared.onDeclineCall = { [weak self] callID in
+        Notifier.shared.onDeclineCall = { [weak self] callID, accountID in
             await MainActor.run { [weak self] in
-                if self?.call.declineCall(expectedID: callID) == false {
+                if self?.call.declineCall(expectedID: callID, expectedAccountID: accountID) == false {
                     Notifier.shared.postSystem(
                         title: "OstMac: call action ignored",
                         body: "That call already ended.")

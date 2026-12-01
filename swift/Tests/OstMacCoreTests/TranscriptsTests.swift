@@ -469,9 +469,9 @@ final class TranscriptsTests: XCTestCase {
         XCTAssertEqual(turns.count, 4)
     }
 
-    func testDestPaths() {
+    func testDestPaths() throws {
         let item = TranscriptItem(id: "t/1", name: "a.vtt")
-        let turns = TranscriptsViewModel.turnsDest(for: item)
+        let turns = try TranscriptsViewModel.turnsDest(for: item)
         XCTAssertTrue(turns.hasPrefix(FileManager.default.temporaryDirectory.path))
         XCTAssertTrue(turns.hasSuffix("t_1-a.vtt")) // id sanitized
         let save = TranscriptsViewModel.downloadsDest(for: item)

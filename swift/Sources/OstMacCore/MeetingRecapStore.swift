@@ -327,17 +327,19 @@ public final class MeetingRecapViewModel: ObservableObject {
                     if let t = fallback, let drive = t.drive_id, !drive.isEmpty {
                         // D13: private unique temp file, removed after
                         // the read (only when this stack created it).
-                        let dest = SaveDestinations.privateTempFile(
+                        // P2-B08: when the private allocation fails the
+                        // operation fails — never a fixed shared name.
+                        guard let dest = SaveDestinations.privateTempFile(
                             label: "om-recap-transcript",
                             leaf: "recap-\(t.id).vtt")?.path
-                            ?? FileManager.default.temporaryDirectory
-                            .appendingPathComponent("om-recap-fallback.vtt").path
+                        else {
+                            throw CoreCallError.failed("Couldn't allocate a private transcript destination.")
+                        }
                         let path = try download(drive, t.id, dest)
                         let fileURL = URL(fileURLWithPath: path)
                         defer {
-                            if SaveDestinations.isOwnedTempFile(fileURL, label: "om-recap-transcript") {
-                                SaveDestinations.removeTempFile(fileURL)
-                            }
+                            SaveDestinations.removeOwnedTempFile(
+                                fileURL, label: "om-recap-transcript")
                         }
                         let data = try Data(contentsOf: fileURL)
                         return try TeamsTranscriptJSON.parseStrict(data)

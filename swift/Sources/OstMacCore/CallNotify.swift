@@ -41,8 +41,15 @@ public enum OmCallInfo {
         "call-\(callID)"
     }
 
-    public static func userInfo(callID: String) -> [String: String] {
-        [callIDKey: callID]
+    /// The owning account rides the shared reply account key (nil =
+    /// active account, back-compat) so Accept/Decline verify the call
+    /// still belongs to the current profile at execution (msg-s4a).
+    public static func userInfo(callID: String, accountID: String? = nil) -> [String: String] {
+        var info = [callIDKey: callID]
+        if let accountID, !accountID.isEmpty {
+            info[OmReplyInfo.accountIDKey] = accountID
+        }
+        return info
     }
 
     /// gap-g4: sole builder for the call banner content
@@ -52,7 +59,7 @@ public enum OmCallInfo {
     /// the banner by OS policy (no app-side quiet check, no bypass).
     /// Pure — fully unit-testable without UNCenter.
     public static func makeContent(
-        title: String, body: String, callID: String
+        title: String, body: String, callID: String, accountID: String? = nil
     ) -> UNMutableNotificationContent {
         let content = UNMutableNotificationContent()
         content.title = title
@@ -60,7 +67,7 @@ public enum OmCallInfo {
         content.sound = nil
         content.interruptionLevel = .active
         content.categoryIdentifier = categoryID
-        content.userInfo = userInfo(callID: callID)
+        content.userInfo = userInfo(callID: callID, accountID: accountID)
         content.threadIdentifier = callID
         return content
     }

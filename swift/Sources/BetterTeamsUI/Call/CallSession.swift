@@ -118,9 +118,14 @@ public final class CallSession {
     /// key-up follows) talks for at most `pushToTalkCap` seconds.
     public private(set) var pushToTalkHeld = false
     private var pushToTalkWasMuted = false
+    /// The slot id the hold opened on (nil = no slot yet). The restore on
+    /// release binds to this call only (msg-s4a).
+    private var pushToTalkCallID: String?
     private var pushToTalkGen = 0
     static let pushToTalkCap = 5.0
     @ObservationIgnored private var pushToTalkMonitor: Any?
+    @ObservationIgnored private var pushToTalkObservers: [NSObjectProtocol] = []
+    @ObservationIgnored private var pushToTalkSubs = Set<AnyCancellable>()
 
     /// The ⌥Space press (or a menu click): open the mic for the hold.
     public func talkBurst() {
@@ -145,33 +150,75 @@ public final class CallSession {
             installPushToTalkMonitor()
             pushToTalkHeld = true
             pushToTalkWasMuted = muted
+            pushToTalkCallID = store?.call?.id
             if muted { store?.setMuted(false) }
         } else if pushToTalkHeld {
             releasePushToTalk()
         }
     }
 
+    /// End the hold, restoring the pre-hold mute. Bound to the opening
+    /// call (msg-s4a): a handoff or end drops the restore, since the core
+    /// already reset mute and restoring would mute the next call. A hold
+    /// opened with no slot restores the standing idle preference instead.
     private func releasePushToTalk() {
         pushToTalkHeld = false
         pushToTalkGen += 1
-        if pushToTalkWasMuted { store?.setMuted(true) }
+        let heldID = pushToTalkCallID
+        pushToTalkCallID = nil
+        // Observers live only while held: no lingering global monitor.
+        removePushToTalkMonitor()
+        guard pushToTalkWasMuted else { return }
+        pushToTalkWasMuted = false
+        if let heldID,
+           store?.call?.id != heldID || store?.call?.isActive != true
+        {
+            return // our call is gone; its per-call mute died with it
+        }
+        store?.setMuted(true)
     }
 
     /// ⌥Space key-up ends the hold (the key-down comes through the menu
-    /// key equivalent; repeats extend the cap through `talkBurst`).
+    /// key equivalent; repeats extend the cap through `talkBurst`). Any
+    /// release condition ends it (msg-s4a): space key-up regardless of
+    /// remaining modifiers (releasing Option first must not strand the
+    /// mic open), Option release, app deactivation, or disabling the
+    /// setting mid-hold. Call end releases through tearDown; the cap is a
+    /// backstop, never the normal release.
     private func installPushToTalkMonitor() {
         guard pushToTalkMonitor == nil else { return }
-        pushToTalkMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyUp]) { [weak self] event in
-            guard let self, self.pushToTalkHeld, event.keyCode == 49,
-                  event.modifierFlags.contains(.option) else { return event }
+        pushToTalkMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyUp, .flagsChanged]) { [weak self] event in
+            guard let self, self.pushToTalkHeld else { return event }
+            if event.type == .keyUp {
+                guard event.keyCode == 49 else { return event }
+            } else if event.modifierFlags.contains(.option) {
+                return event // Option still down: not our release
+            }
             self.setPushToTalkHeld(false)
             return event
         }
+        let center = NotificationCenter.default
+        let resign = center.addObserver(
+            forName: NSApplication.didResignActiveNotification, object: nil, queue: .main
+        ) { [weak self] _ in self?.setPushToTalkHeld(false) }
+        pushToTalkObservers = [resign]
+        // Disabling the setting mid-hold releases synchronously through
+        // the settings publisher (msg-s4a) — UserDefaults delivery is not
+        // guaranteed (demo/test storage never posts didChange).
+        AppSettings.shared.changes
+            .sink { [weak self] in
+                guard let self, self.pushToTalkHeld, !AppSettings.shared.pushToTalk else { return }
+                self.setPushToTalkHeld(false)
+            }
+            .store(in: &pushToTalkSubs)
     }
 
     private func removePushToTalkMonitor() {
         if let m = pushToTalkMonitor { NSEvent.removeMonitor(m) }
         pushToTalkMonitor = nil
+        for o in pushToTalkObservers { NotificationCenter.default.removeObserver(o) }
+        pushToTalkObservers = []
+        pushToTalkSubs.removeAll()
     }
 
     // MARK: C2a local-only meeting controls (no signaling, no server writes)
@@ -208,6 +255,11 @@ public final class CallSession {
     /// The core slot reached inviting/active for this call, so a later
     /// ended/idle is this call ending (never a previous call's leftover).
     @ObservationIgnored private var armed = false
+    /// The slot id this session belongs to (msg-s4a): adopted from the
+    /// first live slot seen. The session finishes on phase truth for its
+    /// own id — a different live slot means our call left the single
+    /// core slot (handoff), which also finishes it.
+    @ObservationIgnored private var sessionCallID: String?
 
     /// Evidence shows a fixed duration (deterministic captures).
     static let evidenceElapsed = 1_127
@@ -643,7 +695,9 @@ public final class CallSession {
             if joined { app.meetings.dismissLobby() } else { app.meetings.cancelPreJoin() }
         }
         if let s = store, s.call?.isActive == true || s.phase == .inviting || s.phase == .active {
-            s.end()
+            // Bound to our own slot id: a stale Leave never ends the
+            // replacement call that took the slot (msg-s4a).
+            s.end(expectedID: sessionCallID)
         }
         tearDown()
     }
@@ -663,8 +717,13 @@ public final class CallSession {
         ticker?.invalidate()
         ticker = nil
         shareSub = nil
+        // Call end abandons the hold with no restore (msg-s4a): mute is
+        // per-call and the core already reset it — restoring here would
+        // persist mute as the idle preference for the next call.
         pushToTalkHeld = false
         pushToTalkGen += 1
+        pushToTalkCallID = nil
+        pushToTalkWasMuted = false
         removePushToTalkMonitor()
         // Own pending acquisitions: cancel the camera bring-up and
         // invalidate its generation, so a late permission callback can
@@ -703,8 +762,22 @@ public final class CallSession {
 
     // MARK: core mirrors
 
+    /// Adopt the first live slot id as ours; finish if a different live
+    /// call takes the single core slot (our call is gone — phase-only
+    /// observation would miss the handoff). Nil slots are terminal/grace
+    /// truth, left to the phase path (msg-s4a).
+    private func noteSlot(_ c: CallInfo?) {
+        guard !ended, let id = c?.id else { return }
+        if sessionCallID == nil {
+            sessionCallID = id
+        } else if id != sessionCallID {
+            endRemotely()
+        }
+    }
+
     private func subscribe() {
         guard let store else { return }
+        store.$call.sink { [weak self] c in self?.noteSlot(c) }.store(in: &subs)
         store.$phase.sink { [weak self] p in self?.mirror(phase: p) }.store(in: &subs)
         store.$muted.sink { [weak self] v in self?.mirror(muted: v) }.store(in: &subs)
         store.$cameraOn.sink { [weak self] v in self?.mirror(cameraOn: v) }.store(in: &subs)

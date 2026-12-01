@@ -485,9 +485,9 @@ final class RecordingsTests: XCTestCase {
             download: { _, _, dest in dest }))
     }
 
-    func testDestPaths() {
+    func testDestPaths() throws {
         let item = RecordingItem(id: "r/1", name: "a.mp4")
-        let play = RecordingsViewModel.playDest(for: item)
+        let play = try RecordingsViewModel.playDest(for: item)
         XCTAssertTrue(play.hasPrefix(FileManager.default.temporaryDirectory.path))
         XCTAssertTrue(play.hasSuffix("r_1-a.mp4")) // id sanitized
         let save = RecordingsViewModel.downloadsDest(for: item)

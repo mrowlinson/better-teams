@@ -36,13 +36,16 @@ final class ReviewAcc3BindingTests: XCTestCase {
         CallInfo(id: id, dir: "in", peer: "8:orgid:a", state: "ringing")
     }
 
-    /// The binding matrix: only the live slot's own id acts.
+    /// The binding matrix: only the ringing incoming slot's own id acts
+    /// (msg-s4a: an answered or replacement call must not act on a ring
+    /// banner — Decline on an active call would end the live call).
     @MainActor
     func testBindingMatchesLiveSlotOnly() {
         XCTAssertTrue(CallStore.bindingMatches(
             call: call("c1"), phase: .inviting, expectedID: "c1"))
-        XCTAssertTrue(CallStore.bindingMatches(
-            call: call("c1"), phase: .active, expectedID: "c1"))
+        XCTAssertFalse(CallStore.bindingMatches(
+            call: call("c1"), phase: .active, expectedID: "c1"),
+            "an answered call must not act on a ring banner")
         XCTAssertFalse(CallStore.bindingMatches(
             call: call("c1"), phase: .inviting, expectedID: "c2"),
             "a stale banner must never act on the current call")

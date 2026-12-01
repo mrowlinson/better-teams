@@ -439,10 +439,8 @@ public final class RecordingsViewModel: ObservableObject {
         // D13: remove the private play-cache file after use — but only
         // one this store downloaded into its own temp dir (stream URLs,
         // demo clips, and fetcher-chosen paths are never touched).
-        if let url = playURL, url.isFileURL,
-           SaveDestinations.isOwnedTempFile(url, label: "om-recordings-play") {
-            SaveDestinations.removeTempFile(url)
-        }
+        // P2-B08: ownership travels with the removal.
+        SaveDestinations.removeOwnedTempFile(playURL, label: "om-recordings-play")
         playURL = nil
         playTitle = nil
         playback = .idle
@@ -464,7 +462,7 @@ public final class RecordingsViewModel: ObservableObject {
         guard let drive = item.drive_id, !drive.isEmpty else {
             throw CoreCallError.failed("No playable URL for this recording.")
         }
-        let path = try download(drive, item.id, playDest(for: item))
+        let path = try download(drive, item.id, try playDest(for: item))
         return URL(fileURLWithPath: path)
     }
 
@@ -472,12 +470,17 @@ public final class RecordingsViewModel: ObservableObject {
     /// unique per-call file (fresh 0700 subdir), so sensitive bytes
     /// never sit in a shared predictable path. The caller deletes it
     /// after use (`stopPlayer` removes the resolved play file).
-    public nonisolated static func playDest(for item: RecordingItem) -> String {
+    /// P2-B08: when the private allocation fails the operation fails —
+    /// a fixed shared fallback would lose exactly the privacy the
+    /// unique dir was created for.
+    public nonisolated static func playDest(for item: RecordingItem) throws -> String {
         let leaf = "\(item.id)-\(item.name)"
-        return SaveDestinations.privateTempFile(
-            label: "om-recordings-play", leaf: leaf)?.path
-            ?? FileManager.default.temporaryDirectory
-            .appendingPathComponent("om-recordings-play-fallback").path
+        guard let url = SaveDestinations.privateTempFile(
+            label: "om-recordings-play", leaf: leaf)
+        else {
+            throw CoreCallError.failed("Couldn't allocate a private play destination.")
+        }
+        return url.path
     }
 
     /// Save destination mirroring the Shared tab default (D13:

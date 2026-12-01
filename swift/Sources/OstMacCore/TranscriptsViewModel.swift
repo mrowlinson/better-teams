@@ -355,12 +355,11 @@ public final class TranscriptsViewModel: ObservableObject {
         guard let drive = item.drive_id, !drive.isEmpty else {
             throw CoreCallError.failed("No drive id for this transcript.")
         }
-        let path = try download(drive, item.id, turnsDest(for: item))
+        let path = try download(drive, item.id, try turnsDest(for: item))
         let fileURL = URL(fileURLWithPath: path)
         defer {
-            if SaveDestinations.isOwnedTempFile(fileURL, label: "om-transcripts-turns") {
-                SaveDestinations.removeTempFile(fileURL)
-            }
+            SaveDestinations.removeOwnedTempFile(
+                fileURL, label: "om-transcripts-turns")
         }
         let bytes: String
         do {
@@ -378,11 +377,16 @@ public final class TranscriptsViewModel: ObservableObject {
     /// Temp destination for turns downloads. D13: a private, unique
     /// per-call file (fresh 0700 subdir). Removed after the parse —
     /// see `downloadTurns`.
-    public nonisolated static func turnsDest(for item: TranscriptItem) -> String {
-        SaveDestinations.privateTempFile(
-            label: "om-transcripts-turns", leaf: "\(item.id)-\(item.name)")?.path
-            ?? FileManager.default.temporaryDirectory
-            .appendingPathComponent("om-transcripts-turns-fallback").path
+    /// P2-B08: when the private allocation fails the operation fails —
+    /// a fixed shared fallback would lose exactly the privacy the
+    /// unique dir was created for.
+    public nonisolated static func turnsDest(for item: TranscriptItem) throws -> String {
+        guard let url = SaveDestinations.privateTempFile(
+            label: "om-transcripts-turns", leaf: "\(item.id)-\(item.name)")
+        else {
+            throw CoreCallError.failed("Couldn't allocate a private turns destination.")
+        }
+        return url.path
     }
 
     /// Save destination mirroring the Shared tab default (D13:

@@ -185,16 +185,49 @@ public enum SaveDestinations {
     }
 
     /// Remove a temp file (and its now-empty parent) made by
-    /// `privateTempFile`. No-op for anything outside the temp dir.
+    /// `privateTempFile`. Refuses anything not strictly inside the process
+    /// temp dir (the temp root itself is never removable, and containment
+    /// is proven by path components, never a string prefix), and anything
+    /// that exists without being a regular file — directories, symlinks
+    /// and special files are never touched, because a returned path may
+    /// have been replaced mid-flight. A path that no longer exists still
+    /// clears its empty parent (callers pass the file before it exists).
     public static func removeTempFile(_ url: URL?) {
-        guard let url else { return }
-        guard url.isFileURL, isInTempDir(url) else { return }
-        try? FileManager.default.removeItem(at: url)
-        let parent = url.deletingLastPathComponent()
-        if (try? FileManager.default.contentsOfDirectory(
-            at: parent, includingPropertiesForKeys: nil))?.isEmpty == true {
-            try? FileManager.default.removeItem(at: parent)
+        guard let url, url.isFileURL else { return }
+        let tmp = FileManager.default.temporaryDirectory.standardizedFileURL
+        let target = url.standardizedFileURL
+        guard isStrictlyInTempDir(target, tmp: tmp) else { return }
+        if FileManager.default.fileExists(atPath: target.path) {
+            guard (try? target.resourceValues(forKeys: [.isRegularFileKey]))?
+                .isRegularFile == true
+            else { return }
         }
+        try? FileManager.default.removeItem(at: target)
+        let parent = target.deletingLastPathComponent()
+        guard isStrictlyInTempDir(parent, tmp: tmp),
+              (try? parent.resourceValues(forKeys: [.isDirectoryKey]))?
+                  .isDirectory == true,
+              (try? FileManager.default.contentsOfDirectory(
+                  at: parent, includingPropertiesForKeys: nil))?.isEmpty == true
+        else { return }
+        try? FileManager.default.removeItem(at: parent)
+    }
+
+    /// Strict descendant containment under the process temp dir: the temp
+    /// root itself is not "inside" temp (the old prefix check admitted
+    /// equality).
+    private static func isStrictlyInTempDir(_ url: URL, tmp: URL) -> Bool {
+        let tc = tmp.pathComponents
+        let uc = url.pathComponents
+        return uc.count > tc.count && Array(uc.prefix(tc.count)) == tc
+    }
+
+    /// Remove a temp file only when this stack created it under `label`
+    /// (P2-B08: ownership travels with the removal — callers never infer it
+    /// from a returned pathname alone).
+    public static func removeOwnedTempFile(_ url: URL?, label: String) {
+        guard let url, isOwnedTempFile(url, label: label) else { return }
+        removeTempFile(url)
     }
 
     /// Demo destination for a caller-supplied path: always inside an

@@ -106,6 +106,13 @@ public enum CallRingPolicy {
     /// it any time before that.
     public static let timeoutSecs: TimeInterval = 45
 
+    /// Seconds an outgoing placement may hold the banner before the
+    /// store retires it as a failed placement. Matches the default
+    /// place/echo FFI budget: the local backstop bites only when the
+    /// slot outlives the call that placed it. Never counts as a missed
+    /// call (msg-s4a: inbound ring vs outbound placement are distinct).
+    public static let outgoingTimeoutSecs: TimeInterval = 30
+
     /// Short grace keeping an event-adopted invite alive until the slot
     /// lands (the feed beats the read by one poll).
     public static let inviteGraceSecs: TimeInterval = 5

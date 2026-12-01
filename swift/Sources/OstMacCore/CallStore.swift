@@ -102,6 +102,11 @@ public final class CallStore: ObservableObject {
     /// ticks/ingests set the queued flag and drain once.
     private var refreshInflight = false
     private var refreshQueued = false
+    /// Slot-write epoch (msg-s4a): bumped by every command completion.
+    /// A refresh that started its read before a completion landed holds a
+    /// pre-command snapshot — it is discarded in favor of one fresh read,
+    /// so a stale slot never overwrites a newer command result.
+    private var slotEpoch = 0
     /// In-Call/A-V window open (set by those views' appear/disappear).
     /// The 1s media loop runs only while a media surface is up (the
     /// banner's stats line or one of these windows) — never headless.
@@ -181,6 +186,7 @@ public final class CallStore: ObservableObject {
         }
         refreshInflight = true
         let fetch = statusFetcher
+        let epoch = slotEpoch
         Task { [weak self] in
             let fetched: CallInfo?
             var failed = false
@@ -191,11 +197,19 @@ public final class CallStore: ObservableObject {
                 failed = true
             }
             guard let self else { return }
+            self.refreshInflight = false
+            if !failed, epoch != self.slotEpoch {
+                // A command completion landed mid-read: this snapshot
+                // predates it. Drop it and take one fresh read at the
+                // new epoch (queued coalescing folds into that read).
+                self.refreshQueued = false
+                self.refresh()
+                return
+            }
             // V2: a failed observation preserves state — it never
             // reconciles nil (that would clear the slot, mute/ring
             // history and recording indicators).
             if !failed { self.reconcile(fetched) }
-            self.refreshInflight = false
             if self.refreshQueued {
                 self.refreshQueued = false
                 self.refresh()
@@ -250,10 +264,15 @@ public final class CallStore: ObservableObject {
         if call != slot { call = slot }
         adoptRecordingLegs(slot)
         if dismissedIDs.contains(slot.id) {
-            // Hidden by dismiss/timeout: track terminal truth but never
-            // re-raise the banner for this id.
+            // Hidden by dismiss/timeout: presentation only — the banner
+            // stays down for this id. A subsequently connected slot still
+            // becomes active locally (msg-s4a: dismissal ends the banner,
+            // not the call); anything else keeps its local terminal state
+            // so a missed call / failed placement stands for clearEnded.
             if slot.state == "ended" || slot.state == "failed" {
                 phase = .ended
+            } else if slot.state == "connected", phase != .active {
+                phase = .active
             }
             cancelTimeout()
             syncMediaPoll()
@@ -293,13 +312,16 @@ public final class CallStore: ObservableObject {
     /// not from `startedAt` (ring/placement) or a UI-observed connect.
     public var connectedSince: Date? { call?.connectedDate }
 
-    /// Reset per-call local sets when the slot id changes.
+    /// Reset per-call local sets when the slot id changes. A new slot id
+    /// is a new call: nothing recorded against the old one (dismissals,
+    /// retirements, ring counts, and the video-accepted id) carries over.
     private func track(_ id: String?) {
         if trackedID != id {
             trackedID = id
             dismissedIDs.removeAll()
             retiredIDs.removeAll()
             countedRingIDs.removeAll()
+            videoAcceptedCallID = nil
         }
     }
 
@@ -329,8 +351,10 @@ public final class CallStore: ObservableObject {
         syncMediaPoll() // banner surface back (restarts a live loop)
     }
 
-    /// Retire a ringing banner whose time is up (missed call). Called by
-    /// the armed timer and directly by tests with a synthetic clock.
+    /// Retire a ringing banner whose time is up (missed call) or an
+    /// outgoing placement that never connected (failed placement).
+    /// Called by the armed timer and directly by tests with a synthetic
+    /// clock. Inbound and outbound use distinct budgets (msg-s4a).
     public func checkTimeout(now: TimeInterval, expectedID: String? = nil) {
         guard phase == .inviting, let c = call, !dismissedIDs.contains(c.id) else { return }
         // V1: the callback carries the armed call id — a stale timer for
@@ -339,8 +363,15 @@ public final class CallStore: ObservableObject {
         guard now >= ringDeadline(for: c, now: now) else { return }
         dismissedIDs.insert(c.id)
         phase = CallPhaseReducer.next(phase, .timedOut)
-        timeouts += 1
-        lastAction = "timeout"
+        if c.dir == "in" {
+            timeouts += 1
+            lastAction = "timeout"
+        } else {
+            // No missed call to count — the placement failed. Surface it
+            // so the UI reports failure instead of ringing forever.
+            if error == nil { error = "Couldn't place the call" }
+            lastAction = "place-timeout"
+        }
         cancelTimeout()
     }
 
@@ -389,10 +420,14 @@ public final class CallStore: ObservableObject {
     }
 
     /// V1: expiry origin for a ring — dated rings use startedAt, undated
-    /// rings the first-observed time.
+    /// rings the first-observed time. Incoming rings use the missed-call
+    /// budget; outgoing placements the shorter place budget (msg-s4a).
     private func ringDeadline(for slot: CallInfo, now: TimeInterval) -> TimeInterval {
         let observed = observedRingSince?.id == slot.id ? observedRingSince!.at : now
-        return CallRingPolicy.deadline(startedAt: slot.startedAt, observedAt: observed)
+        let timeout = slot.dir == "in"
+            ? CallRingPolicy.timeoutSecs : CallRingPolicy.outgoingTimeoutSecs
+        return CallRingPolicy.deadline(
+            startedAt: slot.startedAt, observedAt: observed, timeout: timeout)
     }
 
     private func cancelTimeout() {
@@ -756,7 +791,8 @@ public final class CallStore: ObservableObject {
 
     private func run(
         _ label: String, _ work: @Sendable @escaping () throws -> CallResult,
-        after: (@Sendable () -> Void)? = nil
+        after: (@Sendable () -> Void)? = nil,
+        expectation: CallExpectation? = nil, interrupt: Bool = false
     ) {
         let wasIncomingRing = call?.dir == "in" && call?.state == "ringing"
         if demo {
@@ -800,21 +836,37 @@ public final class CallStore: ObservableObject {
         generation += 1
         let gen = generation
         // V3: serialize commands — each FFI runs only after the prior
-        // command's completion lands, in call order.
-        let prior = commandTask
+        // command's completion lands, in call order. An interrupting end
+        // skips the wait (msg-s4a): a blocking place must not delay
+        // termination; the generation bump drops its late completion.
+        let prior: Task<Void, Never>? = interrupt ? nil : commandTask
         commandTask = Task { [weak self, work, after] in
             await prior?.value
             await self?.executeCommand(
                 label: label, work: work, gen: gen,
-                wasIncomingRing: wasIncomingRing, after: after)
+                wasIncomingRing: wasIncomingRing, after: after,
+                expectation: expectation)
         }
     }
 
     /// One serialized command completion, on the main actor.
     private func executeCommand(
         label: String, work: @Sendable @escaping () throws -> CallResult,
-        gen: Int, wasIncomingRing: Bool, after: (@Sendable () -> Void)? = nil
+        gen: Int, wasIncomingRing: Bool, after: (@Sendable () -> Void)? = nil,
+        expectation: CallExpectation? = nil
     ) async {
+        // Revalidate before touching the ID-less core op (msg-s4a): the
+        // slot may have moved on while this command was queued.
+        if let expectation {
+            guard Self.commandStillBound(
+                expectation: expectation, call: call, phase: phase,
+                activeAccountID: activeAccountID?()
+            ) else {
+                lastAction = "stale:\(label)"
+                if gen == generation { busy = false }
+                return
+            }
+        }
         let result: Result<CallResult, Error>
         do {
             result = try .success(await Task.blocking { try work() }.value)
@@ -822,6 +874,7 @@ public final class CallStore: ObservableObject {
             result = .failure(error)
         }
         guard gen == generation else { return } // superseded
+        slotEpoch += 1 // completions are newer than in-flight reads
         busy = false
         switch result {
         case let .success(r):
@@ -884,66 +937,158 @@ public final class CallStore: ObservableObject {
         acceptLive()
     }
 
-    /// Notification-action binding (a9): an Accept/Decline acts only
-    /// on the live slot it names. Stale banners (the slot moved on
-    /// to another call or went idle) are rejected — never acted on.
-    /// Pure, so notification routing stays unit-testable.
+    /// What a queued command must still name at execution (msg-s4a).
+    /// The check at action time is not enough: a serialized command runs
+    /// after earlier commands complete, and the slot may have moved on.
+    public struct CallExpectation: Sendable {
+        /// The slot id the action was bound to.
+        var id: String
+        /// The account that owned the banner (nil = pre-account banner).
+        var accountID: String?
+        /// Ringing actions (accept/decline) require the live incoming
+        /// ring; termination only requires the same slot.
+        var requireRinging: Bool
+    }
+
+    /// The account currently active in the app (wired by AppState;
+    /// nil = unwired, e.g. unit tests — the account check is skipped).
+    /// Read on the main actor only.
+    public var activeAccountID: (() -> String?)?
+
+    /// Execution-time revalidation (msg-s4a): a queued command confirms
+    /// the slot still names the call it was bound to before touching the
+    /// ID-less core op. Pure, so the matrix stays unit-testable.
+    static func commandStillBound(
+        expectation: CallExpectation?, call: CallInfo?, phase: CallPhase,
+        activeAccountID: String?
+    ) -> Bool {
+        guard let expectation else { return true } // unbound UI op: runs
+        if expectation.requireRinging {
+            return bindingMatches(
+                call: call, phase: phase, expectedID: expectation.id,
+                expectedAccountID: expectation.accountID,
+                activeAccountID: activeAccountID)
+        }
+        if let call, call.id != expectation.id {
+            return false // replacement slot: never end another call
+        }
+        if let expected = expectation.accountID, let active = activeAccountID,
+            expected != active
+        {
+            return false
+        }
+        return true // same call, or the slot already gone (idempotent)
+    }
+
+    /// Notification-action binding (a9, tightened msg-s4a): an
+    /// Accept/Decline acts only on the ringing incoming slot it names.
+    /// A stale banner (answered, replaced, outgoing, or idle) and a
+    /// foreign account are rejected — never acted on. Pure, so
+    /// notification routing stays unit-testable.
     public static func bindingMatches(
-        call: CallInfo?, phase: CallPhase, expectedID: String
+        call: CallInfo?, phase: CallPhase, expectedID: String,
+        expectedAccountID: String? = nil, activeAccountID: String? = nil
     ) -> Bool {
         guard !expectedID.isEmpty else { return false }
-        guard phase == .inviting || phase == .active else { return false }
-        return call?.id == expectedID
+        guard phase == .inviting else { return false }
+        guard let call, call.id == expectedID else { return false }
+        guard call.dir == "in", call.state == "ringing" else { return false }
+        if let expectedAccountID, let activeAccountID,
+            expectedAccountID != activeAccountID
+        {
+            return false
+        }
+        return true
     }
 
     /// Accept only the named live call. False (with `error` set) when
     /// the banner is stale.
     @discardableResult
-    public func acceptCall(expectedID: String) -> Bool {
-        guard Self.bindingMatches(call: call, phase: phase, expectedID: expectedID) else {
+    public func acceptCall(expectedID: String, expectedAccountID: String? = nil) -> Bool {
+        guard Self.bindingMatches(
+            call: call, phase: phase, expectedID: expectedID,
+            expectedAccountID: expectedAccountID,
+            activeAccountID: activeAccountID?()
+        ) else {
             error = "call action ignored: banner is stale"
             return false
         }
-        accept()
+        accept(expectedID: expectedID, expectedAccountID: expectedAccountID)
         return true
     }
 
     /// Accept-with-video only for the named live call. False (with
     /// `error` set) when the banner is stale.
     @discardableResult
-    public func acceptCallVideo(expectedID: String) -> Bool {
-        guard Self.bindingMatches(call: call, phase: phase, expectedID: expectedID) else {
+    public func acceptCallVideo(expectedID: String, expectedAccountID: String? = nil) -> Bool {
+        guard Self.bindingMatches(
+            call: call, phase: phase, expectedID: expectedID,
+            expectedAccountID: expectedAccountID,
+            activeAccountID: activeAccountID?()
+        ) else {
             error = "call action ignored: banner is stale"
             return false
         }
-        acceptLiveVideo()
+        acceptLiveVideo(expectedID: expectedID, expectedAccountID: expectedAccountID)
         return true
     }
 
     /// Decline/end only the named live call. False (with `error` set)
     /// when the banner is stale.
     @discardableResult
-    public func declineCall(expectedID: String) -> Bool {
-        guard Self.bindingMatches(call: call, phase: phase, expectedID: expectedID) else {
+    public func declineCall(expectedID: String, expectedAccountID: String? = nil) -> Bool {
+        guard Self.bindingMatches(
+            call: call, phase: phase, expectedID: expectedID,
+            expectedAccountID: expectedAccountID,
+            activeAccountID: activeAccountID?()
+        ) else {
             error = "call action ignored: banner is stale"
             return false
         }
-        end()
+        end(expectedID: expectedID, expectedAccountID: expectedAccountID, requireRinging: true)
         return true
     }
 
-    public func acceptLive() {
-        run("accept-live") { try RustCore.callAcceptLive() }
+    public func accept(
+        expectedID: String? = nil, expectedAccountID: String? = nil
+    ) {
+        acceptLive(expectedID: expectedID, expectedAccountID: expectedAccountID)
+    }
+
+    public func acceptLive(
+        expectedID: String? = nil, expectedAccountID: String? = nil
+    ) {
+        run("accept-live", { try RustCore.callAcceptLive() },
+            expectation: expectedID.map {
+                CallExpectation(id: $0, accountID: expectedAccountID, requireRinging: true)
+            })
     }
 
     /// Accept the ringing call as a video call with live media (VIDEO1).
     /// The accepted id commits only on success (see executeCommand).
-    public func acceptLiveVideo() {
-        run("accept-video") { try RustCore.callAcceptLiveVideo() }
+    public func acceptLiveVideo(
+        expectedID: String? = nil, expectedAccountID: String? = nil
+    ) {
+        run("accept-video", { try RustCore.callAcceptLiveVideo() },
+            expectation: expectedID.map {
+                CallExpectation(id: $0, accountID: expectedAccountID, requireRinging: true)
+            })
     }
 
-    public func end() {
-        run("end") { try RustCore.callEnd() }
+    /// End the call. Interrupts a blocking place/echo instead of queuing
+    /// behind it (msg-s4a): the generation bump supersedes the pending
+    /// completion, and the end FFI runs without awaiting the prior task.
+    /// With an `expectedID`, the end is dropped at execution unless the
+    /// slot still names that call — a stale Leave never ends a
+    /// replacement call.
+    public func end(
+        expectedID: String? = nil, expectedAccountID: String? = nil,
+        requireRinging: Bool = false
+    ) {
+        run("end", { try RustCore.callEnd() },
+            expectation: expectedID.map {
+                CallExpectation(id: $0, accountID: expectedAccountID, requireRinging: requireRinging)
+            }, interrupt: true)
     }
 
     public func injectRecorder() {

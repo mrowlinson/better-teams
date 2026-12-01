@@ -71,9 +71,9 @@ public final class Notifier: NSObject, @unchecked Sendable {
     /// gap-g3: call-banner handlers, wired by the app (call id in).
     /// Used only when this delegate is installed; the live app routes
     /// call actions through the shared delegate's .omNotif*Call notes.
-    public var onAcceptCall: (@Sendable (String) async -> Void)?
-    public var onAcceptCallVideo: (@Sendable (String) async -> Void)?
-    public var onDeclineCall: (@Sendable (String) async -> Void)?
+    public var onAcceptCall: (@Sendable (String, String?) async -> Void)?
+    public var onAcceptCallVideo: (@Sendable (String, String?) async -> Void)?
+    public var onDeclineCall: (@Sendable (String, String?) async -> Void)?
 
     /// Screen-lock probe (om-nc-delivery). Nil = live CGSession read;
     /// tests inject a stub. Locked message banners redact title+body.
@@ -193,9 +193,9 @@ public final class Notifier: NSObject, @unchecked Sendable {
     /// gap-g4: content via OmCallInfo.makeContent (interruption
     /// .active — Focus/DND suppress by OS policy; the post still
     /// fires every ring, the OS decides display).
-    public func postCall(title: String, body: String, callID: String) {
+    public func postCall(title: String, body: String, callID: String, accountID: String? = nil) {
         let content = OmCallInfo.makeContent(
-            title: title, body: body, callID: callID)
+            title: title, body: body, callID: callID, accountID: accountID)
         let req = UNNotificationRequest(
             identifier: OmCallInfo.requestID(callID: callID),
             content: content,
@@ -238,13 +238,13 @@ extension Notifier: UNUserNotificationCenterDelegate {
             await onOpenChat?(chatID, accountID)
             return
         case .acceptCall(let callID):
-            await onAcceptCall?(callID)
+            await onAcceptCall?(callID, accountID)
             return
         case .acceptCallVideo(let callID):
-            await onAcceptCallVideo?(callID)
+            await onAcceptCallVideo?(callID, accountID)
             return
         case .declineCall(let callID):
-            await onDeclineCall?(callID)
+            await onDeclineCall?(callID, accountID)
             return
         case .showCall:
             await MainActor.run {

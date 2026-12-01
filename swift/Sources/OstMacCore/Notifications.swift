@@ -502,19 +502,23 @@ public final class MessageNotifications: ObservableObject {
             return .open(chatID: chat)
         case .acceptCall(let call):
             NotificationCenter.default.post(
-                name: .omNotifAcceptCall, object: nil, userInfo: ["callID": call])
+                name: .omNotifAcceptCall, object: nil,
+                userInfo: ["callID": call].merging(account) { $1 })
             return .acceptCall(callID: call)
         case .acceptCallVideo(let call):
             NotificationCenter.default.post(
-                name: .omNotifAcceptCallVideo, object: nil, userInfo: ["callID": call])
+                name: .omNotifAcceptCallVideo, object: nil,
+                userInfo: ["callID": call].merging(account) { $1 })
             return .acceptCallVideo(callID: call)
         case .declineCall(let call):
             NotificationCenter.default.post(
-                name: .omNotifDeclineCall, object: nil, userInfo: ["callID": call])
+                name: .omNotifDeclineCall, object: nil,
+                userInfo: ["callID": call].merging(account) { $1 })
             return .declineCall(callID: call)
         case .showCall(let call):
             NotificationCenter.default.post(
-                name: .omNotifShowCall, object: nil, userInfo: ["callID": call])
+                name: .omNotifShowCall, object: nil,
+                userInfo: ["callID": call].merging(account) { $1 })
             return .showCall(callID: call)
         case .none:
             return .none

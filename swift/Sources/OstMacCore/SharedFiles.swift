@@ -208,6 +208,13 @@ public final class SharedFilesStore: ObservableObject {
         }
     }
     public private(set) var isDemo = false
+    /// Account-bound transport (P2-B07): every blocking core call runs
+    /// inside this runner under its initiation-time account, so a switch
+    /// mid-upload cannot move the bytes onto the incoming profile.
+    /// Default is fail-closed (an explicit account with no binder throws
+    /// instead of running on whatever profile happens to be active); the
+    /// app injects the gate runner next to `conv.coreRunner`.
+    public var coreRunner: any AccountCoreRunner = DirectAccountCoreRunner()
 
     /// True at the chat root list (no drill-in). View re-renders via crumbs.
     public var isRoot: Bool { crumbs.isEmpty }
@@ -360,6 +367,29 @@ public final class SharedFilesStore: ObservableObject {
         crumbs = []
         managingIDs = []
         confirmedDeletedKeys = []
+        // P2-B07: unstarted uploads belong to the outgoing account — they
+        // must never run as the incoming one. (The in-flight item finishes
+        // under its bound account via coreRunner; its completion lands only
+        // when this view still owns that account.)
+        uploadQueue.removeAll { $0.accountID != accountID }
+        // Pending race-net rows for other accounts stay with their owner.
+        let mine = Self.pendingKey(account: accountID, chat: "")
+        uploadedSinceOpen = uploadedSinceOpen.filter { $0.key.hasPrefix(mine) }
+        // Account-owned caches: links (also re-scoped on accountID change),
+        // attachment lookups, and transient action state.
+        links = [:]
+        linkingIDs = []
+        attachmentFiles = []
+        attachmentsChatID = nil
+        lookedUp = []
+        savedPath = nil
+        uploadError = nil
+    }
+
+    /// Race-net key: pending rows belong to one (account, chat) pair — a
+    /// chat id alone can legitimately recur under another account (P2-B07).
+    private static func pendingKey(account: String?, chat: String) -> String {
+        "\(account ?? "")\n\(chat)"
     }
 
     public func open(chatID: String, limit: Int32 = 20) {
@@ -372,7 +402,10 @@ public final class SharedFilesStore: ObservableObject {
         confirmedDeletedKeys = []
         openGeneration += 1
         // D1: other chats' rows stay queued for their own open().
-        let pendingRows = uploadedSinceOpen[chatID] ?? []
+        // P2-B07: keyed by (account, chat) — another account's rows for
+        // the same chat id never merge into this view.
+        let pendingKey = Self.pendingKey(account: accountID, chat: chatID)
+        let pendingRows = uploadedSinceOpen[pendingKey] ?? []
         let gen = openGeneration
         if let hit = chatCache[chatID] {
             cache[Self.rootKey] = hit
@@ -391,13 +424,13 @@ public final class SharedFilesStore: ObservableObject {
                 // while this fetch was in flight); atomic on the main
                 // actor, so a completion landing just before this line is
                 // merged, never dropped.
-                var raceNet = uploadedSinceOpen[chatID] ?? []
+                var raceNet = uploadedSinceOpen[pendingKey] ?? []
                 if !pendingRows.isEmpty {
                     raceNet = pendingRows + raceNet.filter { r in
                         !pendingRows.contains { $0.id == r.id }
                     }
                 }
-                uploadedSinceOpen[chatID] = nil
+                uploadedSinceOpen[pendingKey] = nil
                 let merged = raceNet.reversed().reduce(resp.files) { list, f in
                     list.contains { $0.id == f.id } ? list : Self.upsert(f, into: list)
                 }
@@ -586,9 +619,14 @@ public final class SharedFilesStore: ObservableObject {
         }
         guard lookedUp.count < Self.maxAttachmentLookups, lookedUp.insert(messageID).inserted else { return }
         let fetcher = messageFilesFetcher
+        let runner = coreRunner
+        let account = accountID
         Task {
-            guard let resp = try? await Task.blocking(operation: { try fetcher(chatID, messageID) }).value,
-                  attachmentsChatID == chatID
+            guard let resp = try? await Task.blocking(operation: {
+                try runner.run(
+                    { try fetcher(chatID, messageID) }, accountID: account)
+            }).value,
+                  account == self.accountID, attachmentsChatID == chatID
             else { return }
             let known = Set(attachmentFiles.map(\.id))
             let fresh = resp.files.filter { !known.contains($0.id) }
@@ -707,13 +745,23 @@ public final class SharedFilesStore: ObservableObject {
                 drainUploadQueue()
             }
             let fetcher = uploadFetcher
+            let runner = coreRunner
             do {
+                // P2-B07: the bytes post under the captured account, never
+                // the profile that happens to be active when the lease lands.
                 let resp = try await Task.blocking {
-                    try fetcher(item.chatID, item.sourceURL.path)
+                    try runner.run(
+                        { try fetcher(item.chatID, item.sourceURL.path) },
+                        accountID: item.accountID)
                 }.value
-                // Race net for this chat's in-flight list fetch.
-                uploadedSinceOpen[item.chatID, default: []].append(resp.file)
                 guard item.accountID == self.accountID else { return }
+                // Race net for this account's in-flight list fetch,
+                // recorded only for the owning account (append after the
+                // guard — a foreign completion must leave no trace).
+                uploadedSinceOpen[
+                    Self.pendingKey(account: item.accountID, chat: item.chatID),
+                    default: []
+                ].append(resp.file)
                 if item.chatID == self.chatID, self.isRoot {
                     files = Self.upsert(resp.file, into: files)
                     cache[Self.rootKey] = files
