@@ -21,9 +21,9 @@ final class MediaHotTests: XCTestCase {
     /// are skipped until a keyframe.
     func testLiveVideoDrainDecodesEveryUnitInOrder() throws {
         enum Bad: Error { case frame }
-        let key = { (n: UInt8) in [Data([0x67, 0x42]), Data([0x65, n])] }
-        let p = { (n: UInt8) in [Data([0x41, n])] }
-        var queue: [[Data]] = [key(1), p(2), p(3), p(4), p(5), key(6), p(7)]
+        let key = { (n: UInt8) in LiveVideoDrain.Unit(nals: [Data([0x67, 0x42]), Data([0x65, n])]) }
+        let p = { (n: UInt8) in LiveVideoDrain.Unit(nals: [Data([0x41, n])]) }
+        var queue: [LiveVideoDrain.Unit] = [key(1), p(2), p(3), p(4), p(5), key(6), p(7)]
         var decoded: [UInt8] = []
         var needKey = false
         let tick = try LiveVideoDrain.run(needKey: &needKey, poll: {
@@ -39,10 +39,52 @@ final class MediaHotTests: XCTestCase {
         XCTAssertEqual(tick.units, 7)
         XCTAssertEqual(tick.decoded, 4)
         XCTAssertFalse(needKey)
-        let idle = try LiveVideoDrain.run(needKey: &needKey, poll: { nil as [Data]? },
+        let idle = try LiveVideoDrain.run(needKey: &needKey, poll: { nil as LiveVideoDrain.Unit? },
                                           decode: { (_: [Data]) throws -> UInt8? in nil })
         XCTAssertEqual(idle.units, 0)
         XCTAssertNil(idle.latest)
+    }
+
+    /// V6: a reported core-side gap arms the keyframe wait; a
+    /// parameter-only unit (no picture out) does not clear it, and a
+    /// dependent picture after the gap stays skipped until a keyframe
+    /// picture decodes.
+    func testLiveVideoDrainWaitsForKeyframeAfterLoss() throws {
+        let pic = { (n: UInt8) in LiveVideoDrain.Unit(nals: [Data([0x41, n])]) }
+        let spsOnly = LiveVideoDrain.Unit(nals: [Data([0x67, 0x42])])
+        let idr = LiveVideoDrain.Unit(nals: [Data([0x67, 0x42]), Data([0x65, 9])])
+        var queue: [LiveVideoDrain.Unit] = [
+            pic(1),
+            LiveVideoDrain.Unit(nals: [Data([0x41, 2])], droppedBefore: 2),
+            spsOnly,
+            pic(3),
+        ]
+        var decoded: [UInt8] = []
+        var needKey = false
+        let decode: ([Data]) throws -> UInt8? = { nals in
+            // SPS-only: parameters, no picture.
+            guard nals.contains(where: { ($0.first ?? 0) & 0x1F == 5 }) || (nals.last!.first! & 0x1F) == 1 else {
+                return nil
+            }
+            let tag = nals.last!.last!
+            decoded.append(tag)
+            return tag
+        }
+        let gap = try LiveVideoDrain.run(needKey: &needKey, poll: {
+            queue.isEmpty ? nil : queue.removeFirst()
+        }, decode: decode)
+        XCTAssertEqual(decoded, [1], "only the pre-gap picture decodes")
+        XCTAssertEqual(gap.dropped, 2)
+        XCTAssertTrue(needKey, "gap + parameter-only unit leave the keyframe wait armed")
+        XCTAssertEqual(gap.latest, 1)
+
+        var queue2 = [idr]
+        let key = try LiveVideoDrain.run(needKey: &needKey, poll: {
+            queue2.isEmpty ? nil : queue2.removeFirst()
+        }, decode: decode)
+        XCTAssertEqual(decoded, [1, 9])
+        XCTAssertEqual(key.latest, 9)
+        XCTAssertFalse(needKey, "a decoded keyframe picture clears the wait")
     }
 
     func testCameraStatsGate() {

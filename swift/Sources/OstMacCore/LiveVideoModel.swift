@@ -64,9 +64,12 @@ public final class LiveVideoModel: ObservableObject {
                 try? await Task.sleep(nanoseconds: delay * 1_000_000)
                 guard token.alive(gen) else { return }
                 do {
-                    // Every queued unit decodes in order (no reference
-                    // frame is skipped); only the newest picture shows.
-                    let tick = try LiveVideoDrain.run(needKey: &needKey, poll: { () throws -> [Data]? in
+                    // Every queued unit decodes in FIFO order (no
+                    // reference frame is skipped); only the newest
+                    // picture shows. Core-side drops ride along so the
+                    // drain can wait for a keyframe after a gap.
+                    let tick = try LiveVideoDrain.run(needKey: &needKey, poll: {
+                        () throws -> LiveVideoDrain.Unit? in
                         guard token.alive(gen) else { return nil }
                         let poll: IncomingPoll
                         if let source {
@@ -74,7 +77,11 @@ public final class LiveVideoModel: ObservableObject {
                         } else {
                             poll = try RustCore.videoPollIncoming()
                         }
-                        return poll.au?.nals
+                        guard let au = poll.au else {
+                            guard poll.dropped > 0 else { return nil }
+                            return LiveVideoDrain.Unit(nals: [], droppedBefore: poll.dropped)
+                        }
+                        return LiveVideoDrain.Unit(nals: au.nals, droppedBefore: poll.dropped)
                     }, decode: { nals in
                         do {
                             return try decoder.decode(nals: nals)

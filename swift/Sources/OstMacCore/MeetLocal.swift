@@ -75,6 +75,20 @@ public struct LiveCaptionsLog: Equatable, Sendable {
         if lines.count > Self.maxLines { lines.removeFirst(lines.count - Self.maxLines) }
     }
 
+    /// Record one engine callback: cumulative partials replace the
+    /// in-progress line instead of stacking as separate lines; a final
+    /// seals the in-progress line in place (a final with no partial
+    /// before it appends). The cap still applies.
+    public mutating func updateCurrent(_ text: String, isFinal: Bool) {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { return }
+        if let last = lines.last, !last.isFinal {
+            lines[lines.count - 1] = LiveCaptionLine(text: t, isFinal: isFinal)
+        } else {
+            append(t, isFinal: isFinal)
+        }
+    }
+
     public mutating func clear() { lines.removeAll() }
 
     /// What the overlay shows: the newest lines.
@@ -395,6 +409,9 @@ public final class LiveCaptionsEngine: NSObject {
     private var task: (any CaptionsRecognitionTask)?
     private let audioPipe: any CaptionsAudioPipe
     private let recognitionPipe: any CaptionsRecognitionPipe
+    /// Start generation: recognizer callbacks from a stopped run never
+    /// reach `onLine`/`onError` (review-vid2 V5: late callbacks).
+    private var generation = 0
 
     public init(
         audioPipe: (any CaptionsAudioPipe)? = nil,
@@ -443,8 +460,9 @@ public final class LiveCaptionsEngine: NSObject {
             removeTapAndRequest()
             return false
         }
-        guard let task = recognitionPipe.startTask(request: request, onResult: { [weak self] result, error in
-            Task { @MainActor [weak self] in self?.handleResult(result, error: error) }
+        let gen = generation
+        guard let task = recognitionPipe.startTask(request: request, onResult: { [weak self, gen] result, error in
+            Task { @MainActor [weak self, gen] in self?.handleResult(result, error: error, gen: gen) }
         }) else {
             fail("Live captions could not start speech recognition")
             removeTapAndRequest()
@@ -456,8 +474,10 @@ public final class LiveCaptionsEngine: NSObject {
     }
 
     /// Stops recognition and releases the mic tap. Always removes an
-    /// installed tap, even when start never reached `running`.
+    /// installed tap, even when start never reached `running`. Bumps the
+    /// generation so late recognizer callbacks cannot publish.
     public func stop() {
+        generation += 1
         let hadTask = task != nil
         if tapInstalled {
             audioPipe.removeTap()
@@ -472,7 +492,9 @@ public final class LiveCaptionsEngine: NSObject {
         request = nil
     }
 
-    private func handleResult(_ result: SFSpeechRecognitionResult?, error: Error?) {
+    private func handleResult(_ result: SFSpeechRecognitionResult?, error: Error?, gen: Int) {
+        // Late callback from a stopped run: never publish, never fail.
+        guard gen == generation else { return }
         if let error {
             // Terminal recognition error: stop the mic, don't spin.
             fail("Live captions stopped: \(error.localizedDescription)")

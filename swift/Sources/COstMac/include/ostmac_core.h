@@ -886,16 +886,19 @@ char *ostmac_call_speaker(const char *name);
 // the oldest unit. Returns {ok, queued}. Caller frees.
 char *ostmac_video_send_push_bytes(const uint8_t *data, size_t len);
 
-// Drain the newest incoming access unit into a framed NAL payload:
-// 1 = AU present (*out set, caller frees with ostmac_bytes_free),
-// 0 = none (*out NULL), -1 = null out-param. *dropped counts the stale
-// units discarded ahead of the newest.
+// Drain the oldest incoming access unit (FIFO decode order: the host
+// decodes every unit; only the newest decoded picture is shown) into a
+// framed NAL payload: 1 = AU present (*out set, caller frees with
+// ostmac_bytes_free), 0 = none (*out NULL), -1 = null out-param.
+// *dropped counts the units lost (overflow, packet loss) since the last
+// poll: the host must wait for a keyframe after any loss, because a
+// reference it never decoded cannot be repaired by draining faster.
 int ostmac_video_poll_incoming_bytes(uint8_t **out, size_t *out_len, int *dropped);
 
 // Meeting video (meetvideo): per-source incoming queues keyed by the
 // source's MSI (mixer CSRC, or the MSI subscribed into that SSRC slot),
-// else its SSRC. Same contract as ostmac_video_poll_incoming_bytes for
-// one source.
+// else its SSRC. Same FIFO + dropped contract as
+// ostmac_video_poll_incoming_bytes for one source.
 int ostmac_video_poll_source_bytes(uint32_t source, uint8_t **out, size_t *out_len, int *dropped);
 
 // Video sources seen this call: {ok, sources:[{id, frames, age_ms}]}.

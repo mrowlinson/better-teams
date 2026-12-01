@@ -52,6 +52,126 @@ final class CallVideoPlanTests: XCTestCase {
         XCTAssertEqual(MeetingVideoPlan.assignSlots(previous: [5], wanted: [], lead: nil), [])
     }
 
+    // MARK: - review-vid2 V8 (model behavior; synthetic polls only)
+
+    private func v8roster(_ callID: String, _ parts: [CallRosterParticipant],
+                          lobby: [CallLobbyParticipant]? = nil) -> CallRosterPoll {
+        CallRosterPoll(ok: true, callId: callID, updates: 1, participants: parts,
+                       dominantMsi: nil, dominantId: nil, log: [], lobby: lobby)
+    }
+
+    private func v8person(_ id: String, msi: UInt32?, videoOn: Bool = true) -> CallRosterParticipant {
+        CallRosterParticipant(id: id, name: id, audioMsi: (msi ?? 0) + 100,
+                              videoMsi: msi, videoOn: videoOn)
+    }
+
+    private func v8sources(_ msis: [UInt32], ageMs: UInt64 = 10) -> VideoSourcesPoll {
+        VideoSourcesPoll(ok: true, sources: msis.map { .init(id: $0, frames: 5, ageMs: ageMs) })
+    }
+
+    /// V8: the cap clamps to 9; slots move only on subscribe success
+    /// (commit-or-retry) while decoders run off the staged plan at once.
+    @MainActor
+    func testV8CapClampedAndSubscribeCommits() async {
+        XCTAssertEqual(MeetingVideoModel(demo: false, cap: 99).cap, 9)
+        XCTAssertEqual(MeetingVideoModel(demo: false, cap: 0).cap, 1)
+        let m = MeetingVideoModel(demo: false)
+        m.running = true
+        m.apply(roster: v8roster("c1", [v8person("a", msi: 12), v8person("b", msi: 22)]),
+                sources: v8sources([12, 22]), media: nil)
+        XCTAssertEqual(m.videos.values.filter(\.running).count, 2,
+                       "decoders run off the staged plan at once")
+        XCTAssertTrue(m.slots.isEmpty, "slots wait for the subscribe ack")
+        var waited = 0
+        while m.slots != [12, 22], waited < 200 {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+            waited += 1
+        }
+        XCTAssertEqual(m.slots, [12, 22], "staged plan committed on success")
+        m.stop()
+    }
+
+    /// V8: a source that stops flowing (ageMs past the freshness bound)
+    /// stops its decoder even while still subscribed.
+    @MainActor
+    func testV8StaleSourceStopsDecoder() {
+        let m = MeetingVideoModel(demo: false)
+        m.running = true
+        let a = v8person("a", msi: 12)
+        m.apply(roster: v8roster("c1", [a]), sources: v8sources([12]), media: nil)
+        XCTAssertEqual(m.videos.values.filter(\.running).count, 1)
+        m.apply(roster: v8roster("c1", [a]), sources: v8sources([12], ageMs: 60_000), media: nil)
+        XCTAssertTrue(m.videos.isEmpty, "stale subscribed source: decoder dropped")
+        m.stop()
+    }
+
+    /// V8: a video-on tile whose source changed to nil stops its decoder.
+    @MainActor
+    func testV8NilSourceStopsDecoder() {
+        let m = MeetingVideoModel(demo: false)
+        m.running = true
+        m.apply(roster: v8roster("c1", [v8person("a", msi: 12)]), sources: v8sources([12]), media: nil)
+        XCTAssertEqual(m.videos.values.filter(\.running).count, 1)
+        m.apply(roster: v8roster("c1", [v8person("a", msi: nil)]), sources: v8sources([]), media: nil)
+        XCTAssertTrue(m.videos.isEmpty, "sourceless tile: decoder dropped")
+        m.stop()
+    }
+
+    /// V8: live decoders are bounded by the cap, independent of how many
+    /// subscriptions are out (12 cameras, 9 decode).
+    @MainActor
+    func testV8DecoderBoundIndependentOfSubs() {
+        let m = MeetingVideoModel(demo: false)
+        m.running = true
+        let msis = (1 ... 12).map { UInt32($0 * 10 + 2) }
+        let parts = msis.enumerated().map { e in v8person("p\(e.offset)", msi: e.element) }
+        m.apply(roster: v8roster("c1", parts), sources: v8sources(msis), media: nil)
+        XCTAssertEqual(m.videos.count, 9, "only the cap's worth of tiles decode")
+        XCTAssertEqual(m.videos.values.filter(\.running).count, 9,
+                       "decoder bound is the cap, not the subscription count")
+        m.stop()
+    }
+
+    /// V8: a new call id resets the room — the lobby announces again
+    /// instead of inheriting the old call's seen set.
+    @MainActor
+    func testV8CallChangeResetsRoom() {
+        let m = MeetingVideoModel(demo: false)
+        m.running = true
+        var arrivals: [String] = []
+        m.lobbyQueue.onArrival = { arrivals.append($0.id) }
+        let waiter = [CallLobbyParticipant(id: "g", name: "test")]
+        m.apply(roster: v8roster("c1", [v8person("a", msi: 12)], lobby: waiter),
+                sources: v8sources([12]), media: nil)
+        XCTAssertEqual(arrivals, ["g"])
+        m.apply(roster: v8roster("c2", [v8person("b", msi: 22)], lobby: waiter),
+                sources: v8sources([22]), media: nil)
+        XCTAssertEqual(arrivals, ["g", "g"], "new call: waiter announces again")
+        XCTAssertEqual(m.roster.map(\.id), ["b"])
+        XCTAssertEqual(m.videos["b"]?.running, true, "new call's flowing tile decodes")
+        m.stop()
+    }
+
+    /// V8: stop clears roster, pins, slots, decoders, share, and lobby.
+    @MainActor
+    func testV8StopResetsRoom() {
+        let m = MeetingVideoModel(demo: false)
+        m.running = true
+        m.apply(roster: v8roster("c1", [v8person("a", msi: 12)],
+                                 lobby: [CallLobbyParticipant(id: "g", name: "test")]),
+                sources: v8sources([12]), media: nil)
+        m.pin("a")
+        XCTAssertFalse(m.roster.isEmpty)
+        m.stop()
+        XCTAssertTrue(m.roster.isEmpty, "stop clears the roster")
+        XCTAssertTrue(m.slots.isEmpty, "stop clears the request")
+        XCTAssertNil(m.pinnedID, "stop clears the pin")
+        XCTAssertTrue(m.videos.isEmpty, "stop removes the decoders")
+        XCTAssertNil(m.shareVideo, "stop clears the share")
+        XCTAssertTrue(m.lobbyQueue.waiting.isEmpty, "stop clears the lobby")
+        XCTAssertFalse(m.running)
+    }
+
     /// msg-s4d R12: stale camera deliveries age out of the plan; the
     /// retry backs off 1s/2s/4s/8s.
     func testStaleSourcesAgeOutAndRetryBacksOff() {

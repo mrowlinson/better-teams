@@ -613,10 +613,10 @@ public final class CallSession {
     private func startCaptionsEngine() {
         guard captionsEngine == nil else { return }
         let engine = LiveCaptionsEngine()
-        engine.onLine = { [weak self] text, _ in
+        engine.onLine = { [weak self] text, isFinal in
             guard let self else { return }
             var log = captions
-            log.append(text)
+            log.updateCurrent(text, isFinal: isFinal)
             captions = log
         }
         // A refused/failed engine must not present a live captions toggle:

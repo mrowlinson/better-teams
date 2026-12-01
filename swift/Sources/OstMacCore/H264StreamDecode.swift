@@ -25,24 +25,38 @@ public final class H264StreamDecoder {
     }
 
     /// Decode one access unit (raw NALs, no start codes) to a CGImage.
-    /// Nil when the AU holds no slice NALs (params cached for the next AU).
+    /// SPS and PPS are tracked independently, so parameters split across
+    /// AUs still arm the session; VCL pictures decode in AU order while
+    /// non-picture metadata (SEI, AUD, …) never reaches the decoder. Nil
+    /// when the AU holds no slice NALs (params cached for the next AU).
     /// Call from one serial queue (matches the video poll loop).
     public func decode(nals: [Data]) throws -> CGImage? {
+        // NAL budget before any UInt32 conversion (mirrors NalFraming).
+        guard nals.count <= NalFraming.maxNALs else {
+            throw H264DecodeError.badNALs("too many NALs")
+        }
         var slices: [Data] = []
-        var newSps: Data?
-        var newPps: Data?
+        var changed = false
         for nal in nals {
-            guard let first = nal.first else { continue }
+            guard let first = nal.first else {
+                throw H264DecodeError.badNALs("empty NAL")
+            }
+            guard nal.count <= NalFraming.maxBytes else {
+                throw H264DecodeError.badNALs("NAL over size budget")
+            }
             switch first & 0x1F {
-            case 7: newSps = nal
-            case 8: newPps = nal
-            default: slices.append(nal)
+            case 7:
+                if nal != sps { sps = nal; changed = true }
+            case 8:
+                if nal != pps { pps = nal; changed = true }
+            case 1, 2, 3, 4, 5:
+                slices.append(nal)
+            default:
+                continue // SEI, AUD, filler: metadata, never a picture
             }
         }
-        if let newSps, let newPps, (newSps != sps || newPps != pps) {
-            try rebuildSession(sps: newSps, pps: newPps)
-            sps = newSps
-            pps = newPps
+        if let sps, let pps, (changed || session == nil) {
+            try rebuildSession(sps: sps, pps: pps)
         }
         guard !slices.isEmpty else { return nil }
         guard session != nil else {
@@ -51,9 +65,10 @@ public final class H264StreamDecoder {
         return try decodeSlices(slices)
     }
 
+    /// Build the replacement format + session first; only on full success
+    /// retire the old session. A failed rebuild therefore keeps the
+    /// previous session decodable and retries on the next AU.
     private func rebuildSession(sps: Data, pps: Data) throws {
-        if let session { VTDecompressionSessionInvalidate(session) }
-        self.session = nil
         var formatDesc: CMFormatDescription?
         let spsArr = sps.withUnsafeBytes { Array($0.bindMemory(to: UInt8.self)) }
         let ppsArr = pps.withUnsafeBytes { Array($0.bindMemory(to: UInt8.self)) }
@@ -80,13 +95,14 @@ public final class H264StreamDecoder {
         guard status == noErr, let formatDesc else {
             throw H264DecodeError.format(status)
         }
-        paramDesc = formatDesc
         // HWACCEL: hardware decoder required (logged software fallback);
         // IOSurface BGRA out, wrapped into a CGImage without a copy.
         guard let made = HWVideo.makeDecompressionSession(format: formatDesc, path: path) else {
             throw H264DecodeError.session(-1)
         }
-        session = made.session
+        if let session { VTDecompressionSessionInvalidate(session) }
+        self.session = made.session
+        paramDesc = formatDesc
     }
 
     private func decodeSlices(_ slices: [Data]) throws -> CGImage {

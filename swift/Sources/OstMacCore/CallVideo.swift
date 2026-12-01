@@ -309,7 +309,8 @@ public final class MeetingVideoModel: ObservableObject {
     /// Age of the newest share frame (nil: none this call).
     private var shareAgeMs: UInt64?
     public let demo: Bool
-    public private(set) var running = false
+    /// Internal setter for tests (production toggles via start/stop).
+    public internal(set) var running = false
     /// Requested sources in slot order (live only).
     public private(set) var slots: [UInt32] = []
     /// Subscribed-but-unconfirmed plan (commit-or-retry: `slots` only
@@ -323,7 +324,9 @@ public final class MeetingVideoModel: ObservableObject {
     /// Verified roster call (nil until the first verified poll): polls
     /// for another call reset the plan instead of mixing it in.
     private var activeCallID: String?
-    private let cap: Int
+    /// Remote-camera cap, clamped to `maxVideoTiles` in init.
+    /// Internal for tests.
+    let cap: Int
     private var demoTurn = 0
     private var tick = 0
     private nonisolated let loopToken = LiveLoopToken()
@@ -333,7 +336,7 @@ public final class MeetingVideoModel: ObservableObject {
 
     public init(demo: Bool, cap: Int = MeetingVideoPlan.maxVideoTiles, lobby: MeetingLobbyModel? = nil) {
         self.demo = demo
-        self.cap = cap
+        self.cap = min(max(1, cap), MeetingVideoPlan.maxVideoTiles)
         self.lobbyQueue = lobby ?? MeetingLobbyModel()
     }
 
@@ -378,7 +381,8 @@ public final class MeetingVideoModel: ObservableObject {
         }
     }
 
-    /// Stops polling and every decoder; clears the core subscription.
+    /// Stops polling and resets the room (decoders, share, roster, pins,
+    /// slots, lobby); clears the core subscription.
     public func stop() {
         _ = loopToken.next()
         subscribeGen &+= 1
@@ -386,12 +390,31 @@ public final class MeetingVideoModel: ObservableObject {
         subscribeAttempt = 0
         guard running else { return }
         running = false
-        for v in videos.values { v.stop() }
-        shareVideo?.stop()
-        guard !demo else { return }
-        slots = []
-        _ = try? RustCore.videoSubscribe([])
+        resetRoom()
         CallVideoLog.note("meeting video: stop")
+    }
+
+    /// Clears every per-call room state. Stop and call-ID change share
+    /// it; the poll loop and `running` are untouched (callers already
+    /// bumped the subscribe generation, so in-flight subscribes cannot
+    /// land after this).
+    private func resetRoom() {
+        pendingSlots = nil
+        subscribeAttempt = 0
+        for v in videos.values { v.stop() }
+        videos = [:]
+        shareVideo?.stop()
+        shareVideo = nil
+        roster = []
+        sources = []
+        slots = []
+        pinnedID = nil
+        dominantID = nil
+        shareAgeMs = nil
+        lobbyQueue.update([])
+        guard !demo else { return }
+        _ = try? RustCore.videoSubscribe([])
+        CallVideoLog.note("meeting video: reset")
     }
 
     /// Pin (spotlight) a tile, or unpin with nil.
@@ -422,21 +445,12 @@ public final class MeetingVideoModel: ObservableObject {
         demoPresenting = true
     }
 
-    /// A new call id: drop every decoder, subscription and tile so the
-    /// next poll cannot mix two calls' plans.
+    /// A new call id: drop every decoder, subscription, tile, and lobby
+    /// waiter so the next poll cannot mix two calls' plans (a waiter
+    /// from the old call must announce again to banner anew).
     private func resetForCall(_ callID: String) {
         subscribeGen &+= 1
-        pendingSlots = nil
-        subscribeAttempt = 0
-        for v in videos.values { v.stop() }
-        videos = [:]
-        shareVideo?.stop()
-        shareVideo = nil
-        slots = []
-        sources = []
-        shareAgeMs = nil
-        pinnedID = nil
-        dominantID = nil
+        resetRoom()
         activeCallID = callID
         CallVideoLog.note("meeting video: new call")
     }
@@ -487,8 +501,9 @@ public final class MeetingVideoModel: ObservableObject {
         replan()
     }
 
-    /// Requests the planned sources (on change only) and matches the
-    /// decoders to the tiles.
+    /// Plans the requested sources and matches the decoders to the
+    /// tiles. A plan change stages a commit-or-retry subscribe; `slots`
+    /// only moves on success (see `subscribeNow`).
     private func replan() {
         guard !demo, running else { return }
         let wanted = MeetingVideoPlan.wanted(roster: roster, pinned: pinnedID, dominant: dominantID, cap: cap)
@@ -556,6 +571,11 @@ public final class MeetingVideoModel: ObservableObject {
         }
     }
 
+    /// Matches decoders to tiles. A decoder outside the active-source
+    /// plan is superseded (plan moved on) or stale (aged out) and stops.
+    /// review-vid2 (V8): a planned source that is not freshly flowing
+    /// still runs no decoder — decoders follow flow, not subscriptions —
+    /// and at most `cap` run at once, in tile priority order.
     private func syncDecoders() {
         // The explicit active-source plan: confirmed subscriptions, the
         // in-flight request, and fresh deliveries. A decoder outside it
@@ -566,14 +586,23 @@ public final class MeetingVideoModel: ObservableObject {
         var next = videos
         var changed = false
         var drop: [String] = []
+        var budget = cap
         for t in current {
-            if t.videoOn, let src = t.source, planned.contains(src) {
-                if let v = next[t.id], v.source == src {
+            // Flow gate (V8): `sources` holds only fresh deliveries, so a
+            // subscribed-but-silent source runs no decoder; the budget
+            // bounds live decoding independently of subscriptions.
+            var runnable = false
+            if t.videoOn, let src = t.source, planned.contains(src), sources.contains(src), budget > 0 {
+                runnable = true
+                budget -= 1
+            }
+            if runnable {
+                if let v = next[t.id], v.source == t.source {
                     v.start() // idempotent; resumes after camera-off
                     continue
                 }
                 next[t.id]?.stop()
-                let v = LiveVideoModel(source: src)
+                let v = LiveVideoModel(source: t.source)
                 v.start()
                 next[t.id] = v
                 changed = true

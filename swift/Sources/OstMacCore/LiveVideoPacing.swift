@@ -14,14 +14,33 @@ public enum LiveVideoPacing {
     }
 }
 
-/// One tick of a live decoder: take every queued access unit in order
-/// (a P-frame needs each reference before it, so none is skipped) and
-/// keep only the newest picture for display. After a decode failure the
-/// following units are skipped until a keyframe (SPS / IDR), so a broken
-/// reference never smears. Pure over `poll` / `decode` (unit-tested).
+/// One tick of a live decoder: take every queued access unit in FIFO
+/// decode order (a P-frame needs each reference before it, so none is
+/// skipped) and keep only the newest picture for display. The core
+/// reports how many units it dropped (overflow, packet loss) ahead of
+/// each poll: any loss arms the skip-until-keyframe state, because a
+/// reference the decoder never saw cannot be repaired by draining
+/// faster. After a decode failure the following units are likewise
+/// skipped until a keyframe (SPS / IDR). A parameter-only unit that
+/// decodes to no picture never clears the keyframe wait: only a decoded
+/// picture proves the reference chain is intact. Pure over `poll` /
+/// `decode` (unit-tested).
 public enum LiveVideoDrain {
     /// Units taken per tick at most (the core queue holds ~1 s).
     public static let maxUnits = 64
+
+    /// One polled queue entry: the unit's NALs (empty when the queue had
+    /// nothing left but is reporting earlier drops) plus the units the
+    /// core dropped since the previous poll.
+    public struct Unit: Sendable {
+        public var nals: [Data]
+        public var droppedBefore: Int
+
+        public init(nals: [Data], droppedBefore: Int = 0) {
+            self.nals = nals
+            self.droppedBefore = droppedBefore
+        }
+    }
 
     public struct Tick<Image> {
         /// The newest decoded picture this tick (nil: nothing new).
@@ -30,6 +49,8 @@ public enum LiveVideoDrain {
         public var units = 0
         /// Pictures decoded.
         public var decoded = 0
+        /// Core-side drops reported ahead of this tick's units.
+        public var dropped = 0
         /// The last decode failure this tick.
         public var error: Error?
     }
@@ -39,20 +60,26 @@ public enum LiveVideoDrain {
         nals.contains { n in n.first.map { [5, 7].contains($0 & 0x1F) } ?? false }
     }
 
-    /// `poll` returns the next queued unit's NALs (nil when empty);
-    /// `needKey` carries the skip-until-keyframe state across ticks.
-    public static func run<Image>(needKey: inout Bool, poll: () throws -> [Data]?,
+    /// `poll` returns the next queued unit in FIFO decode order (nil when
+    /// the queue is empty AND nothing was dropped); `needKey` carries
+    /// the skip-until-keyframe state across ticks.
+    public static func run<Image>(needKey: inout Bool, poll: () throws -> Unit?,
                                   decode: ([Data]) throws -> Image?) throws -> Tick<Image> {
         var tick = Tick<Image>()
-        while tick.units < maxUnits, let nals = try poll() {
+        while tick.units < maxUnits, let unit = try poll() {
             tick.units += 1
-            if needKey, !isKeyframe(nals) { continue }
+            if unit.droppedBefore > 0 {
+                tick.dropped += unit.droppedBefore
+                needKey = true
+            }
+            guard !unit.nals.isEmpty else { continue }
+            if needKey, !isKeyframe(unit.nals) { continue }
             do {
-                if let img = try decode(nals) {
+                if let img = try decode(unit.nals) {
                     tick.latest = img
                     tick.decoded += 1
+                    needKey = false
                 }
-                needKey = false
             } catch {
                 needKey = true
                 tick.error = error

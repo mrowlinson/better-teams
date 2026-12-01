@@ -133,6 +133,58 @@ final class LiveAvTests: XCTestCase {
         XCTAssertThrowsError(try dec.decode(nals: [Data([0x65, 0x00, 0x01])]))
     }
 
+    private func streamKeyParts() throws -> (sps: Data, pps: Data, slices: [Data]) {
+        let enc = try XCTUnwrap(H264StreamEncoder(width: 320, height: 240))
+        let key = try enc.encode(bgra: markerFrame())
+        let sps = try XCTUnwrap(key.first { ($0.first ?? 0) & 0x1F == 7 })
+        let pps = try XCTUnwrap(key.first { ($0.first ?? 0) & 0x1F == 8 })
+        let slices = key.filter {
+            let t = ($0.first ?? 0) & 0x1F
+            return t >= 1 && t <= 5
+        }
+        XCTAssertFalse(slices.isEmpty)
+        return (sps, pps, slices)
+    }
+
+    /// V7: parameters split across AUs arm the session. Pre-fix this threw
+    /// "no SPS/PPS seen yet" (both halves had to ride one AU).
+    func testStreamDecodeSplitParamsAcrossAUs() throws {
+        let (sps, pps, slices) = try streamKeyParts()
+        let dec = H264StreamDecoder()
+        XCTAssertNil(try dec.decode(nals: [sps]), "SPS-only AU: params, no picture")
+        XCTAssertNil(try dec.decode(nals: [pps]), "PPS-only AU completes the pair")
+        let img = try XCTUnwrap(try dec.decode(nals: slices))
+        XCTAssertEqual(img.width, 320)
+        XCTAssertEqual(img.height, 240)
+    }
+
+    /// V7: a failed rebuild keeps the previous session (build-then-swap),
+    /// and repeating the valid pair rebuilds instead of sticking at nil.
+    func testStreamDecodeFailedRebuildKeepsSession() throws {
+        let (sps, pps, slices) = try streamKeyParts()
+        let dec = H264StreamDecoder()
+        let first = try XCTUnwrap(try dec.decode(nals: [sps, pps] + slices))
+        XCTAssertEqual(first.width, 320)
+        // Corrupt SPS (bare NAL header, empty body): the rebuild must
+        // fail (probed: VideoToolbox returns -12714, no format).
+        let badSps = Data([0x67])
+        XCTAssertThrowsError(try dec.decode(nals: [badSps, pps]),
+                             "corrupt params cannot build a session")
+        // The valid pair again: the failed attempt left no stuck nil.
+        let again = try XCTUnwrap(try dec.decode(nals: [sps, pps] + slices))
+        XCTAssertEqual(again.width, 320)
+        XCTAssertEqual(again.height, 240)
+    }
+
+    /// V7: malformed units reject before any UInt32 conversion.
+    func testStreamDecodeRejectsMalformedNals() {
+        let dec = H264StreamDecoder()
+        XCTAssertThrowsError(try dec.decode(nals: [Data()]), "empty NAL")
+        XCTAssertThrowsError(
+            try dec.decode(nals: Array(repeating: Data([0x61]), count: NalFraming.maxNALs + 1)),
+            "over the NAL count budget")
+    }
+
     /// Full join proof (offline): stream-encode -> send_push -> engine
     /// packetize/SRTP/depacketize -> poll incoming -> stream-decode -> image.
     func testLiveLoopbackEndToEnd() throws {
