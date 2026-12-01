@@ -96,6 +96,9 @@ final class FilesSection: SectionProvider, InspectorCapable {
         if m.options.demo, evidence.offline { m.setConnection(.offline) }
         let source = sel?.path.first.flatMap(FilesSource.init(key:)) ?? .recent
         if case .channel(let id) = source, library.chatID != id {
+            // D1: bind the library uploader to the active account (queued
+            // uploads carry it; completions for a stale account stay out).
+            library.accountID = m.app?.accounts.activeID
             if m.options.demo {
                 library.showDemo(chatID: id, files: DemoData.sharedFiles(for: id))
             } else {

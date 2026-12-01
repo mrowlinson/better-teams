@@ -288,25 +288,29 @@ public enum CoreReads {
         _ path: String, code: String, token: String, http: any ReadFetcher
     ) throws -> Data {
         guard let url = URL(string: graphBase + path) else {
-            throw CoreCallError.failed("\(code): bad Graph path \(path)")
+            // The path can carry ids the caller interpolated: log the
+            // redacted template, never the raw path.
+            throw CoreCallError.failed("\(code): bad Graph path \(Log.pathTemplate(graphBase + path))")
         }
+        let route = Log.pathTemplate(url.absoluteString)
         let resp: ReadHTTPResponse
         do {
             resp = try http.get(
                 url: url, headers: ["Authorization": "Bearer \(token)"]
             )
         } catch {
-            throw CoreCallError.failed("\(code): GET \(url) failed: \(error)")
+            throw CoreCallError.failed("\(code): GET \(route) failed: \(Log.sanitizedError(String(describing: error)))")
         }
         if resp.status == 401 {
             throw CoreCallError.failed(
-                "\(code): 401 Unauthorized for \(url). Token may be invalid -- run 'teams-cli login'."
+                "\(code): 401 Unauthorized for \(route). Token may be invalid -- run 'teams-cli login'."
             )
         }
         if !(200 ... 299).contains(resp.status) {
-            let body = String(data: resp.data, encoding: .utf8) ?? ""
+            let errCode = Log.errorCode(from: resp.data)
             throw CoreCallError.failed(
-                "\(code): HTTP \(resp.status) for \(url): \(body)"
+                errCode.isEmpty ? "\(code): HTTP \(resp.status) for \(route)"
+                    : "\(code): HTTP \(resp.status) for \(route): \(errCode)"
             )
         }
         return resp.data
@@ -604,23 +608,27 @@ public enum CoreReads {
         headers: [String: String], http: any ReadFetcher
     ) throws -> Data {
         guard let url = URL(string: urlString) else {
-            throw CoreCallError.failed("\(code): bad URL \(urlString)")
+            throw CoreCallError.failed("\(code): bad URL")
         }
+        // Route template + sanitized code only: raw URLs and bodies can
+        // carry signed URLs, device secrets or user content.
+        let route = Log.pathTemplate(urlString)
         let resp: ReadHTTPResponse
         do {
             resp = try http.get(url: url, headers: headers)
         } catch {
-            throw CoreCallError.failed("\(code): GET \(url) failed: \(error)")
+            throw CoreCallError.failed("\(code): GET \(route) failed: \(Log.sanitizedError(String(describing: error)))")
         }
         if resp.status == 401 {
             throw CoreCallError.failed(
-                "\(code): 401 Unauthorized for \(url). Token may be invalid -- run 'teams-cli login'."
+                "\(code): 401 Unauthorized for \(route). Token may be invalid -- run 'teams-cli login'."
             )
         }
         if !(200 ... 299).contains(resp.status) {
-            let body = String(data: resp.data, encoding: .utf8) ?? ""
+            let errCode = Log.errorCode(from: resp.data)
             throw CoreCallError.failed(
-                "\(code): HTTP \(resp.status) for \(url): \(body)"
+                errCode.isEmpty ? "\(code): HTTP \(resp.status) for \(route)"
+                    : "\(code): HTTP \(resp.status) for \(route): \(errCode)"
             )
         }
         return resp.data

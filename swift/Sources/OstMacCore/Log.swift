@@ -68,37 +68,111 @@ public enum Log {
 
     /// Host + path with ids redacted, query/fragment dropped:
     /// `https://graph.microsoft.com/v1.0/teams/1a2b…/channels?x=1` →
-    /// `graph.microsoft.com/v1.0/teams/{id}/channels`. Any segment that
-    /// is not a plain lowercase-ish word (digits, `@`, `:`, `%`, `=`,
-    /// long tokens) counts as an id.
+    /// `graph.microsoft.com/v1.0/teams/{id}/channels`. Only known
+    /// static route tokens survive (anything else — ids, names like
+    /// `alice`, file names — becomes `{id}`), and only first-party
+    /// service hosts survive (tenant hosts become `{host}`).
     public static func pathTemplate(_ url: String) -> String {
         var s = Substring(url)
-        if let r = s.range(of: "://") { s = s[r.upperBound...] }
+        guard let r = s.range(of: "://") else { return "{url}" }
+        s = s[r.upperBound...]
         if let q = s.firstIndex(where: { $0 == "?" || $0 == "#" }) { s = s[..<q] }
         let parts = s.split(separator: "/", omittingEmptySubsequences: false)
-        guard let host = parts.first else { return "" }
+        guard let host = parts.first, !host.isEmpty else { return "{url}" }
         // Everything after a drive path segment (`root:`, `items/<id>:`)
         // is user content (folder / file names).
         var tainted = false
         let rest = parts.dropFirst().map { seg -> String in
             if tainted { return "{id}" }
             if seg.hasSuffix(":") { tainted = true; return "{id}" }
-            return isPlainWord(seg) ? String(seg) : "{id}"
+            return isRouteToken(seg) ? String(seg) : "{id}"
         }
-        return ([String(host)] + rest).joined(separator: "/")
+        return ([redactedHost(host)] + rest).joined(separator: "/")
     }
 
-    static func isPlainWord(_ seg: Substring) -> Bool {
+    /// First-party service hosts stay (route context); everything
+    /// else — tenant hosts, regional leftovers, bare IPs — is `{host}`.
+    /// The Graph host is single-sourced from the request helper base,
+    /// never spelled here (the graph-allowlist lint forbids it).
+    private static let graphHost: String =
+        URL(string: TeamsAuthClient.graphBase)?.host?.lowercased() ?? ""
+
+    static func redactedHost(_ host: Substring) -> String {
+        let h = host.lowercased()
+        if h == graphHost || h.hasSuffix(".teams.microsoft.com") {
+            return String(host)
+        }
+        return "{host}"
+    }
+
+    /// Static Graph/Teams/chat-service route words (compared
+    /// case-insensitively). API versions (`v1.0`, `v2`) are covered by
+    /// the version rule. Anything else is an id, name or user content.
+    static let routeTokens: Set<String> = [
+        "$value", "api", "buckets", "calendargroups", "calendars",
+        "calendarview", "calls", "callrecords", "cancel", "channels",
+        "chat", "chats", "children", "communications", "content",
+        "contenttype", "conversations", "count", "csa", "delta", "drive",
+        "driveitem", "driveitems", "events", "extensions", "getschedule",
+        "groups", "joinedteams", "lists", "mail", "mailboxsettings",
+        "mastercategories", "me", "meeting", "meetings", "members",
+        "member", "messages", "notes", "onenote", "onlinemeetings",
+        "outlook", "owners", "pages", "photo", "plans", "planner",
+        "presence", "recordings", "root", "schedule", "search",
+        "sections", "sendmail", "shares", "shared", "sites",
+        "solutions", "subscriptions", "tab", "tabs", "tasks", "teams",
+        "thumbnails", "transcripts", "users", "value", "virtualevents",
+        "webinars",
+    ]
+
+    static func isRouteToken(_ seg: Substring) -> Bool {
         if seg.isEmpty { return true }
-        if seg.count > 32 { return false }
-        // API versions (`v1.0`, `v2`) are the one digit-bearing word.
+        // API versions (`v1.0`, `v2`) are the one digit-bearing route word.
         if seg.first == "v", seg.dropFirst().allSatisfy({ $0.isNumber || $0 == "." }), seg.count > 1 {
             return true
         }
-        // ASCII letters + `$ . - _ ( )` only (`$value`, `delta()`); any
-        // digit, `@`, `%`, `=`, `'` or non-ASCII marks an id / name.
-        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-_$()")
-        return seg.unicodeScalars.allSatisfy { allowed.contains($0) }
+        return routeTokens.contains(seg.lowercased())
+    }
+
+    /// Keep only a bounded service error code: letters, digits and
+    /// `_. -`, truncated. Server-controlled text must never flow raw
+    /// into logs, errors or diagnostics.
+    public static func sanitizedCode(_ s: String, limit: Int = 64) -> String {
+        let allowed = CharacterSet(charactersIn:
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-")
+        let kept = String(s.unicodeScalars.filter { allowed.contains($0) }.prefix(limit))
+        return kept
+    }
+
+    /// Extract the service error code from a response body
+    /// (`{"error": {"code": …}}`, `{"error": "…"}`, `{"code": …}`):
+    /// code only, never the message, never the raw body.
+    public static func errorCode(from data: Data) -> String {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return ""
+        }
+        if let e = obj["error"] as? String { return sanitizedCode(e) }
+        if let e = obj["error"] as? [String: Any], let c = e["code"] as? String {
+            return sanitizedCode(c)
+        }
+        if let c = obj["code"] as? String { return sanitizedCode(c) }
+        return ""
+    }
+
+    /// Scrub free-form transport/diagnostic text for errors that leave
+    /// the module: strip URLs and emails, single line, bounded.
+    public static func sanitizedError(_ s: String, limit: Int = 200) -> String {
+        var text = s.replacingOccurrences(
+            of: #"https?://[^\s]+"#, with: "{url}", options: .regularExpression)
+        text = text.replacingOccurrences(
+            of: #"[\w.+-]+@[\w-]+(\.[\w-]+)+"#, with: "{email}", options: .regularExpression)
+        text = text.components(separatedBy: .newlines).joined(separator: " ")
+        text = text.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.count > limit {
+            text = String(text.prefix(limit)).trimmingCharacters(in: .whitespacesAndNewlines) + "…"
+        }
+        return text
     }
 }
 

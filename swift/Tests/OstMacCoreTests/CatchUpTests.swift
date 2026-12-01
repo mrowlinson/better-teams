@@ -16,6 +16,10 @@ final class CatchUpTests: XCTestCase {
         // Isolated persistence per test (never touches the real defaults).
         suite = "test-catchup-\(UUID().uuidString)"
         defaults = UserDefaults(suiteName: suite)!
+        // S9: execution tests run deprecated providers behind the hidden
+        // key (the gate under test). The flag-off regression test below
+        // builds its own suite without it.
+        defaults.set(true, forKey: CatchUp.deprecatedProvidersKey)
     }
 
     override func tearDown() {
@@ -346,6 +350,92 @@ final class CatchUpTests: XCTestCase {
         XCTAssertEqual(keys.loads, 0)
         XCTAssertEqual(keys.saves, 0)
         XCTAssertEqual(store.state, .failed(CatchUpError.off.message))
+    }
+
+    // MARK: - S9: execution gate + transport origin
+
+    /// Without the hidden deprecated-providers key, a deprecated
+    /// provider adopted via config/adopt/selectProvider must not
+    /// execute: no transport touch, no key load, failed with the gate
+    /// error. (The setUp flag covers the key-on path; this suite has none.)
+    func testDeprecatedProviderWithoutFlagNeverExecutes() async {
+        let gatedSuite = "test-catchup-gated-\(UUID().uuidString)"
+        let bare = UserDefaults(suiteName: gatedSuite)!
+        defer { bare.removePersistentDomain(forName: gatedSuite) }
+        let mock = CatchUpCannedTransport(stub: "SHOULD NOT APPEAR")
+        let cliMock = CatchUpCannedTransport(stub: "SHOULD NOT APPEAR")
+        let keys = CountingKeyStore(key: "zk")
+        let store = CatchUpStore(
+            transport: mock, cliTransport: cliMock,
+            defaults: bare, keyStore: keys)
+        XCTAssertFalse(store.deprecatedProvidersEnabled)
+        store.adopt(CatchUpConfig(provider: .openAICompatible, enabled: true, apiKey: "k"))
+        await store.summarize(messages: thread(3))
+        XCTAssertTrue(mock.prompts.isEmpty)
+        XCTAssertTrue(cliMock.prompts.isEmpty)
+        XCTAssertEqual(keys.loads, 0)
+        XCTAssertEqual(store.lastError, .providerDisabled)
+        XCTAssertEqual(store.state, .failed(CatchUpError.providerDisabled.message))
+        // selectProvider can't smuggle one in either.
+        store.selectProvider(.openCodeCLI)
+        await store.summarize(messages: thread(3))
+        XCTAssertTrue(mock.prompts.isEmpty)
+        XCTAssertTrue(cliMock.prompts.isEmpty)
+        XCTAssertEqual(store.state, .failed(CatchUpError.providerDisabled.message))
+    }
+
+    /// The on-device provider always executes, flag or not.
+    func testOnDeviceExecutesWithoutFlag() async {
+        let ondevSuite = "test-catchup-ondev-\(UUID().uuidString)"
+        let bare = UserDefaults(suiteName: ondevSuite)!
+        defer { bare.removePersistentDomain(forName: ondevSuite) }
+        let runner = OnDeviceMockRunner(stub: "TL;DR: local works.")
+        let onDevice = OnDeviceCatchUpTransport(runner: runner, availability: { .available })
+        let store = CatchUpStore(
+            onDeviceTransport: onDevice, defaults: bare,
+            keyStore: CatchUpMemoryKeyStore())
+        store.adopt(CatchUpConfig(provider: .onDevice, enabled: true))
+        await store.summarize(messages: thread(3))
+        XCTAssertEqual(runner.calls.count, 1)
+        XCTAssertEqual(store.state, .loaded("TL;DR: local works."))
+    }
+
+    /// The key-bearing transport rejects anything but HTTPS to a
+    /// concrete host — before any bytes move.
+    func testLiveTransportRequiresHTTPSHost() async {
+        let t = URLSessionCatchUpTransport()
+        for base in ["http://localhost:1234/v1", "http://127.0.0.1:9/v1",
+                     "https://user@example.com/v1", "notaurl://[::1",
+                     "", "https:///v1"] {
+            do {
+                _ = try await t.complete(baseURL: base, apiKey: "k", model: "m", prompt: "hi")
+                XCTFail("expected badURL for \(base)")
+            } catch let e as CatchUpError {
+                XCTAssertEqual(e, .badURL, "base: \(base)")
+            } catch {
+                XCTFail("wrong error for \(base): \(error)")
+            }
+        }
+    }
+
+    /// Redirects stay within the exact origin: no downgrade,
+    /// no cross-host hop, no userinfo injection.
+    func testAllowsRedirectStaysInOrigin() {
+        let from = URL(string: "https://api.example.com/v1/chat/completions")!
+        XCTAssertTrue(CatchUp.allowsRedirect(
+            from: from, to: URL(string: "https://api.example.com/v1/other")))
+        XCTAssertTrue(CatchUp.allowsRedirect(
+            from: from, to: URL(string: "https://API.EXAMPLE.COM/v1/other")))
+        XCTAssertFalse(CatchUp.allowsRedirect(
+            from: from, to: URL(string: "http://api.example.com/v1/other")))
+        XCTAssertFalse(CatchUp.allowsRedirect(
+            from: from, to: URL(string: "https://evil.example.com/v1/other")))
+        XCTAssertFalse(CatchUp.allowsRedirect(
+            from: from, to: URL(string: "https://api.example.com:8443/v1/other")))
+        XCTAssertFalse(CatchUp.allowsRedirect(
+            from: from, to: URL(string: "https://user@api.example.com/v1/other")))
+        XCTAssertFalse(CatchUp.allowsRedirect(from: from, to: nil))
+        XCTAssertFalse(CatchUp.allowsRedirect(from: nil, to: from))
     }
 
     func testExplicitKeyThenClearPropagates() {

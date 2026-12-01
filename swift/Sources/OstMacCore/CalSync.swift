@@ -39,6 +39,14 @@ public enum CalSyncError: Error, Equatable, Sendable {
     case windowTooLarge(requestedDays: Int, maxDays: Int)
     /// Live execution attempted without the explicit enablement flag.
     case liveWritesNotEnabled
+    /// Live execution refused: the plan carries deletes but the current
+    /// config no longer propagates them. Rechecked at execution because
+    /// the flag can change between preview and apply.
+    case deletesDisabled
+    /// Live execution applied one side then failed on the other. Counts
+    /// are per-side checkpoints: `ekApplied`/`graphApplied` ops are
+    /// confirmed on their side; rerun only the unconfirmed side.
+    case partialExecution(ekApplied: Int, graphApplied: Int, side: String)
 }
 
 // MARK: - Config + window
@@ -106,12 +114,14 @@ public struct CalSyncConfig: Sendable, Equatable {
 }
 
 /// Concrete UTC window derived from a validated radius around `now`.
+/// Internal init: only the planner mints windows, so a forged window
+/// can never widen a sync. Tests reach it via `@testable`.
 public struct CalSyncWindow: Sendable, Equatable {
     public let start: Date
     public let end: Date
     public let radiusDays: Int
 
-    public init(radiusDays: Int, now: Date = Date()) {
+    init(radiusDays: Int, now: Date = Date()) {
         self.radiusDays = radiusDays
         let day: TimeInterval = 86_400
         start = now.addingTimeInterval(-day * Double(radiusDays))
@@ -136,6 +146,11 @@ public struct CalSyncLogEntry: Sendable, Equatable {
 // MARK: - Graph delta-read shapes (transport-agnostic)
 
 /// One event row from a Graph calendar delta feed.
+///
+/// Absent vs explicitly cleared: `nil` means the delta feed did not
+/// supply the field — the planner preserves the cached value. A
+/// non-nil value (even an empty string) means the feed supplied it and
+/// the planner patches it through, clearing whatever was cached.
 public struct GraphDeltaEvent: Sendable, Equatable {
     public let id: String
     public let subject: String?
@@ -269,13 +284,27 @@ public struct HeldDelete: Sendable, Equatable {
 // MARK: - Sinks (write targets; mocks only in this lane)
 
 /// Applies ops TO the EventKit side. Mock only in this lane.
+///
+/// Ops must be idempotent: every op is keyed by a stable id
+/// (graphID/localID), so re-applying a plan converges instead of
+/// duplicating. The executor additionally skips empty op lists, so an
+/// idle plan makes zero sink calls.
 public protocol EKSink: Sendable {
+    /// Account whose EventKit store this sink writes. The executor
+    /// authorizes it against the plan account before the first call; a
+    /// sink bound to any other account refuses the whole plan.
+    var boundAccountUPN: String { get }
     @discardableResult
     func apply(_ ops: [EKWriteOp]) throws -> Int
 }
 
 /// Applies ops TO the Graph side. Mock only in this lane.
+///
+/// Same idempotency contract as `EKSink`: stable-id keyed ops, empty
+/// lists never reach the sink.
 public protocol GraphSink: Sendable {
+    /// Account whose Graph calendar this sink writes (see `EKSink`).
+    var boundAccountUPN: String { get }
     @discardableResult
     func apply(_ ops: [GraphWriteOp]) throws -> Int
 }
@@ -295,7 +324,9 @@ public struct CalSyncPlan: Sendable, Equatable {
     public let dryRun: Bool
     public let log: [CalSyncLogEntry]
 
-    public init(
+    /// Internal: only the planner mints plans, so execution always
+    /// rechecks a planner-built window/account. Tests via `@testable`.
+    init(
         accountUPN: String, window: CalSyncWindow,
         ekOps: [EKWriteOp] = [], graphOps: [GraphWriteOp] = [],
         heldDeletes: [HeldDelete] = [], conflictsTeamsWon: [String] = [],
@@ -317,6 +348,33 @@ public struct CalSyncPlan: Sendable, Equatable {
 // MARK: - Planner
 
 public enum CalSyncPlanner {
+    /// Window-overlap check shared by both directions. Event times are
+    /// wall clocks parsed as UTC instants (see `CalendarTime.instant`);
+    /// unparseable or absent times cannot be placed, so the event is
+    /// kept with an `undated` provenance entry. Returns false (after
+    /// logging `out-of-window`) only when the event provably lies
+    /// outside the window.
+    static func windowOverlaps(
+        start: String?, end: String?, window: CalSyncWindow, id: String,
+        add: (String, String) -> Void
+    ) -> Bool {
+        let s = start.flatMap { CalendarTime.instant($0) }
+        let e = end.flatMap { CalendarTime.instant($0) }
+        switch (s, e) {
+        case let (s?, e?):
+            if s < window.end, e > window.start { return true }
+        case let (s?, nil):
+            if s < window.end { return true }
+        case let (nil, e?):
+            if e > window.start { return true }
+        case (nil, nil):
+            add("undated", "event \(id) has no times; kept without window check")
+            return true
+        }
+        add("out-of-window", "event \(id) outside window; dropped")
+        return false
+    }
+
     /// Inbound: Graph delta page -> EventKit-shaped write ops.
     /// - `knownGraphIDs`: ids already mirrored locally (else CREATE).
     public static func planInbound(
@@ -342,11 +400,20 @@ public enum CalSyncPlanner {
             add("window", "radius +-\(radius)d enforced")
         }
         let window = CalSyncWindow(radiusDays: radius, now: now)
+        func inWindow(start: String?, end: String?, id: String) -> Bool {
+            CalSyncPlanner.windowOverlaps(
+                start: start, end: end, window: window, id: id, add: add)
+        }
 
         var ops: [EKWriteOp] = []
         var held: [HeldDelete] = []
         for ev in delta.events {
             if ev.deleted {
+                // Undated tombstones carry no times to check; record
+                // provenance (known mirror vs unknown id) either way.
+                let known = knownGraphIDs.contains(ev.id)
+                add("tombstone",
+                    "inbound delete \(ev.id) (\(known ? "known mirror" : "unknown locally; no-op if absent"))")
                 if config.deletionPropagationEnabled {
                     ops.append(.delete(graphID: ev.id))
                     add("delete", "inbound delete planned \(ev.id)")
@@ -356,6 +423,9 @@ public enum CalSyncPlanner {
                         reason: "deletionPropagationEnabled=OFF"))
                     add("delete-held", "inbound delete HELD \(ev.id)")
                 }
+                continue
+            }
+            guard inWindow(start: ev.start, end: ev.end, id: ev.id) else {
                 continue
             }
             if knownGraphIDs.contains(ev.id) {
@@ -373,8 +443,10 @@ public enum CalSyncPlanner {
         if config.dryRun {
             add("dry-run", "\(ops.count) EK op(s) logged, 0 executed")
         }
-        if let dl = delta.deltaLink {
-            add("checkpoint", "deltaLink \(dl)")
+        if delta.deltaLink != nil {
+            // The token itself never lands in diagnostics: anyone
+            // replaying it could page the whole feed again.
+            add("checkpoint", "deltaLink pinned; token redacted")
         }
         return CalSyncPlan(
             accountUPN: who, window: window, ekOps: ops,
@@ -404,6 +476,10 @@ public enum CalSyncPlanner {
             add("window", "radius +-\(radius)d enforced")
         }
         let window = CalSyncWindow(radiusDays: radius, now: now)
+        func inWindow(start: String?, end: String?, id: String) -> Bool {
+            CalSyncPlanner.windowOverlaps(
+                start: start, end: end, window: window, id: id, add: add)
+        }
 
         var ops: [GraphWriteOp] = []
         var held: [HeldDelete] = []
@@ -415,6 +491,8 @@ public enum CalSyncPlanner {
                         "local delete \(ch.localID) has no graphID; nothing to propagate")
                     continue
                 }
+                add("tombstone",
+                    "outbound delete \(gid) (local \(ch.localID))")
                 if config.deletionPropagationEnabled {
                     ops.append(.delete(graphID: gid))
                     add("delete", "outbound delete planned \(gid)")
@@ -425,6 +503,12 @@ public enum CalSyncPlanner {
                         reason: "deletionPropagationEnabled=OFF"))
                     add("delete-held", "outbound delete HELD \(gid)")
                 }
+                continue
+            }
+            guard inWindow(
+                start: ch.start, end: ch.end,
+                id: ch.graphID ?? "local=\(ch.localID)")
+            else {
                 continue
             }
             if let gid = ch.graphID {
@@ -466,6 +550,13 @@ public enum CalSyncPlanner {
             now: now)
 
         let inboundIDs = Set(delta.events.map(\.id))
+        let inboundUpdated = Dictionary(
+            delta.events.map { ($0.id, $0.updatedAt) },
+            uniquingKeysWith: { a, _ in a })
+        var localUpdated: [String: String?] = [:]
+        for ch in localChanges {
+            if let gid = ch.graphID { localUpdated[gid] = ch.updatedAt }
+        }
         var keptGraphOps: [GraphWriteOp] = []
         var teamsWon: [String] = []
         var log = inbound.log + outbound.log
@@ -478,9 +569,14 @@ public enum CalSyncPlanner {
             }
             if let gid, inboundIDs.contains(gid) {
                 teamsWon.append(gid)
+                let graphTS = inboundUpdated[gid] ?? nil
+                let localTS = localUpdated[gid] ?? nil
                 log.append(CalSyncLogEntry(
                     at: now, kind: "conflict-teams-wins",
-                    detail: "both sides touched \(gid); local change dropped"))
+                    detail: "both sides touched \(gid); " +
+                        "graph updatedAt \(graphTS ?? "unknown"), " +
+                        "local updatedAt \(localTS ?? "unknown"); " +
+                        "local change dropped"))
             } else {
                 keptGraphOps.append(op)
             }
@@ -498,6 +594,9 @@ public enum CalSyncPlanner {
 public enum CalDeltaApply {
     /// Fold a delta page into a cached `[MeetingItem]` week list keyed by
     /// id: upsert live rows, drop tombstones. Pure; no I/O.
+    ///
+    /// Absent vs explicitly cleared follows `GraphDeltaEvent`: nil
+    /// preserves the cached value, any supplied value patches through.
     public static func apply(
         cached: [MeetingItem], delta: CalDeltaPage
     ) -> (merged: [MeetingItem], applied: Int, dropped: Int) {
@@ -510,16 +609,20 @@ public enum CalDeltaApply {
                 if byID.removeValue(forKey: ev.id) != nil { dropped += 1 }
                 continue
             }
-            // A delta event carries subject/start/end only; keep the
-            // cached row's join link, organizer identity, and online flag
-            // (else every delta-updated row lost Join and Cancel Meeting).
-            let old = byID[ev.id]
-            byID[ev.id] = MeetingItem(
-                meetingId: ev.id, subject: ev.subject ?? "(no subject)",
-                start: ev.start, end: ev.end, joinURL: old?.joinURL,
-                organizer: old?.organizer, organizerEmail: old?.organizerEmail,
-                isOrganizer: old?.isOrganizer ?? false, isOnline: old?.isOnline ?? false,
-                categories: old?.categories ?? [])
+            // Patch ONLY supplied fields. A nil delta field is absent
+            // from the feed, so the cached row (subject, times, info,
+            // isAllDay, UTC instants, join link, organizer …) survives
+            // intact; new rows fall back to "(no subject)"/nil.
+            if var row = byID[ev.id] {
+                if let s = ev.subject { row.subject = s }
+                if let s = ev.start { row.start = s }
+                if let e = ev.end { row.end = e }
+                byID[ev.id] = row
+            } else {
+                byID[ev.id] = MeetingItem(
+                    meetingId: ev.id, subject: ev.subject ?? "(no subject)",
+                    start: ev.start, end: ev.end)
+            }
             applied += 1
         }
         let merged = byID.values.sorted {
@@ -548,6 +651,14 @@ public enum CalSyncExecutor {
     /// zero sink calls, counts reported as would-execute. Live: requires
     /// `config.liveExecutionAllowed`, else throws `liveWritesNotEnabled`
     /// WITHOUT touching any sink. Held deletes never execute.
+    ///
+    /// Rechecked at execution (the policy can change between preview
+    /// and apply): the plan account, both sinks' bound accounts, the
+    /// window radius bound, and — for plans carrying deletes — the
+    /// delete-propagation flag. Any failure throws with zero sink
+    /// calls. A failure AFTER one side applied throws
+    /// `partialExecution` with per-side checkpoints, so the caller
+    /// reruns only the unconfirmed side (ops are idempotent).
     public static func execute(
         plan: CalSyncPlan,
         config: CalSyncConfig,
@@ -556,6 +667,13 @@ public enum CalSyncExecutor {
         now: Date = Date()
     ) throws -> CalSyncReceipt {
         var log = plan.log
+        // 1. Reauthorize: a plan that was valid at preview time may be
+        // disallowed now (allowlist edited, sinks rebound).
+        // authorize() throws allowlistMismatch when either the plan
+        // account or a sink's bound account leaves the allowlist.
+        _ = try config.authorize(accountUPN: plan.accountUPN)
+        _ = try config.authorize(accountUPN: ekSink.boundAccountUPN)
+        _ = try config.authorize(accountUPN: graphSink.boundAccountUPN)
         if plan.dryRun || !config.liveExecutionAllowed {
             if !plan.dryRun, !config.liveWritesEnabled {
                 log.append(CalSyncLogEntry(
@@ -574,8 +692,46 @@ public enum CalSyncExecutor {
                 heldDeletes: plan.heldDeletes.count,
                 dryRun: true, log: log)
         }
-        let ek = try ekSink.apply(plan.ekOps)
-        let gr = try graphSink.apply(plan.graphOps)
+        // 2. Recheck the live-only policy: narrower window or disabled
+        // deletes since planning refuses the whole plan, zero calls.
+        let radius = try config.validatedWindowRadius()
+        guard plan.window.radiusDays <= radius else {
+            throw CalSyncError.windowTooLarge(
+                requestedDays: plan.window.radiusDays, maxDays: radius)
+        }
+        if !config.deletionPropagationEnabled,
+           plan.ekOps.contains(where: \.isDelete)
+               || plan.graphOps.contains(where: \.isDelete) {
+            log.append(CalSyncLogEntry(
+                at: now, kind: "refuse-deletes",
+                detail: "plan carries deletes but propagation is now OFF; executed 0"))
+            throw CalSyncError.deletesDisabled
+        }
+        // 3. Apply per side. Empty op lists skip the sink entirely
+        // (zero calls for an idle side). A throw after the first side
+        // applied carries that side's confirmed count.
+        let ek: Int
+        if plan.ekOps.isEmpty {
+            ek = 0
+        } else {
+            do {
+                ek = try ekSink.apply(plan.ekOps)
+            } catch {
+                throw CalSyncError.partialExecution(
+                    ekApplied: 0, graphApplied: 0, side: "EK")
+            }
+        }
+        let gr: Int
+        if plan.graphOps.isEmpty {
+            gr = 0
+        } else {
+            do {
+                gr = try graphSink.apply(plan.graphOps)
+            } catch {
+                throw CalSyncError.partialExecution(
+                    ekApplied: ek, graphApplied: 0, side: "Graph")
+            }
+        }
         log.append(CalSyncLogEntry(
             at: now, kind: "live",
             detail: "executed \(ek) EK + \(gr) Graph op(s); " +

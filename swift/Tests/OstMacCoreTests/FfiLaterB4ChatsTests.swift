@@ -128,7 +128,8 @@ final class FfiLaterB4ChatsTests: XCTestCase {
                 return XCTFail("wrong error \(e)")
             }
             XCTAssertEqual(
-                msg, "chats: HTTP 503 for \(svcURL()): svc down"
+                // S8: route template + sanitized code (no raw URL/body).
+                msg, "chats: HTTP 503 for \(Log.pathTemplate(svcURL()))"
             )
         }
     }

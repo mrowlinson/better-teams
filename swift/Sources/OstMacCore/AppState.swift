@@ -403,6 +403,13 @@ public final class AppState: ObservableObject {
                         save: { MeetingChatStore.fileSave(threadID: $0, messages: $1, for: initialAccount) },
                         delete: { MeetingChatStore.fileDelete(threadID: $0, for: initialAccount) })
                 })
+        if !demo {
+            // D2: bind the scheduled outbox + Shared tab to the
+            // restored account (switches rebind in resetStoresForAccount).
+            // (Accounts seeding moved earlier by A4; not repeated here.)
+            scheduled.rebind(accountID: accounts.activeID)
+            shared.accountID = accounts.activeID
+        }
         // e2-attention: attention stores. `let`s without defaults must
         // land before any self use.
         quietHours = QuietHoursStore(defaults: store)
@@ -1538,6 +1545,11 @@ public final class AppState: ObservableObject {
         sessionGeneration &+= 1
         openChatID = nil
         ownerMRI = nil
+        // D1/D2: the scheduled outbox becomes this account's durable
+        // queue (legacy ownerless items quarantine); Shared-tab
+        // completions for the old account never paint the new views.
+        scheduled.rebind(accountID: id)
+        shared.accountID = id
         conv.resetForAccount(displayName: record.displayName, userID: record.userID)
         chats.resetForAccount()
         let freshBlocked = isDemo
@@ -3666,35 +3678,57 @@ public final class AppState: ObservableObject {
         }
     }
 
-    /// Post every due scheduled item, oldest first. Claim-then-send lives
-    /// in the store (each item fires at most once); delivery reuses the
-    /// open chat's send path when it matches (optimistic own-bubble) and
-    /// posts directly via core otherwise. Demo mode claims the open
-    /// chat's items only (non-open items wait for their chat — offline,
-    /// never touches core). Neither path touches the chat list
-    /// (zero-refresh).
+    /// Post every due scheduled item, oldest first, serially. D2: live
+    /// delivery claims one account's items (`.attempting`, persisted
+    /// before dispatch) and posts the stored route directly — never
+    /// through the composer, whose `send` would consume an unrelated
+    /// armed quote reply. Demo mode claims the open chat's items only
+    /// (non-open demo items wait for their chat — offline, demo has no
+    /// core) and posts them as own bubbles, never touching core.
+    /// Delivery never runs while signed out. Neither path touches the
+    /// chat list (zero-refresh).
+    /// Re-entry guard: one serial pass at a time (the 2s tick must not
+    /// overlap a slow pass and double-claim).
+    private var firingScheduled = false
+
     private func fireScheduled(now: Date = Date()) {
-        let open = openChatID
-        let due: [ScheduledItem]
         if isDemo {
-            due = scheduled.claimDue(now: now) { $0.chatID == open }
-        } else {
-            due = scheduled.claimDue(now: now)
+            let open = openChatID
+            let due = scheduled.claimDue(now: now) { $0.chatID == open }
+            for item in due {
+                if item.chatID == openChatID { conv.send(text: item.text) }
+                scheduled.acknowledge(id: item.id)
+            }
+            return
         }
-        for item in due {
-            deliverScheduled(item)
+        guard signedIn == true, let account = accounts.activeID,
+              !firingScheduled else { return }
+        firingScheduled = true
+        let due = scheduled.claimForDelivery(now: now, accountID: account)
+        Task { @MainActor [weak self] in
+            defer { self?.firingScheduled = false }
+            guard let self else { return }
+            for item in due { await self.deliverScheduled(item) }
         }
     }
 
-    private func deliverScheduled(_ item: ScheduledItem) {
-        if item.chatID == openChatID {
-            conv.send(text: item.text)
-            return
-        }
-        if isDemo { return }
-        let id = item.chatID, body = item.text
-        Task.blocking {
-            _ = try? SendPipeline.postVerified(chatID: id, text: body) // §106
+    /// Post one claimed item through the stored route directly. The
+    /// item's stable client id + verify-first reconciles unknown
+    /// outcomes: a crash between claim and dispatch settles as sent,
+    /// never double-posts; a genuine failure parks the item for the
+    /// user (`.needsAttention`, never silently lost via `try?`).
+    private func deliverScheduled(_ item: ScheduledItem) async {
+        let request = OutgoingSend(
+            chatID: item.chatID, text: item.text, route: .plain,
+            clientMessageID: item.clientMessageID)
+        let outcome = await Task.blocking {
+            SendPipeline.run(request, transport: .live, verifyFirst: true)
+        }.value
+        switch outcome {
+        case .sent:
+            scheduled.acknowledge(id: item.id)
+        case .failed(let err):
+            scheduled.noteFailure(id: item.id, message: err)
         }
     }
 

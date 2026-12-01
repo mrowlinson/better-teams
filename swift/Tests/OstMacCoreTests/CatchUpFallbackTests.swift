@@ -17,6 +17,8 @@ final class CatchUpFallbackTests: XCTestCase {
         super.setUp()
         suite = "test-catchup-fallback-\(UUID().uuidString)"
         defaults = UserDefaults(suiteName: suite)!
+        // S9: these providers execute only behind the hidden key.
+        defaults.set(true, forKey: CatchUp.deprecatedProvidersKey)
     }
 
     override func tearDown() {

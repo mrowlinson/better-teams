@@ -152,14 +152,24 @@ public final class ComposeAttachmentsStore: ObservableObject {
         }
     }
 
-    /// Remove one row (any state except in-flight .uploading).
+    /// Remove one row (any state except in-flight .uploading). D3: a
+    /// removed row's retry bookkeeping goes with it, so a later pick
+    /// reusing the slot starts clean.
     public func remove(id: String) {
         attachments.removeAll { $0.id == id && $0.state != .uploading }
+        if !attachments.contains(where: { $0.id == id }) {
+            clientMessageIDs.removeValue(forKey: id)
+            attempted.remove(id)
+        }
     }
 
-    /// Drop every row and clear the banner.
+    /// Drop every row and clear the banner. D3: dropped rows' retry
+    /// bookkeeping goes with them (in-flight rows keep theirs).
     public func clear() {
         attachments.removeAll { $0.state != .uploading }
+        let live = Set(attachments.map(\.id))
+        clientMessageIDs = clientMessageIDs.filter { live.contains($0.key) }
+        attempted = attempted.filter { live.contains($0) }
         if attachments.isEmpty { error = nil }
     }
 
@@ -216,6 +226,10 @@ public final class ComposeAttachmentsStore: ObservableObject {
         defer { uploading = false }
         var done: [SharedFile] = []
         for item in pending {
+            // D3: claim the still-staged ID from the live queue — a row
+            // the user removed (or cleared) while an earlier file was
+            // uploading must not dispatch.
+            guard attachments.contains(where: { $0.id == item.id }) else { continue }
             setState(id: item.id, .uploading)
             if isDemo {
                 setState(id: item.id, .uploaded)
@@ -223,8 +237,16 @@ public final class ComposeAttachmentsStore: ObservableObject {
                     id: "demo-up-\(item.name)", name: item.name, size: item.size))
                 continue
             }
+            // D3: hold the process-wide gauge lease while this file's
+            // `%` polls and its bytes stream (see UploadGate).
+            await UploadGate.shared.acquire()
             let poll = startProgressPoll(id: item.id)
             do {
+                defer {
+                    poll.cancel()
+                    UploadGate.shared.release()
+                    uploadProgress.removeValue(forKey: item.id)
+                }
                 let fetcher = uploadFetcher
                 let idem = idemUploadFetcher
                 let path = item.path
@@ -245,14 +267,14 @@ public final class ComposeAttachmentsStore: ObservableObject {
                 setState(id: item.id, .failed(msg))
                 self.error = msg
             }
-            poll.cancel()
-            uploadProgress.removeValue(forKey: item.id)
         }
         return done
     }
 
     /// Poll the core gauge every 200 ms until cancelled, recording the
-    /// fraction under `id`. Throwers keep the last value.
+    /// fraction under `id`. Throwers keep the last value. D3: the
+    /// cancel flag is re-checked after the blocking fetch, so a late
+    /// answer never reintroduces a finished row's progress.
     private func startProgressPoll(id: String) -> Task<Void, Never> {
         let fetcher = progressFetcher
         return Task { @MainActor in
@@ -260,6 +282,7 @@ public final class ComposeAttachmentsStore: ObservableObject {
                 try? await Task.sleep(nanoseconds: 200_000_000)
                 if Task.isCancelled { break }
                 if let p = try? await Task.blocking(operation: { try fetcher() }).value,
+                   !Task.isCancelled,
                    let frac = SharedFilesStore.progressFraction(uploaded: p.uploaded, total: p.total)
                 {
                     self.uploadProgress[id] = frac

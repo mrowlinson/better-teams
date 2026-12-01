@@ -144,6 +144,11 @@ public final class TeamsViewModel: ObservableObject {
     /// Menu writes in flight: a sync landing mid-write would resurrect
     /// the optimistic change, so sync results wait for zero.
     private var pendingWrites = 0
+    /// Mutation epoch, bumped on every optimistic tree write. `runSync`
+    /// captures it when a fetch starts: a write that STARTED and
+    /// FINISHED mid-fetch leaves `pendingWrites == 0` but moved the
+    /// epoch, so the stale snapshot is refetched instead of applied.
+    private var teamsMutationEpoch: UInt64 = 0
     /// The shared in-flight tree fetch (launch-r2 dedup).
     private var syncFlight: Task<Bool, Never>?
     /// The shared in-flight ownership pass (launch-r2 dedup).
@@ -273,6 +278,7 @@ public final class TeamsViewModel: ObservableObject {
         moderation = [:]
         visibility = [:]
         teams = []
+        teamsMutationEpoch &+= 1 // invalidate any in-flight fetch
         createError = nil
         joiningIDs = []
         joinError = nil
@@ -479,14 +485,31 @@ public final class TeamsViewModel: ObservableObject {
         let gen = accountGeneration
         let account = owningAccountID
         do {
-            let response = try await Task.blocking(priority: .utility) {
-                try fetcher()
-            }.value
-            // A menu write landed mid-fetch: this snapshot may predate
-            // it, so skip rather than resurrect the optimistic edit.
-            guard pendingWrites == 0 else { return true }
-            guard gen == accountGeneration, account == owningAccountID else { return true }
-            apply(response.teams)
+            // C4: a write that STARTED mid-fetch is covered by
+            // pendingWrites, but one that started AND finished mid-fetch
+            // is not. Capture the mutation epoch up front; when it moved,
+            // the snapshot is stale, so fetch once more instead of
+            // applying it over the newer optimistic state. Bounded: a
+            // constantly churning tree converges on a later sync either
+            // way. Out-of-order completions need no extra handling:
+            // success paths never rewrite `teams`, and failure paths
+            // restore only the entry that still holds their value.
+            for _ in 0 ..< 2 {
+                let epoch = teamsMutationEpoch
+                let response = try await Task.blocking(priority: .utility) {
+                    try fetcher()
+                }.value
+                // A menu write landed mid-fetch: this snapshot may predate
+                // it, so skip rather than resurrect the optimistic edit.
+                guard pendingWrites == 0 else { return true }
+                // A6: a pre-switch sync landing post-switch must not
+                // replace the new account's tree or snapshot.
+                guard gen == accountGeneration, account == owningAccountID else { return true }
+                if epoch == teamsMutationEpoch {
+                    apply(response.teams)
+                    return true
+                }
+            }
             return true
         } catch {
             guard gen == accountGeneration, account == owningAccountID else { return false }
@@ -560,7 +583,10 @@ public final class TeamsViewModel: ObservableObject {
             }
         }
         let rows = arranged(teams)
-        if rows != teams { teams = rows }
+        if rows != teams {
+            teams = rows
+            teamsMutationEpoch &+= 1
+        }
     }
 
     /// Whether channel writes (edit/delete) are offered for `teamID` to
@@ -639,6 +665,7 @@ public final class TeamsViewModel: ObservableObject {
         moderation[key] = next
         actionError = nil
         pendingWrites += 1
+        teamsMutationEpoch &+= 1
         defer { pendingWrites -= 1 }
         let updater = moderationUpdater
         do {
@@ -681,6 +708,7 @@ public final class TeamsViewModel: ObservableObject {
         visibility[teamID] = makePrivate ? .private : .public
         actionError = nil
         pendingWrites += 1
+        teamsMutationEpoch &+= 1
         defer { pendingWrites -= 1 }
         let updater = visibilityUpdater
         do {
@@ -719,14 +747,15 @@ public final class TeamsViewModel: ObservableObject {
         guard wantName != nil || wantDesc != nil,
               let ti = teams.firstIndex(where: { $0.teamId == teamID })
         else { return false }
-        let before = teams
         let row = teams[ti]
-        teams[ti] = TeamItem(
+        let optimistic = TeamItem(
             teamId: row.teamId, name: wantName ?? row.name, channels: row.channels,
             description: wantDesc.map { $0.isEmpty ? nil : $0 } ?? row.description,
             isArchived: row.isArchived)
+        teams[ti] = optimistic
         actionError = nil
         pendingWrites += 1
+        teamsMutationEpoch &+= 1
         defer { pendingWrites -= 1 }
         let updater = teamUpdater
         do {
@@ -734,7 +763,13 @@ public final class TeamsViewModel: ObservableObject {
             snapshots?.save(teams, key: Self.snapshotKey)
             return true
         } catch {
-            teams = before
+            // Per-entity restore: only this team rolls back, and only
+            // when no concurrent edit has since touched it (a newer
+            // optimistic value wins over the failed one).
+            if let i = teams.firstIndex(where: { $0.teamId == teamID }),
+               teams[i] == optimistic {
+                teams[i] = row
+            }
             actionError = Self.message(for: error)
             return false
         }
@@ -754,6 +789,7 @@ public final class TeamsViewModel: ObservableObject {
         else { return false }
         actionError = nil
         pendingWrites += 1
+        teamsMutationEpoch &+= 1
         defer { pendingWrites -= 1 }
         let setter = teamPhotoSetter
         do {
@@ -792,6 +828,7 @@ public final class TeamsViewModel: ObservableObject {
                              description: row.description, isArchived: archived)
         actionError = nil
         pendingWrites += 1
+        teamsMutationEpoch &+= 1
         defer { pendingWrites -= 1 }
         let runner = archived ? teamArchiver : teamUnarchiver
         do {
@@ -821,6 +858,7 @@ public final class TeamsViewModel: ObservableObject {
         if teams.isEmpty { state = .empty }
         actionError = nil
         pendingWrites += 1
+        teamsMutationEpoch &+= 1
         defer { pendingWrites -= 1 }
         let deleter = teamDeleter
         do {
@@ -874,12 +912,13 @@ public final class TeamsViewModel: ObservableObject {
     public func deleteChannel(teamID: String, channelID: String) async -> Bool {
         guard let ti = teams.firstIndex(where: { $0.teamId == teamID }),
               teams[ti].channels.contains(where: { $0.channelId == channelID }) else { return false }
-        let before = teams
         let row = teams[ti]
-        teams[ti] = row.withChannels(row.channels.filter { $0.channelId != channelID })
+        let optimistic = row.withChannels(row.channels.filter { $0.channelId != channelID })
+        teams[ti] = optimistic
         deletedChannelIDs.insert(channelID)
         actionError = nil
         pendingWrites += 1
+        teamsMutationEpoch &+= 1
         defer { pendingWrites -= 1 }
         let deleter = channelDeleter
         do {
@@ -887,8 +926,21 @@ public final class TeamsViewModel: ObservableObject {
             snapshots?.save(teams, key: Self.snapshotKey)
             return true
         } catch {
-            teams = before
-            deletedChannelIDs.remove(channelID)
+            // Per-entity restore: only this team rolls back, and only
+            // when it still holds our optimistic value. The deleted
+            // marker is lifted only while the channel is actually back
+            // locally — otherwise a concurrent confirmation that the
+            // channel is gone (sync `apply`) keeps its verdict.
+            if let i = teams.firstIndex(where: { $0.teamId == teamID }),
+               teams[i] == optimistic {
+                teams[i] = row
+            }
+            if teams.contains(where: {
+                $0.teamId == teamID
+                    && $0.channels.contains(where: { $0.channelId == channelID })
+            }) {
+                deletedChannelIDs.remove(channelID)
+            }
             actionError = Self.message(for: error)
             return false
         }
@@ -918,6 +970,7 @@ public final class TeamsViewModel: ObservableObject {
         teams[ti] = teams[ti].withChannels(channels)
         actionError = nil
         pendingWrites += 1
+        teamsMutationEpoch &+= 1
         defer { pendingWrites -= 1 }
         let updater = channelUpdater
         do {
@@ -961,6 +1014,7 @@ public final class TeamsViewModel: ObservableObject {
         teams[ti] = teams[ti].withChannels(channels)
         actionError = nil
         pendingWrites += 1
+        teamsMutationEpoch &+= 1
         defer { pendingWrites -= 1 }
         let runner = archived ? channelArchiver : channelUnarchiver
         do {
@@ -985,6 +1039,7 @@ public final class TeamsViewModel: ObservableObject {
         if teams.isEmpty { state = .empty }
         actionError = nil
         pendingWrites += 1
+        teamsMutationEpoch &+= 1
         defer { pendingWrites -= 1 }
         let leaver = teamLeaver
         do {

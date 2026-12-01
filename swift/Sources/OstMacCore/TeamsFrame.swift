@@ -565,11 +565,12 @@ public final class TeamsFrameStore: ObservableObject {
     public func loadCustomURL(_ raw: String) {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, URL(string: trimmed) != nil else {
-            print("[teams-frame] BAD CUSTOM URL: \(raw)")
+            // Redacted template: the raw string is user-typed input.
+            print("[teams-frame] BAD CUSTOM URL: \(Log.pathTemplate(raw))")
             return
         }
         customURLString = trimmed
-        print("[teams-frame] custom URL loaded in frame: \(trimmed)")
+        print("[teams-frame] custom URL loaded in frame: \(Log.pathTemplate(trimmed))")
     }
 
     /// Surface entry: (re)build the store, cancel pending destroy.
@@ -748,9 +749,10 @@ public final class TeamsFrameStore: ObservableObject {
                 }
                 if let crop = TeamsFrameMeasure.parseResult(json) {
                     self.calibrationCrop = crop
-                    print("[teams-frame] MEASURED: left=\(Int(crop.left)) top=\(Int(crop.top)) (\(json))")
+                    // Geometry only: the raw JSON carries the page title.
+                    print("[teams-frame] MEASURED: left=\(Int(crop.left)) top=\(Int(crop.top))")
                 } else {
-                    print("[teams-frame] measure: no chrome found (\(json))")
+                    print("[teams-frame] measure: no chrome found")
                 }
             }
         }
@@ -758,7 +760,8 @@ public final class TeamsFrameStore: ObservableObject {
 
     public func presentPopup(_ popup: TeamsFramePopup) {
         self.popup = popup
-        print("[teams-frame] popup presented: \(popup.url?.absoluteString ?? "?")")
+        // Redacted template: the raw URL can carry tokens or user content.
+        print("[teams-frame] popup presented: \(popup.url.map { Log.pathTemplate($0.absoluteString) } ?? "?")")
     }
 
     public func closePopup() {

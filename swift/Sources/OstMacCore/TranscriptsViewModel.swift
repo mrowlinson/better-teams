@@ -111,7 +111,7 @@ public final class TranscriptsViewModel: ObservableObject {
         },
         recordingLookup: @escaping RecordingLookup = { _ in nil },
         openURL: @escaping OpenURLFn = SharedFilesStore.defaultOpenURL,
-        actionItemsTransport: (any CatchUpTransport)? = nil
+        actionItemsTransport: OnDeviceCatchUpTransport? = nil
     ) {
         self.listFetcher = listFetcher
         self.searchFetcher = searchFetcher

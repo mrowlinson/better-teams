@@ -199,7 +199,11 @@ final class SharedFolderNavTests: XCTestCase {
         XCTAssertEqual(store.files.count, 0)
     }
 
-    func testUploadLandsInCurrentLevel() async {
+    /// D1 (review-del1): the upload FFI takes no destination folder, so
+    /// a completion never lands in an arbitrary drilled folder — the row
+    /// belongs to the chat root. (Supersedes the old "lands in current
+    /// level" contract the review flagged as a destination bug.)
+    func testUploadLandsInChatRootNotDrilledFolder() async {
         let store = SharedFilesStore(
             list: { _, _ in SharedFilesResponse(ok: true, files: [self.folder("d1", "Design")]) },
             children: { _, item, _ in
@@ -211,10 +215,9 @@ final class SharedFolderNavTests: XCTestCase {
         store.drill(store.files[0])
         await settle("kids") { !store.isRoot && store.files.first?.id == "f2" }
         store.upload(path: "/tmp/new.pdf")
-        await settle("upsert") { store.files.first?.id == "nu" }
+        await settle("drain") { !store.uploading }
+        XCTAssertEqual(store.files.map(\.id), ["f2"]) // folder view untouched
         store.back()
-        XCTAssertEqual(store.files.map(\.id), ["d1"]) // root untouched
-        store.drill(store.files[0]) // cached kids keep the upload
-        XCTAssertEqual(store.files.first?.id, "nu")
+        XCTAssertEqual(store.files.map(\.id), ["nu", "d1"]) // root owns the row
     }
 }

@@ -177,14 +177,21 @@ final class CalendarDetailTests: XCTestCase {
         cal.timeZone = TimeZone(identifier: "UTC")!
         let day = cal.date(from: DateComponents(year: 2026, month: 9, day: 29))!  // a Tuesday
         func at(_ h: Int, _ m: Int = 0) -> Date { cal.date(bySettingHour: h, minute: m, second: 0, of: day)! }
-        let people = [
+        let readable = [
             CalendarFreeBusy(email: "a", blocks: [.init(status: "busy", start: at(8), end: at(10))]),
             CalendarFreeBusy(email: "b", blocks: [.init(status: "tentative", start: at(10), end: at(10, 30)),
                                                   .init(status: "free", start: at(11), end: at(12))]),
-            CalendarFreeBusy(email: "c", blocks: [], unavailable: true),
         ]
-        let slots = CalendarFreeBusy.suggestions(people, from: at(8), to: at(18), length: 3600, limit: 3, calendar: cal)
+        let slots = CalendarFreeBusy.suggestions(readable, from: at(8), to: at(18), length: 3600, limit: 3, calendar: cal)
         XCTAssertEqual(slots.map(\.start), [at(10, 30), at(11), at(11, 30)])
+        // Unknown is not confirmed free: one unreadable calendar blocks
+        // every slot (fail closed).
+        let withUnknown = readable + [CalendarFreeBusy(email: "c", blocks: [], unavailable: true)]
+        XCTAssertTrue(CalendarFreeBusy.suggestions(withUnknown, from: at(8), to: at(18), length: 3600, limit: 3,
+                                                   calendar: cal).isEmpty)
+        let ranked = CalendarFreeBusy.rankedSuggestions(withUnknown, from: at(8), to: at(10), length: 3600,
+                                                        calendar: cal)
+        XCTAssertTrue(ranked.allSatisfy { $0.conflicts.contains("c") })
         let late = CalendarFreeBusy.suggestions([], from: at(16, 30), to: at(20), length: 3600, calendar: cal)
         XCTAssertTrue(late.isEmpty, "16:30 + 1 h ends after 5 PM")
         let sat = cal.date(byAdding: .day, value: 4, to: day)!

@@ -120,8 +120,8 @@ final class CalSyncTests: XCTestCase {
             delta: deltaPage(), knownGraphIDs: [], config: c,
             accountUPN: upn, now: now)
         XCTAssertFalse(plan.ekOps.isEmpty) // work was planned...
-        let ek = MockEKSink()
-        let gr = MockGraphSink()
+        let ek = MockEKSink(boundAccountUPN: upn)
+        let gr = MockGraphSink(boundAccountUPN: upn)
         let receipt = try CalSyncExecutor.execute(
             plan: plan, config: c, ekSink: ek, graphSink: gr, now: now)
         XCTAssertEqual(receipt.executedTotal, 0)
@@ -136,8 +136,8 @@ final class CalSyncTests: XCTestCase {
         let plan = try CalSyncPlanner.planInbound(
             delta: deltaPage(), knownGraphIDs: [], config: c,
             accountUPN: upn, now: now)
-        let ek = MockEKSink()
-        let gr = MockGraphSink()
+        let ek = MockEKSink(boundAccountUPN: upn)
+        let gr = MockGraphSink(boundAccountUPN: upn)
         XCTAssertThrowsError(try CalSyncExecutor.execute(
             plan: plan, config: c, ekSink: ek, graphSink: gr, now: now)) { err in
             XCTAssertEqual(err as? CalSyncError, .liveWritesNotEnabled)
@@ -151,8 +151,8 @@ final class CalSyncTests: XCTestCase {
         let plan = try CalSyncPlanner.planInbound(
             delta: deltaPage(), knownGraphIDs: [], config: c,
             accountUPN: upn, now: now)
-        let ek = MockEKSink()
-        let gr = MockGraphSink()
+        let ek = MockEKSink(boundAccountUPN: upn)
+        let gr = MockGraphSink(boundAccountUPN: upn)
         let receipt = try CalSyncExecutor.execute(
             plan: plan, config: c, ekSink: ek, graphSink: gr, now: now)
         XCTAssertFalse(receipt.dryRun)
@@ -201,10 +201,10 @@ final class CalSyncTests: XCTestCase {
         let plan = try CalSyncPlanner.planInbound(
             delta: deltaPage(), knownGraphIDs: ["g1"], config: c,
             accountUPN: upn, now: now)
-        let ek = MockEKSink()
+        let ek = MockEKSink(boundAccountUPN: upn)
         let receipt = try CalSyncExecutor.execute(
             plan: plan, config: c, ekSink: ek,
-            graphSink: MockGraphSink(), now: now)
+            graphSink: MockGraphSink(boundAccountUPN: upn), now: now)
         XCTAssertEqual(receipt.heldDeletes, 1)
         XCTAssertTrue(ek.calls.flatMap(\.self).allSatisfy { !$0.isDelete })
     }
@@ -344,10 +344,10 @@ final class CalSyncTests: XCTestCase {
         let plan = try CalSyncPlanner.planInbound(
             delta: page, knownGraphIDs: [], config: c,
             accountUPN: upn, now: now)
-        let ek = MockEKSink()
+        let ek = MockEKSink(boundAccountUPN: upn)
         let receipt = try CalSyncExecutor.execute(
             plan: plan, config: c, ekSink: ek,
-            graphSink: MockGraphSink(), now: now)
+            graphSink: MockGraphSink(boundAccountUPN: upn), now: now)
         XCTAssertEqual(t.fetches.count, 1)
         XCTAssertEqual(receipt.executedTotal, 0)
         XCTAssertEqual(ek.calls.count, 0)

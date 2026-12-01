@@ -19,12 +19,13 @@ extension CalendarWeekStore {
             personalError = Self.readOnlyOverlayMessage
             return false
         }
-        let saved = (meetings, monthMeetings, weekCache, details, state)
-        mutateRows({ $0.id == row.id }) { patch.applied(to: $0) }
+        let id = row.id
+        let snap = snapshotEntity(id: id)
+        let change: (MeetingItem) -> MeetingItem? = { patch.applied(to: $0) }
+        mutateRows({ $0.id == id }, change)
         personalError = nil
         if localEdits { return true }
         let runner = runners.update
-        let id = row.id
         do {
             var updated = try await Task.blocking { try runner(id, patch) }.value
             if let r = patch.reminderMinutes, r < 0, updated.info?.reminderMinutes != nil {
@@ -41,7 +42,10 @@ extension CalendarWeekStore {
             mutateRows({ $0.id == id }, { _ in final })
             return true
         } catch {
-            (meetings, monthMeetings, weekCache, details, state) = saved
+            // Per-entity restore: only this row's copies roll back, and
+            // only where no concurrent edit has since touched them.
+            let stateAfterMutation = restoreEntity(snap, id: id, change: change)
+            if state == stateAfterMutation { state = snap.stateBefore }
             personalError = Self.message(for: error)
             return false
         }
@@ -135,8 +139,14 @@ extension CalendarWeekStore {
         let match: (MeetingItem) -> Bool = series && master != nil
             ? { $0.info?.seriesMasterID == master || $0.id == row.id }
             : { $0.id == row.id }
-        let saved = (meetings, monthMeetings, weekCache, details, state)
-        mutateRows(match) { _ in nil }
+        // Snapshot the removed rows by id: on failure only these come
+        // back (a concurrent re-fetch or edit of any copy wins).
+        let ids = Array(Set((meetings + monthMeetings).filter(match).map(\.id)))
+        let snaps = ids.map { snapshotEntity(id: $0) }
+        let stateBefore = state
+        let removeChange: (MeetingItem) -> MeetingItem? = { _ in nil }
+        mutateRows(match, removeChange)
+        let stateAfterMutation = state
         removeError = nil
         if localEdits { return }
         let runner = runners.remove
@@ -144,7 +154,10 @@ extension CalendarWeekStore {
             do {
                 try await Task.blocking { try runner(target) }.value
             } catch {
-                (meetings, monthMeetings, weekCache, details, state) = saved
+                for (id, snap) in zip(ids, snaps) {
+                    _ = restoreEntity(snap, id: id, change: removeChange)
+                }
+                if state == stateAfterMutation { state = stateBefore }
                 removeError = Self.message(for: error)
             }
         }

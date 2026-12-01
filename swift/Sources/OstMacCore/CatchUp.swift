@@ -124,6 +124,19 @@ public enum CatchUp {
             + "/chat/completions"
     }
 
+    /// Same-origin redirect check (pure test seam): HTTPS only, same
+    /// host (case-insensitive), same effective port, no userinfo.
+    public static func allowsRedirect(from: URL?, to: URL?) -> Bool {
+        guard let from, let to,
+              to.scheme?.lowercased() == "https",
+              let host = to.host, !host.isEmpty,
+              (from.host?.lowercased() ?? "") == host.lowercased(),
+              (from.port ?? 443) == (to.port ?? 443),
+              to.user == nil, to.password == nil
+        else { return false }
+        return true
+    }
+
     /// "Sender: one-line content" per message, oldest first, tail-capped
     /// at maxTranscriptChars on a line boundary when possible.
     public static func transcript(from messages: [ChatMessage]) -> String {
@@ -269,6 +282,7 @@ public struct CatchUpConfig: Sendable, Equatable {
 public enum CatchUpError: Error, Sendable, Equatable {
     case off
     case missingKey
+    case providerDisabled
     case badURL
     case empty
     case server(String)
@@ -291,6 +305,8 @@ public enum CatchUpError: Error, Sendable, Equatable {
         switch self {
         case .off: "Catch Up is off. Turn it on in Settings ▸ AI."
         case .missingKey: "No API key. Add your key in Settings first."
+        case .providerDisabled:
+            "This provider is disabled. Switch to the on-device provider in Settings ▸ AI."
         case .badURL: "Bad base URL. Check it in Settings."
         case .empty: "The endpoint returned an empty summary."
         case let .server(detail): "Catch-up failed: \(detail)"
@@ -402,12 +418,26 @@ public protocol CatchUpTransport: Sendable {
 
 /// Deprecated: kept for possible return (OpenAI-compatible provider,
 /// hidden behind `CatchUp.deprecatedProvidersKey`).
-/// Live transport: POST {baseURL}/chat/completions, Bearer key.
+/// Live transport: POST {baseURL}/chat/completions, Bearer key. The key
+/// is attached only over HTTPS to a concrete host (no userinfo), and
+/// redirects are followed only within the exact origin.
 public struct URLSessionCatchUpTransport: CatchUpTransport {
     public init() {}
 
+    /// Ephemeral session (no shared cookie/cache jar) that refuses
+    /// cross-origin or downgrading redirects before any key travels.
+    private static let session: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        return URLSession(
+            configuration: config, delegate: SameOriginRedirect(), delegateQueue: nil)
+    }()
+
     public func complete(baseURL: String, apiKey: String, model: String, prompt: String) async throws -> String {
-        guard let url = URL(string: CatchUp.endpoint(baseURL: baseURL)) else {
+        guard let url = URL(string: CatchUp.endpoint(baseURL: baseURL)),
+              url.scheme?.lowercased() == "https",
+              let host = url.host, !host.isEmpty,
+              url.user == nil, url.password == nil
+        else {
             throw CatchUpError.badURL
         }
         var req = URLRequest(url: url)
@@ -415,7 +445,7 @@ public struct URLSessionCatchUpTransport: CatchUpTransport {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         req.httpBody = CatchUp.requestBody(model: model, prompt: prompt)
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await Self.session.data(for: req)
         guard let http = resp as? HTTPURLResponse else {
             throw CatchUpError.server("no response")
         }
@@ -427,6 +457,23 @@ public struct URLSessionCatchUpTransport: CatchUpTransport {
             throw CatchUpError.empty
         }
         return text
+    }
+}
+
+/// Redirect policy for the key-bearing Catch Up transport: follow only
+/// within the exact origin (same scheme/host/port, HTTPS, no userinfo).
+private final class SameOriginRedirect: NSObject, URLSessionTaskDelegate {
+    func urlSession(
+        _ session: URLSession, task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        if CatchUp.allowsRedirect(from: task.currentRequest?.url, to: request.url) {
+            completionHandler(request)
+        } else {
+            completionHandler(nil)
+        }
     }
 }
 
@@ -991,6 +1038,15 @@ public final class CatchUpStore: ObservableObject {
         guard config.enabled else {
             lastError = .off
             state = .failed(CatchUpError.off.message)
+            return
+        }
+        // Execution gate (S9): the hidden deprecated-providers key is
+        // honored at init, but config/adopt/selectProvider can still
+        // hold a deprecated provider — execution refuses it here, before
+        // any key load or transport touch.
+        if !deprecatedProvidersEnabled, config.provider != .onDevice {
+            lastError = .providerDisabled
+            state = .failed(CatchUpError.providerDisabled.message)
             return
         }
         // Lazy key read: only a key-needing (direct HTTPS) provider

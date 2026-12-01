@@ -1,5 +1,6 @@
 // SharedFilesRowDepthTests.swift — om-iu-rowdepth lane: multi-upload,
-// 4 MB pre-gate, Save-as, sort + type filter (all Swift, no core change).
+// over-cap routing (review-del1 D3), Save-as, sort + type filter
+// (all Swift, no core change).
 import XCTest
 
 @testable import OstMacCore
@@ -66,25 +67,25 @@ final class SharedFilesRowDepthTests: XCTestCase {
         XCTAssertFalse(store.uploading)
     }
 
-    // MARK: - 4 MB pre-gate (match composer)
+    // MARK: - Over-cap routing (review-del1 D3: no Shared-tab pre-gate)
 
-    func testPreGateSkipsOverCapWithoutCalling() async {
+    /// D3: over-cap files route through the core resumable path like the
+    /// composer — the tab no longer rejects them with a resumable lie.
+    func testOverCapFilesRouteThroughCore() async {
         let calls = LockedBox<[String]>([])
         let store = await openedStore(
             upload: { _, path in
                 calls.mutate { $0.append(path) }
                 return SharedFileUploadResponse(
-                    ok: true, file: SharedFile(id: "f-ok", name: "ok.pdf", size: 100))
+                    ok: true, file: SharedFile(id: "f-\(path)", name: (path as NSString).lastPathComponent, size: 100))
             },
             sizeProbe: { $0 == "/tmp/big.mov" ? Self.cap + 1 : 100 })
         store.upload(paths: ["/tmp/ok.pdf", "/tmp/big.mov"])
-        await waitForUploads(store, count: 1)
-        XCTAssertEqual(calls.value, ["/tmp/ok.pdf"])
-        XCTAssertEqual(store.gatedUploads, ["/tmp/big.mov"])
-        XCTAssertEqual(
-            store.uploadError,
-            "File is 4.2 MB; large files use resumable upload")
-        XCTAssertFalse(store.files.map(\.name).contains("big.mov"))
+        await waitForUploads(store, count: 2)
+        XCTAssertEqual(calls.value, ["/tmp/ok.pdf", "/tmp/big.mov"])
+        XCTAssertTrue(store.gatedUploads.isEmpty)
+        XCTAssertNil(store.uploadError)
+        XCTAssertTrue(store.files.map(\.name).contains("big.mov"))
     }
 
     func testGateBoundaryExactly4MBStillUploads() async {
@@ -106,8 +107,9 @@ final class SharedFilesRowDepthTests: XCTestCase {
     func testClearUploadErrorDismissesBanner() async {
         let store = await openedStore(sizeProbe: { _ in Self.cap + 1 })
         store.upload(paths: ["/tmp/big.mov"])
-        await TestWait.until { !store.gatedUploads.isEmpty }
-        XCTAssertNotNil(store.uploadError)
+        await waitForUploads(store, count: 1)
+        XCTAssertNil(store.uploadError)
+        XCTAssertTrue(store.gatedUploads.isEmpty)
         store.clearUploadError()
         XCTAssertNil(store.uploadError)
         XCTAssertTrue(store.gatedUploads.isEmpty)

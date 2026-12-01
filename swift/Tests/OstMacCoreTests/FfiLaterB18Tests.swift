@@ -341,7 +341,7 @@ final class FfiLaterB18Tests: XCTestCase {
             XCTFail("expected throw")
         } catch {
             XCTAssertTrue(
-                failedMessage(error).hasPrefix("device_poll: access_denied:")
+                failedMessage(error).hasPrefix("device_poll: access_denied")
             )
         }
         do {
@@ -350,6 +350,31 @@ final class FfiLaterB18Tests: XCTestCase {
         } catch {
             XCTAssertTrue(failedMessage(error).hasPrefix("no_session:"))
         }
+    }
+
+    /// S8 canary: a fatal poll body carrying user content contributes
+    /// the code only — the description is scrubbed and bounded.
+    func testPollFatalErrorRedactsBodyCanaries() async throws {
+        let store = MemoryTokenStore()
+        let canary = "CANARYPOLL9q4"
+        let fetcher = StubDeviceFetcher { [self] url, _ in
+            if url.absoluteString == AuthEndpoints.deviceCodeURL {
+                return self.json(self.startBody())
+            }
+            return self.json(
+                #"{"error": "access_denied", "error_description": "user \#(canary) at https://login.example/x denied"}"#)
+        }
+        let d = try await start(profile: "b18-canary", store: store, fetcher: fetcher)
+        do {
+            _ = try await poll(session: d.session, store: store, fetcher: fetcher)
+            XCTFail("expected throw")
+        } catch {
+            let m = failedMessage(error)
+            XCTAssertEqual(m, "device_poll: access_denied")
+            XCTAssertFalse(m.contains(canary))
+            XCTAssertFalse(m.contains("login.example"))
+        }
+        DeviceAuth.Sessions.drop(profile: "b18-canary")
     }
 
     // MARK: - Poll: complete (save + best-effort fan-out)

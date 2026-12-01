@@ -155,6 +155,11 @@ public final class AuthViewModel: ObservableObject {
     private var browserCancelFn: BrowserCancelFn
     private var pollTask: Task<Void, Never>?
     private var stateBeforeSignIn: AuthState?
+    /// Session ownership: bumped on every cancel/repoint/replace so a
+    /// late completion from a superseded profile or attempt never
+    /// publishes. Each async flow captures the generation before its
+    /// first await and re-checks it before touching published state.
+    private var flowGeneration = 0
 
     /// Default URL opener. No-op (returns false) under XCTest so tests never
     /// launch the owner's real browser; NSWorkspace.shared.open in production.
@@ -202,11 +207,14 @@ public final class AuthViewModel: ObservableObject {
     public func refreshStatus() async {
         if isDemo { return }
         let fn = statusFn
+        let gen = flowGeneration
         do {
             let st = try await Task.blocking { try fn() }.value
+            guard gen == flowGeneration else { return }
             status = st
             state = Self.classify(st)
         } catch {
+            guard gen == flowGeneration else { return }
             errorRetry = .status
             state = .error(Self.message(for: error))
         }
@@ -227,14 +235,18 @@ public final class AuthViewModel: ObservableObject {
         default: break
         }
         stopPolling()
+        flowGeneration += 1
+        let gen = flowGeneration
         stateBeforeSignIn = state
         state = .starting
         copied = false
         let fn = startFn
         do {
             let d = try await Task.blocking { try fn() }.value
+            guard gen == flowGeneration else { return }
             state = .code(AuthCodeInfo(d))
         } catch {
+            guard gen == flowGeneration else { return }
             errorRetry = .signIn
             state = .error(Self.message(for: error))
         }
@@ -284,8 +296,13 @@ public final class AuthViewModel: ObservableObject {
         if isDemo { return }
         guard case let .polling(info, attempts) = state else { return }
         let fn = pollFn
+        let gen = flowGeneration
         do {
             let p = try await Task.blocking { try fn(info.session) }.value
+            guard gen == flowGeneration,
+                  case let .polling(current, _) = state,
+                  current.session == info.session
+            else { return }
             if p.status == "complete" {
                 stopPolling()
                 await refreshStatus()
@@ -300,6 +317,10 @@ public final class AuthViewModel: ObservableObject {
                 state = .polling(info, attempts: attempts + 1)
             }
         } catch {
+            guard gen == flowGeneration,
+                  case let .polling(current, _) = state,
+                  current.session == info.session
+            else { return }
             stopPolling()
             errorRetry = .signIn
             state = .error(Self.message(for: error))
@@ -319,6 +340,7 @@ public final class AuthViewModel: ObservableObject {
             break
         }
         stopPolling()
+        flowGeneration += 1
         copied = false
         state = stateBeforeSignIn ?? .signedOut
         stateBeforeSignIn = nil
@@ -333,14 +355,17 @@ public final class AuthViewModel: ObservableObject {
         }
         state = .refreshing
         let fn = refreshFn
+        let gen = flowGeneration
         do {
             let r = try await Task.blocking { try fn() }.value
+            guard gen == flowGeneration else { return }
             if r.refreshed {
                 await refreshStatus()
             } else {
                 state = .refreshFailed("No refresh token stored. Sign in again.")
             }
         } catch {
+            guard gen == flowGeneration else { return }
             state = .refreshFailed(Self.message(for: error))
         }
     }
@@ -349,13 +374,17 @@ public final class AuthViewModel: ObservableObject {
         if isDemo { return }
         guard state != .signingOut else { return }
         stopPolling()
+        flowGeneration += 1
+        let gen = flowGeneration
         state = .signingOut
         let fn = signOutFn
         do {
             _ = try await Task.blocking { try fn() }.value
+            guard gen == flowGeneration else { return }
             status = nil
             state = .signedOut
         } catch {
+            guard gen == flowGeneration else { return }
             errorRetry = .signOut
             state = .error(Self.message(for: error))
         }
@@ -385,6 +414,20 @@ public final class AuthViewModel: ObservableObject {
         default: break
         }
         stopPolling()
+        // Replacing a retryable browser session: drop the old core
+        // session first (best-effort) so it can never complete late
+        // into the replacement.
+        if case let .browser(old) = state {
+            let cancel = browserCancelFn
+            let session = old.session
+            browserCancelTask = Task.blocking { _ = try? cancel(session) }
+        } else if case let .browserWorking(old) = state {
+            let cancel = browserCancelFn
+            let session = old.session
+            browserCancelTask = Task.blocking { _ = try? cancel(session) }
+        }
+        flowGeneration += 1
+        let gen = flowGeneration
         if case .error = state {
             if stateBeforeSignIn == nil { stateBeforeSignIn = .signedOut }
         } else {
@@ -394,8 +437,10 @@ public final class AuthViewModel: ObservableObject {
         let fn = browserStartFn
         do {
             let d = try await Task.blocking { try fn() }.value
+            guard gen == flowGeneration else { return }
             state = .browser(AuthBrowserInfo(d))
         } catch {
+            guard gen == flowGeneration else { return }
             errorRetry = .browser
             state = .error(Self.message(for: error))
         }
@@ -409,8 +454,20 @@ public final class AuthViewModel: ObservableObject {
         guard case let .browser(info) = state else { return }
         state = .browserWorking(info)
         let fn = browserCompleteFn
+        let gen = flowGeneration
         do {
             let r = try await Task.blocking { try fn(info.session, callbackURL) }.value
+            guard gen == flowGeneration,
+                  case let .browserWorking(current) = state,
+                  current.session == info.session
+            else {
+                // Superseded after cancel/repoint/replace: dispose the
+                // returned session (best-effort) and publish nothing.
+                let cancel = browserCancelFn
+                let session = info.session
+                browserCancelTask = Task.blocking { _ = try? cancel(session) }
+                return
+            }
             if r.status == "complete" {
                 await refreshStatus()
             } else {
@@ -418,6 +475,10 @@ public final class AuthViewModel: ObservableObject {
                 state = .error("browser sign-in returned \(r.status)")
             }
         } catch {
+            guard gen == flowGeneration,
+                  case let .browserWorking(current) = state,
+                  current.session == info.session
+            else { return }
             errorRetry = .browser
             state = .error(Self.message(for: error))
         }
@@ -436,6 +497,7 @@ public final class AuthViewModel: ObservableObject {
             let fn = browserCancelFn
             let session = info.session
             browserCancelTask = Task.blocking { _ = try? fn(session) }
+            flowGeneration += 1
             state = stateBeforeSignIn ?? .signedOut
             stateBeforeSignIn = nil
         default: break
@@ -454,6 +516,18 @@ public final class AuthViewModel: ObservableObject {
     /// follows with `refreshStatus()`.
     public func repoint(profile newProfile: String, live: Bool = true) {
         stopPolling()
+        // An in-flight browser session belongs to the old profile:
+        // drop it (best-effort) so it can never publish into the new one.
+        if case let .browser(info) = state {
+            let fn = browserCancelFn
+            let session = info.session
+            browserCancelTask = Task.blocking { _ = try? fn(session) }
+        } else if case let .browserWorking(info) = state {
+            let fn = browserCancelFn
+            let session = info.session
+            browserCancelTask = Task.blocking { _ = try? fn(session) }
+        }
+        flowGeneration += 1
         stateBeforeSignIn = nil
         state = .unknown
         status = nil
@@ -552,15 +626,39 @@ public enum AccountInitials {
     }
 }
 
-/// Redirect-hit test (moved verbatim from BrowserAuthView.swift in the
-/// scratch-ui rebuild): the webview URL starts with the core's redirect
-/// URI. Case-insensitive on the scheme+host (login flows vary the
-/// case); the code/state parse + state verify happen in core, never here.
+/// Redirect-hit test: the callback URL must match the registered
+/// redirect URI's components exactly. Scheme + host compare
+/// case-insensitively (login flows vary the case); the path compares
+/// case-sensitively against the RAW path text (Foundation's
+/// `URL.path` strips a trailing `/`, which must not match) and must
+/// be identical — no `/` suffix, no child path; only the
+/// query/fragment (the response parameters) may vary. Userinfo, ports
+/// and hosts must match too, so a host-suffix game or a
+/// differently-cased path never counts as a hit. The code/state
+/// parse + state verify happen in core, never here.
 public func isBrowserRedirect(_ urlString: String, redirectURI: String) -> Bool {
-    let url = urlString.lowercased()
-    let prefix = redirectURI.lowercased()
-    guard url.hasPrefix(prefix) else { return false }
-    // Boundary: exact hit or ?query/#fragment follows (no host-suffix game).
-    let rest = url.dropFirst(prefix.count)
-    return rest.isEmpty || rest.hasPrefix("?") || rest.hasPrefix("#") || rest.hasPrefix("/")
+    guard let url = URL(string: urlString), let redir = URL(string: redirectURI),
+          let scheme = url.scheme?.lowercased(), let rscheme = redir.scheme?.lowercased(),
+          scheme == rscheme, !scheme.isEmpty
+    else { return false }
+    guard (url.host?.lowercased() ?? "") == (redir.host?.lowercased() ?? ""),
+          !(url.host?.isEmpty ?? true),
+          url.port == redir.port, url.user == nil, redir.user == nil,
+          let path = browserRedirectRawPath(of: urlString),
+          let rpath = browserRedirectRawPath(of: redirectURI)
+    else { return false }
+    return path == rpath
+}
+
+/// Path text before any `?`/`#`, case and trailing slash preserved
+/// (unlike `URL.path`). Returns nil when there is no hierarchical
+/// path to compare.
+private func browserRedirectRawPath(of s: String) -> String? {
+    var t = s
+    if let h = t.firstIndex(of: "#") { t = String(t[..<h]) }
+    if let q = t.firstIndex(of: "?") { t = String(t[..<q]) }
+    guard let r = t.range(of: "://") else { return nil }
+    let after = t[r.upperBound...]
+    guard let slash = after.firstIndex(of: "/") else { return "/" }
+    return String(after[slash...])
 }

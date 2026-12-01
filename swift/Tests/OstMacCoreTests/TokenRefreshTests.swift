@@ -615,8 +615,9 @@ final class TeamsAuthClientTests: XCTestCase {
         ) { e in
             XCTAssertEqual(
                 e as? TeamsAuthError,
+                // S8: route template only — raw host, path and body stay out.
                 .http(
-                    "401 Unauthorized for https://x.invalid/u. " +
+                    "401 Unauthorized for {host}/{id}. " +
                         "Token may be invalid -- run 'teams-cli login'."
                 )
             )
@@ -627,7 +628,19 @@ final class TeamsAuthClientTests: XCTestCase {
         ) { e in
             XCTAssertEqual(
                 e as? TeamsAuthError,
-                .http("HTTP 500 for https://x.invalid/u: boom")
+                .http("HTTP 500 for {host}/{id}")
+            )
+        }
+        // A Graph-shaped body contributes its error code only, never the body.
+        let coded = AuthHTTPResponse(
+            status: 403,
+            data: Data(#"{"error":{"code":"OrganizationFromTenantGuidNotFound"}}"#.utf8))
+        XCTAssertThrowsError(
+            try TeamsAuthClient.checked(coded, url: "https://graph.microsoft.com/v1.0/teams/t1/channels")
+        ) { e in
+            XCTAssertEqual(
+                e as? TeamsAuthError,
+                .http("HTTP 403 for graph.microsoft.com/v1.0/teams/{id}/channels: OrganizationFromTenantGuidNotFound")
             )
         }
         XCTAssertNoThrow(

@@ -715,9 +715,13 @@ public final class UnifiedFilesStore: ObservableObject {
         uploadProgress = nil
         let fetcher = uploadFetcher
         Task {
+            // D3: hold the process-wide gauge lease for the whole batch
+            // (uploads serialize; the global gauge stays unambiguous).
+            await UploadGate.shared.acquire()
             defer {
                 uploading = false
                 uploadProgress = nil
+                UploadGate.shared.release()
             }
             for path in ok {
                 do {

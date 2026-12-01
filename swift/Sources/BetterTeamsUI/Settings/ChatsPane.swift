@@ -121,6 +121,28 @@ struct ChatsPane: View {
                     }
                 }
             }
+            // D2: ownerless items from the legacy shared queue are set
+            // aside here (never sent). Review + discard.
+            if !scheduled.quarantined.isEmpty {
+                Section {
+                    ForEach(scheduled.quarantined) { item in
+                        LabeledContent {
+                            Button("Discard") { scheduled.discardQuarantined(id: item.id) }
+                        } label: {
+                            Text(item.chatName)
+                            (Text(item.fireAt.formatted(date: .abbreviated, time: .shortened)) + Text(" · ")
+                                + Text(DraftBody.styled(item.text, scale: scale)))
+                                .lineLimit(1)
+                        }
+                    }
+                } header: {
+                    // TEXTWALL guard: explanation lives behind the (i)
+                    // button, never as footer/caption text.
+                    InfoHeader(title: "Quarantined Scheduled Messages",
+                               subject: "quarantined scheduled messages",
+                               text: "Saved before account scoping; the owner is unknown, so they never send.")
+                }
+            }
             Section {
                 // C6 privacy remainder (SET-10): standalone toggles —
                 // no ghost master needed. S3: each toggle gates automatic

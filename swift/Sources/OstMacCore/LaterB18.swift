@@ -226,7 +226,9 @@ public enum DeviceAuth {
                 body: body
             )
         } catch {
-            throw CoreCallError.failed("device_start: devicecode request: \(error)")
+            throw CoreCallError.failed(
+                "device_start: devicecode request: \(Log.sanitizedError(String(describing: error)))"
+            )
         }
         // Parse first, then status (Rust order: `resp.json()` before
         // `is_success`, so a non-JSON error body reports parse, not http).
@@ -236,8 +238,9 @@ public enum DeviceAuth {
             throw CoreCallError.failed("device_start: devicecode parse: body is not JSON")
         }
         guard (200 ... 299).contains(resp.status) else {
+            // Code only: the body can carry user codes, URIs or secrets.
             throw CoreCallError.failed(
-                "device_start: devicecode http \(resp.status): \(rawBody(resp))"
+                "device_start: devicecode http \(resp.status): \(Log.errorCode(from: bodyData(resp)))"
             )
         }
         func get(_ k: String) throws -> String {
@@ -407,7 +410,11 @@ public enum DeviceAuth {
                 )
             }
             Sessions.remove(session)
-            throw CoreCallError.failed("device_poll: \(code): \(rawBody(obj))")
+            // Code only: the raw JSON can carry device secrets and
+            // user content, so even the description stays out.
+            throw CoreCallError.failed(
+                "device_poll: \(Log.sanitizedCode(code))"
+            )
         }
     }
 
@@ -459,18 +466,6 @@ public enum DeviceAuth {
 
     private static func bodyData(_ resp: TokenHTTPResponse) -> Data {
         resp.data
-    }
-
-    private static func rawBody(_ resp: TokenHTTPResponse) -> String {
-        String(data: resp.data, encoding: .utf8) ?? ""
-    }
-
-    private static func rawBody(_ obj: [String: Any]) -> String {
-        guard let data = try? JSONSerialization.data(
-            withJSONObject: obj, options: [.sortedKeys]
-        ), let s = String(data: data, encoding: .utf8)
-        else { return "" }
-        return s.replacingOccurrences(of: "\\/", with: "/")
     }
 }
 

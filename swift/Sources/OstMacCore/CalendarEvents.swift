@@ -660,29 +660,95 @@ public struct CalendarFreeBusy: Sendable, Equatable {
         public let conflicts: [String]  // emails
     }
 
+    /// Search bounds for suggestion generation (review-cal1 C3).
+    /// Ranges wider than this are refused (return no slots) instead of
+    /// enumerating unboundedly; the candidate list itself is capped too.
+    static let maxFreeBusyRangeDays = 366
+    static let maxFreeBusyCandidates = 50_000
+
+    /// Whether `person` blocks `slot`. An unreadable calendar
+    /// (`unavailable`) is unknown, never confirmed free, so it blocks
+    /// every slot (fail closed).
+    func clashes(with slot: DateInterval) -> Bool {
+        if unavailable { return true }
+        return blocks.contains { $0.blocks && $0.start < slot.end && $0.end > slot.start }
+    }
+
+    /// One candidate slot inside working hours: both endpoints on the
+    /// same weekday, fully inside that day's opening/closing INSTANTS
+    /// (`hours` in `calendar`'s zone). Instant comparison (not
+    /// hour-components) is DST-safe, and a slot ending at midnight is
+    /// on the next day, so it can never read as "ends by 5 PM".
+    static func isWithinWorkingHours(
+        _ slot: DateInterval, hours: Range<Int>, calendar cal: Calendar
+    ) -> Bool {
+        guard !hours.isEmpty, hours.lowerBound >= 0, hours.upperBound <= 24,
+              hours.lowerBound < hours.upperBound
+        else { return false }
+        guard cal.isDate(slot.start, inSameDayAs: slot.end) else { return false }
+        let weekday = cal.dateComponents([.weekday], from: slot.start).weekday
+            .map { $0 != 1 && $0 != 7 } ?? true
+        guard weekday else { return false }
+        let day = cal.startOfDay(for: slot.start)
+        guard let open = cal.date(
+            bySettingHour: hours.lowerBound, minute: 0, second: 0, of: day)
+        else { return false }
+        let close: Date
+        if hours.upperBound == 24 {
+            guard let next = cal.date(byAdding: .day, value: 1, to: day) else { return false }
+            close = next
+        } else if let at = cal.date(
+            bySettingHour: hours.upperBound, minute: 0, second: 0, of: day) {
+            close = at
+        } else {
+            return false
+        }
+        return slot.start >= open && slot.end <= close
+    }
+
+    /// Shared candidate generator: hour-anchored absolute-time stepping
+    /// (a constant `step`, so DST jumps/folds cannot stall or skew it),
+    /// filtered by `isWithinWorkingHours`. Returns [] for invalid
+    /// params: non-finite/non-positive length, non-positive step, an
+    /// empty/backwards range, or a range wider than
+    /// `maxFreeBusyRangeDays`. Capped at `maxFreeBusyCandidates`.
+    static func candidateSlots(
+        from: Date, to: Date, length: TimeInterval, step: Int,
+        hours: Range<Int>, calendar cal: Calendar
+    ) -> [DateInterval] {
+        guard length.isFinite, length > 0, step > 0, from < to,
+              to.timeIntervalSince(from)
+                  <= Double(maxFreeBusyRangeDays) * 86_400
+        else { return [] }
+        let advance = TimeInterval(step * 60)
+        var t = cal.dateInterval(of: .hour, for: from)?.start ?? from
+        while t < from { t = t.addingTimeInterval(advance) }
+        var out: [DateInterval] = []
+        while t.addingTimeInterval(length) <= to,
+              out.count < maxFreeBusyCandidates {
+            let slot = DateInterval(start: t, duration: length)
+            if isWithinWorkingHours(slot, hours: hours, calendar: cal) {
+                out.append(slot)
+            }
+            t = t.addingTimeInterval(advance)
+        }
+        return out
+    }
+
     /// Slots inside working hours (weekdays, ends by `hours.upperBound`),
-    /// ranked by fewest conflicts then earliest; at most `limit`.
+    /// ranked by fewest conflicts then earliest; at most `limit`
+    /// (negative returns []). Unreadable calendars count as conflicting
+    /// on every slot.
     public static func rankedSuggestions(_ people: [CalendarFreeBusy], from: Date, to: Date, length: TimeInterval,
                                          step: Int = 30, hours: Range<Int> = 8 ..< 17, limit: Int = 4,
                                          calendar cal: Calendar = .current) -> [Suggestion] {
-        var all: [Suggestion] = []
-        var t = cal.dateInterval(of: .hour, for: from)?.start ?? from
-        while t < from { t = t.addingTimeInterval(TimeInterval(step * 60)) }
-        while t.addingTimeInterval(length) <= to {
-            let slot = DateInterval(start: t, duration: length)
-            let comps = cal.dateComponents([.hour, .weekday], from: t)
-            let endComps = cal.dateComponents([.hour, .minute], from: slot.end)
-            let weekday = comps.weekday.map { $0 != 1 && $0 != 7 } ?? true
-            let endMinutes = (endComps.hour ?? 0) * 60 + (endComps.minute ?? 0)
-            let inHours = (comps.hour ?? 0) >= hours.lowerBound && endMinutes <= hours.upperBound * 60
-                && cal.isDate(t, inSameDayAs: slot.end.addingTimeInterval(-1))
-            if weekday, inHours {
-                let busy = people.filter { p in
-                    p.blocks.contains { $0.blocks && $0.start < slot.end && $0.end > slot.start }
-                }.map(\.email)
-                all.append(Suggestion(slot: slot, conflicts: busy))
-            }
-            t = t.addingTimeInterval(TimeInterval(step * 60))
+        guard limit >= 0 else { return [] }
+        let all = candidateSlots(
+            from: from, to: to, length: length, step: step,
+            hours: hours, calendar: cal).map { slot in
+            Suggestion(
+                slot: slot,
+                conflicts: people.filter { $0.clashes(with: slot) }.map(\.email))
         }
         let ranked = all.enumerated().sorted {
             ($0.element.conflicts.count, $0.offset) < ($1.element.conflicts.count, $1.offset)
@@ -692,28 +758,19 @@ public struct CalendarFreeBusy: Sendable, Equatable {
 
     /// Free `[start, start+length)` slots inside working hours where
     /// nobody readable is blocked, stepping `step` minutes; at most
-    /// `limit`. Working hours are `hours` in `calendar`'s zone, weekdays only.
+    /// `limit` (negative returns []). An unreadable calendar blocks
+    /// every slot: unknown is not confirmed free.
     public static func suggestions(_ people: [CalendarFreeBusy], from: Date, to: Date, length: TimeInterval,
                                    step: Int = 30, hours: Range<Int> = 8 ..< 17, limit: Int = 5,
                                    calendar cal: Calendar = .current) -> [DateInterval] {
+        guard limit >= 0 else { return [] }
         var out: [DateInterval] = []
-        var t = cal.dateInterval(of: .hour, for: from)?.start ?? from
-        while t < from { t = t.addingTimeInterval(TimeInterval(step * 60)) }
-        while t.addingTimeInterval(length) <= to, out.count < limit {
-            let slot = DateInterval(start: t, duration: length)
-            let comps = cal.dateComponents([.hour, .minute, .weekday], from: t)
-            let endComps = cal.dateComponents([.hour, .minute], from: slot.end)
-            let weekday = comps.weekday.map { $0 != 1 && $0 != 7 } ?? true
-            let endMinutes = (endComps.hour ?? 0) * 60 + (endComps.minute ?? 0)
-            let inHours = (comps.hour ?? 0) >= hours.lowerBound && endMinutes <= hours.upperBound * 60
-                && cal.isDate(t, inSameDayAs: slot.end.addingTimeInterval(-1))
-            if weekday, inHours {
-                let clash = people.contains { p in
-                    p.blocks.contains { b in b.blocks && b.start < slot.end && b.end > slot.start }
-                }
-                if !clash { out.append(slot) }
-            }
-            t = t.addingTimeInterval(TimeInterval(step * 60))
+        for slot in candidateSlots(
+            from: from, to: to, length: length, step: step,
+            hours: hours, calendar: cal) {
+            if out.count >= limit { break }
+            let clash = people.contains { $0.clashes(with: slot) }
+            if !clash { out.append(slot) }
         }
         return out
     }

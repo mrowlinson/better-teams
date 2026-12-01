@@ -320,11 +320,13 @@ public struct ActionItemsCache: Sendable {
 // MARK: - Store
 
 /// On-device action-items extraction over cues or messages. The
-/// transport defaults to OnDeviceCatchUpTransport (gate + runner,
-/// zero off-machine bytes); tests inject a mock runner. Empty input
-/// short-circuits to `.empty` without a model call; a ran-but-empty
-/// result lands in `.empty` too (distinct copy); failures land in
-/// `.failed` with the CatchUpError guidance message.
+/// transport is the on-device one ONLY (gate + runner, zero
+/// off-machine bytes): the public contract takes the concrete local
+/// transport, never `any CatchUpTransport`, so a remote transport
+/// cannot be injected here. Tests inject a mock runner inside it.
+/// Empty input short-circuits to `.empty` without a model call; a
+/// ran-but-empty result lands in `.empty` too (distinct copy);
+/// failures land in `.failed` with the CatchUpError guidance message.
 @MainActor
 public final class ActionItemsStore: ObservableObject {
     public enum State: Equatable {
@@ -345,12 +347,14 @@ public final class ActionItemsStore: ObservableObject {
     @Published public private(set) var lastError: CatchUpError?
 
     /// Internal (not private) so tests pin the on-device default.
-    let transport: any CatchUpTransport
+    /// Concrete local transport: the remote `CatchUpTransport` cases
+    /// (URLSession, CLI, canned) are not representable here.
+    let transport: OnDeviceCatchUpTransport
     private var cache = ActionItemsCache()
 
     /// Main-actor init (Swift 6): View inits are main-actor, so views
     /// can still take a default; the stored state is main-actor-isolated.
-    public init(transport: (any CatchUpTransport)? = nil) {
+    public init(transport: OnDeviceCatchUpTransport? = nil) {
         self.transport = transport ?? OnDeviceCatchUpTransport()
         _state = Published(initialValue: .idle)
         _lastError = Published(initialValue: nil)

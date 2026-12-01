@@ -250,14 +250,20 @@ public final class FolderStore: ObservableObject {
         let id = chatID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let mover = serverMover, !id.isEmpty, !movingIDs.contains(id) else { return }
         if let folderID, !isServerFolder(folderID) { return }
-        let saved = (serverAssignments, favoriteIDs, overrides[id])
+        // Per-entity snapshot: only this chat's assignment, its
+        // favorite membership (with position), and its override roll
+        // back on refusal — never the whole collections.
+        let savedAssignment = serverAssignments[id]
+        let savedFavIndex = favoriteIDs.firstIndex(of: id)
+        let savedOverride = overrides[id]
         var assign = serverAssignments
         assign[id] = folderID
         var favs = favoriteIDs.filter { $0 != id }
         if let folderID, folderID == favoritesFolderID { favs.append(id) }
+        let optimisticFavsContainID = favs.contains(id)
         serverAssignments = assign
         if favs != favoriteIDs { favoriteIDs = favs }
-        if saved.2 != nil {
+        if savedOverride != nil {
             overrides.removeValue(forKey: id)
             saveOverrides()
         }
@@ -269,10 +275,22 @@ public final class FolderStore: ObservableObject {
             guard resp.ok else { throw CoreCallError.failed("Teams didn't accept the move.") }
             applyServer(resp.folders)
         } catch {
-            serverAssignments = saved.0
-            if favoriteIDs != saved.1 { favoriteIDs = saved.1 }
-            if let old = saved.2 {
-                overrides[id] = old
+            // Restore this chat only, and only where no concurrent
+            // change has since touched it (compare-and-swap on the
+            // optimistic value): a newer assignment, favorite flip, or
+            // override wins over the refused move.
+            if serverAssignments[id] == folderID {
+                serverAssignments[id] = savedAssignment
+            }
+            if favoriteIDs.contains(id) == optimisticFavsContainID {
+                if savedFavIndex != nil, !favoriteIDs.contains(id) {
+                    favoriteIDs.insert(id, at: min(savedFavIndex!, favoriteIDs.count))
+                } else if savedFavIndex == nil {
+                    favoriteIDs.removeAll { $0 == id }
+                }
+            }
+            if savedOverride != nil, overrides[id] == nil {
+                overrides[id] = savedOverride
                 saveOverrides()
             }
             serverSyncError = ChatListViewModel.message(for: error)

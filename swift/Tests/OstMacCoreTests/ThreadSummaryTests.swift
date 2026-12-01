@@ -14,6 +14,9 @@ final class ThreadSummaryTests: XCTestCase {
         super.setUp()
         suite = "test-threadsummary-\(UUID().uuidString)"
         defaults = UserDefaults(suiteName: suite)!
+        // S9: the cloud-path cache test executes a deprecated provider
+        // behind the hidden key.
+        defaults.set(true, forKey: CatchUp.deprecatedProvidersKey)
     }
 
     override func tearDown() {

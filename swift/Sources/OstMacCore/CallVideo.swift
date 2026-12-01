@@ -395,7 +395,9 @@ public final class MeetingVideoModel: ObservableObject {
     func apply(roster r: CallRosterPoll?, sources s: VideoSourcesPoll?, media: LiveMediaStats?) {
         tick += 1
         if let r {
-            for line in r.log { CallVideoLog.note("core: " + line) }
+            // Count only: raw core lines can carry user content, so they
+            // stay out of the (public) unified log.
+            if !r.log.isEmpty { CallVideoLog.note("core: lines=\(r.log.count)") }
             lobbyQueue.update(r.lobby ?? [])
             if r.participants != roster {
                 roster = r.participants

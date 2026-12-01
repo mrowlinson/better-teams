@@ -35,13 +35,17 @@ public final class MockGraphTransport: CalGraphTransport, @unchecked Sendable {
 public final class MockEKSink: EKSink, @unchecked Sendable {
     public private(set) var calls: [[EKWriteOp]] = []
     public var error: Error?
+    public let boundAccountUPN: String
 
-    public init(error: Error? = nil) { self.error = error }
+    public init(error: Error? = nil, boundAccountUPN: String = "") {
+        self.error = error
+        self.boundAccountUPN = boundAccountUPN
+    }
 
     @discardableResult
     public func apply(_ ops: [EKWriteOp]) throws -> Int {
-        if let error { throw error }
         calls.append(ops)
+        if let error { throw error }
         return ops.count
     }
 
@@ -52,13 +56,19 @@ public final class MockEKSink: EKSink, @unchecked Sendable {
 public final class MockGraphSink: GraphSink, @unchecked Sendable {
     public private(set) var calls: [[GraphWriteOp]] = []
     public var error: Error?
+    public let boundAccountUPN: String
 
-    public init(error: Error? = nil) { self.error = error }
+    public init(error: Error? = nil, boundAccountUPN: String = "") {
+        self.error = error
+        self.boundAccountUPN = boundAccountUPN
+    }
 
     @discardableResult
     public func apply(_ ops: [GraphWriteOp]) throws -> Int {
-        if let error { throw error }
+        // Recorded even on error: the sink WAS called (the attempt is
+        // what partialExecution checkpoints attest).
         calls.append(ops)
+        if let error { throw error }
         return ops.count
     }
 

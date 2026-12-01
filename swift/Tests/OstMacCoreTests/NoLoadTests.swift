@@ -35,6 +35,58 @@ final class NoLoadTests: XCTestCase {
             "graph.microsoft.com/v1.0/users/{id}/presence")
     }
 
+    /// S8 canaries: synthetic names/hosts/secrets must not survive
+    /// redaction in templates, error codes or scrubbed diagnostics.
+    func testRedactionCanariesNeverLeak() {
+        let name = "canaryalice7z9"
+        let tenant = "canarytenant4q2.example"
+        let secret = "CANARYSECRET8x3"
+        // Name segments become {id}, even when plain lowercase words.
+        XCTAssertEqual(
+            Log.pathTemplate("https://graph.microsoft.com/v1.0/users/\(name)/photo"),
+            "graph.microsoft.com/v1.0/users/{id}/photo")
+        // Tenant hosts become {host}; user content becomes {id}.
+        XCTAssertEqual(
+            Log.pathTemplate("https://\(tenant)/sites/\(name)/\(secret)"),
+            "{host}/sites/{id}/{id}")
+        // Query/fragment never survive, even when carrying secrets.
+        XCTAssertEqual(
+            Log.pathTemplate("https://graph.microsoft.com/v1.0/me?$select=\(secret)#frag"),
+            "graph.microsoft.com/v1.0/me")
+        // Response bodies contribute a code only.
+        let body = Data(
+            #"{"error":{"code":"BadRequest","message":"user \#(name) \#(secret)"}}"#.utf8)
+        XCTAssertEqual(Log.errorCode(from: body), "BadRequest")
+        XCTAssertFalse(Log.errorCode(from: body).contains(name))
+        // Non-JSON bodies contribute nothing.
+        XCTAssertEqual(Log.errorCode(from: Data("user \(name) \(secret)".utf8)), "")
+        // Scrubbed diagnostics strip URLs and emails, single line, bounded.
+        let scrubbed = Log.sanitizedError(
+            "GET https://\(tenant)/x?k=\(secret) failed: user \(name)@example.com\nretry")
+        XCTAssertFalse(scrubbed.contains(name))
+        XCTAssertFalse(scrubbed.contains(tenant))
+        XCTAssertFalse(scrubbed.contains(secret))
+        XCTAssertFalse(scrubbed.contains("\n"))
+        // End to end: a body full of canaries leaves a canary-free error.
+        let resp = AuthHTTPResponse(
+            status: 500,
+            data: Data(
+                #"{"error":{"code":"BadRequest","message":"user \#(name) \#(secret) https://\#(tenant)/x"}}"#.utf8))
+        do {
+            _ = try TeamsAuthClient.checked(
+                resp, url: "https://\(tenant)/users/\(name)/photo?k=\(secret)")
+            XCTFail("expected throw")
+        } catch {
+            let m = String(describing: error)
+            XCTAssertFalse(m.contains(name))
+            XCTAssertFalse(m.contains(tenant))
+            XCTAssertFalse(m.contains(secret))
+            XCTAssertTrue(m.contains("BadRequest"))
+        }
+        // Code charset drops everything but letters/digits/underscore-dot-dash.
+        XCTAssertEqual(Log.sanitizedCode("a b:c/d?e=f\(secret)!"), "abcdef\(secret)")
+    }
+
     func testFriendlyErrorMapsServerTimeoutOfflineOnly() {
         XCTAssertEqual(
             FriendlyError.message("schedule_week: HTTP 500 for https://x/y: {\"error\":1}"),

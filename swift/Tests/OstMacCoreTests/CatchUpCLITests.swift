@@ -15,6 +15,8 @@ final class CatchUpCLITests: XCTestCase {
         super.setUp()
         suite = "test-catchup-cli-\(UUID().uuidString)"
         defaults = UserDefaults(suiteName: suite)!
+        // S9: the CLI provider executes only behind the hidden key.
+        defaults.set(true, forKey: CatchUp.deprecatedProvidersKey)
     }
 
     override func tearDown() {

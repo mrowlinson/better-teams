@@ -194,6 +194,119 @@ final class BrowserAuthTests: XCTestCase {
         XCTAssertEqual(vm.state, .signedOut)
     }
 
+    // MARK: - Session ownership (S7: fakes only, no webviews)
+
+    /// Gate a fake core call: the test spins until `entered`, drives
+    /// a cancel/repoint, then releases the call.
+    private final class GateBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var _entered = false
+        let gate = DispatchSemaphore(value: 0)
+        func markEntered() { lock.lock(); _entered = true; lock.unlock() }
+        var entered: Bool { lock.lock(); defer { lock.unlock() }; return _entered }
+        func wait() { gate.wait() }
+        func release() { gate.signal() }
+    }
+
+    /// S7 proof: pause A's status read, repoint to B, then release A.
+    /// Neither A's status nor error may affect B.
+    func testStaleStatusReadAfterRepointPublishesNothing() async {
+        let box = GateBox()
+        let vm = AuthViewModel(status: {
+            box.markEntered(); box.wait()
+            return AuthTests.status(signedIn: true)
+        })
+        let t = Task { await vm.refreshStatus() }
+        while !box.entered { await Task.yield() }
+        vm.repoint(profile: "profile-b")
+        box.release()
+        await t.value
+        XCTAssertEqual(vm.profile, "profile-b")
+        XCTAssertEqual(vm.state, .unknown)
+        XCTAssertNil(vm.status)
+    }
+
+    func testStaleStatusErrorAfterRepointPublishesNothing() async {
+        let box = GateBox()
+        let vm = AuthViewModel(status: {
+            box.markEntered(); box.wait()
+            throw CoreCallError.failed("A stale boom")
+        })
+        let t = Task { await vm.refreshStatus() }
+        while !box.entered { await Task.yield() }
+        vm.repoint(profile: "profile-b")
+        box.release()
+        await t.value
+        XCTAssertEqual(vm.profile, "profile-b")
+        XCTAssertEqual(vm.state, .unknown)
+        XCTAssertNil(vm.status)
+    }
+
+    /// S7 proof: a browser completion that returns after cancel is
+    /// disposed via the core cancel and publishes nothing.
+    func testLateBrowserCompleteAfterCancelDisposedAndSilent() async {
+        let box = GateBox()
+        let lock = NSLock()
+        var cancels: [String] = []
+        var callbacks: [String] = []
+        let vm = AuthViewModel(
+            browserStart: { Self.browserStart() },
+            browserComplete: { _, callback in
+                box.markEntered(); box.wait()
+                lock.lock(); callbacks.append(callback); lock.unlock()
+                return Self.browserComplete("complete")
+            },
+            browserCancel: {
+                lock.lock(); cancels.append($0); lock.unlock()
+                return Self.browserCancel()
+            })
+        await vm.startBrowserSignIn()
+        guard case .browser = vm.state else {
+            return XCTFail("expected browser, got \(vm.state)")
+        }
+        let t = Task {
+            await vm.completeBrowserSignIn(
+                callbackURL: "https://login.example/nativeclient?code=C")
+        }
+        while !box.entered { await Task.yield() }
+        vm.cancelBrowser()
+        XCTAssertEqual(vm.state, .unknown)
+        box.release()
+        await t.value
+        await vm.browserCancelTask?.value
+        // Never signed in from the stale session; the stale session
+        // was disposed (cancel ran for the cancel + the dispose).
+        XCTAssertEqual(vm.state, .unknown)
+        XCTAssertEqual(callbacks, ["https://login.example/nativeclient?code=C"])
+        lock.lock(); defer { lock.unlock() }
+        XCTAssertEqual(cancels, ["ba-1", "ba-1"])
+    }
+
+    /// S7 proof: a device poll that returns after cancel publishes
+    /// nothing (no attempt increment, no error).
+    func testLatePollAfterCancelPublishesNothing() async {
+        let box = GateBox()
+        let vm = AuthViewModel(
+            start: { AuthTests.start() },
+            poll: { _ in
+                box.markEntered(); box.wait()
+                return AuthTests.poll("pending")
+            })
+        vm.pollIntervalOverride = 3600
+        await vm.signIn()
+        guard case .code = vm.state else {
+            return XCTFail("expected code, got \(vm.state)")
+        }
+        vm.startChecking()
+        let t = Task { await vm.pollOnce() }
+        while !box.entered { await Task.yield() }
+        vm.cancel()
+        XCTAssertEqual(vm.state, .unknown)
+        box.release()
+        await t.value
+        XCTAssertEqual(vm.state, .unknown)
+    }
+
     // MARK: - Redirect matching (token plumbing, pure)
 
     func testIsBrowserRedirect() {
@@ -201,7 +314,11 @@ final class BrowserAuthTests: XCTestCase {
         XCTAssertTrue(isBrowserRedirect(redir + "?code=C&state=S", redirectURI: redir))
         XCTAssertTrue(isBrowserRedirect(redir + "#code=C", redirectURI: redir))
         XCTAssertTrue(isBrowserRedirect(redir, redirectURI: redir))
+        // Scheme/host case may vary; the path is case-sensitive.
         XCTAssertTrue(isBrowserRedirect(
+            "HTTPS://LOGIN.microsoftonline.com/common/oauth2/nativeclient?code=C",
+            redirectURI: redir))
+        XCTAssertFalse(isBrowserRedirect(
             "HTTPS://LOGIN.MICROSOFTONLINE.COM/COMMON/OAUTH2/NATIVECLIENT?code=C",
             redirectURI: redir))
         XCTAssertFalse(isBrowserRedirect(
@@ -210,6 +327,16 @@ final class BrowserAuthTests: XCTestCase {
         // Host-suffix game must not match.
         XCTAssertFalse(isBrowserRedirect(
             redir + ".evil.example/?code=C",
+            redirectURI: redir))
+        // Child path and trailing slash are not the registered redirect.
+        XCTAssertFalse(isBrowserRedirect(redir + "/child?code=C", redirectURI: redir))
+        XCTAssertFalse(isBrowserRedirect(redir + "/?code=C", redirectURI: redir))
+        // Userinfo and port games must not match.
+        XCTAssertFalse(isBrowserRedirect(
+            "https://user@login.microsoftonline.com/common/oauth2/nativeclient?code=C",
+            redirectURI: redir))
+        XCTAssertFalse(isBrowserRedirect(
+            "https://login.microsoftonline.com:8443/common/oauth2/nativeclient?code=C",
             redirectURI: redir))
         XCTAssertFalse(isBrowserRedirect("", redirectURI: redir))
     }

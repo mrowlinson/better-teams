@@ -465,7 +465,8 @@ public enum TeamsAuthClient {
 
     static func url(_ s: String) throws -> URL {
         guard let url = URL(string: s) else {
-            throw TeamsAuthError.network("bad URL: \(s)")
+            // Never echo the raw string: it can carry signed URLs or keys.
+            throw TeamsAuthError.network("bad URL")
         }
         return url
     }
@@ -474,20 +475,24 @@ public enum TeamsAuthClient {
         (try? JSONSerialization.data(withJSONObject: body)) ?? Data()
     }
 
-    /// Status check mirroring Rust `check_response` (same messages).
+    /// Status check mirroring Rust `check_response` (same shape, but
+    /// redacted: route identifier + sanitized code only — never the raw
+    /// URL or body, which can carry signed URLs or device secrets).
     static func checked(_ resp: AuthHTTPResponse, url: String) throws
         -> AuthHTTPResponse
     {
+        let route = Log.pathTemplate(url)
         if resp.status == 401 {
             throw TeamsAuthError.http(
-                "401 Unauthorized for \(url). " +
+                "401 Unauthorized for \(route). " +
                     "Token may be invalid -- run 'teams-cli login'."
             )
         }
         if !(200 ... 299).contains(resp.status) {
-            let body = String(data: resp.data, encoding: .utf8) ?? ""
+            let code = Log.errorCode(from: resp.data)
             throw TeamsAuthError.http(
-                "HTTP \(resp.status) for \(url): \(body)"
+                code.isEmpty ? "HTTP \(resp.status) for \(route)"
+                    : "HTTP \(resp.status) for \(route): \(code)"
             )
         }
         return resp

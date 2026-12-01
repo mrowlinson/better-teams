@@ -290,11 +290,13 @@ public struct MCPServer {
                 ]
             }
         } catch {
-            // Curated core messages pass through; anything uncurated
+            // Curated core messages pass through scrubbed (S8: raw core
+            // text can still carry signed URLs or user content, so
+            // clients get the sanitized form); anything uncurated
             // (stacks, paths, types) becomes a generic internal error.
             let text: String
             if case CoreCallError.failed(let m) = error {
-                text = m
+                text = Log.sanitizedError(m)
             } else {
                 text = "internal error"
             }

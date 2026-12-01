@@ -380,6 +380,101 @@ extension CalendarWeekStore {
         if state == .loaded, meetings.isEmpty { state = .empty }
     }
 
+    // MARK: per-entity failure restore (review-cal1 C4)
+
+    /// One row's copies for a single entity id: restoring these — and
+    /// only these — on failure can never erase an unrelated concurrent
+    /// edit the way whole-collection rollback did.
+    struct EntitySnapshot {
+        struct Slot {
+            var index: Int
+            var prior: MeetingItem
+        }
+        var meetings: [Slot] = []
+        var monthMeetings: [Slot] = []
+        var weekCache: [Int64: [Slot]] = [:]
+        /// Full prior detail per touched key (a whole value: the
+        /// failing op must not drop a concurrently refetched body).
+        var details: [String: CalendarEventDetail] = [:]
+        var stateBefore: MeetingsState = .loading
+    }
+
+    /// Capture every current copy of the row(s) with `id`.
+    func snapshotEntity(id: String) -> EntitySnapshot {
+        var snap = EntitySnapshot(stateBefore: state)
+        let match: (MeetingItem) -> Bool = { $0.id == id }
+        snap.meetings = meetings.enumerated().compactMap {
+            match($0.element) ? EntitySnapshot.Slot(index: $0.offset, prior: $0.element) : nil
+        }
+        snap.monthMeetings = monthMeetings.enumerated().compactMap {
+            match($0.element) ? EntitySnapshot.Slot(index: $0.offset, prior: $0.element) : nil
+        }
+        for (k, w) in weekCache {
+            let slots = w.response.meetings.enumerated().compactMap {
+                match($0.element) ? EntitySnapshot.Slot(index: $0.offset, prior: $0.element) : nil
+            }
+            if !slots.isEmpty { snap.weekCache[k] = slots }
+        }
+        for (key, d) in details where match(d.event) {
+            snap.details[key] = d
+        }
+        return snap
+    }
+
+    /// Restore one entity's saved copies after its own write failed.
+    /// Each copy is restored only when it still holds exactly the
+    /// value this op wrote (compare-and-swap on the optimistic value):
+    /// a copy a concurrent edit has since touched keeps the newer
+    /// value. Removed rows come back only into collections that still
+    /// lack them (a concurrent re-fetch wins over resurrection).
+    /// Returns the post-mutation `state` for the caller to reconcile.
+    @discardableResult
+    func restoreEntity(
+        _ snap: EntitySnapshot, id: String,
+        change: (MeetingItem) -> MeetingItem?
+    ) -> MeetingsState {
+        func restoreArray(
+            _ rows: [MeetingItem], _ saved: [EntitySnapshot.Slot]
+        ) -> [MeetingItem] {
+            var out = rows
+            for s in saved {
+                if let expected = change(s.prior) {
+                    if let i = out.firstIndex(where: { $0.id == id }),
+                       out[i] == expected {
+                        out[i] = s.prior
+                    }
+                } else if out.firstIndex(where: { $0.id == id }) == nil {
+                    out.insert(s.prior, at: min(s.index, out.count))
+                }
+            }
+            return out
+        }
+        meetings = restoreArray(meetings, snap.meetings)
+        monthMeetings = restoreArray(monthMeetings, snap.monthMeetings)
+        for (k, slots) in snap.weekCache {
+            if let w = weekCache[k] {
+                weekCache[k] = (
+                    response: CalWeekResponse(
+                        ok: w.response.ok, weekStart: w.response.weekStart,
+                        days: w.response.days,
+                        meetings: restoreArray(w.response.meetings, slots)),
+                    at: w.at)
+            }
+        }
+        for (key, prior) in snap.details {
+            if let expected = change(prior.event) {
+                if let cur = details[key]?.event, cur == expected {
+                    details[key]?.event = prior.event
+                }
+            } else if details[key] == nil {
+                details[key] = prior
+            }
+        }
+        let stateAfterMutation = state
+        if stateAfterMutation == .loaded, meetings.isEmpty { state = .empty }
+        return stateAfterMutation
+    }
+
     // MARK: details
 
     /// Read `id`'s details once (body, attachments, fresh responses).

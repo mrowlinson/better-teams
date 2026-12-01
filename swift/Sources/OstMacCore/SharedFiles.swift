@@ -11,7 +11,7 @@
 //   store.open(chatID: "19:...")   // list via core (replaces files)
 //   store.drill(folder)            // children via core, crumb pushed
 //   store.back()                   // cached parent, no refetch
-//   store.upload(paths: urls.map(\.path)) // multi-upload, cap-gated
+//   store.upload(paths: urls.map(\.path)) // multi-upload, bound queue
 //   store.save(file)               // core download to ~/Downloads
 //   store.saveAs(file, to: panel.url!.path)
 //   store.displayedFiles           // filter + sort applied
@@ -117,6 +117,20 @@ public enum SharedFilesTypeFilter: String, CaseIterable, Sendable {
     }
 }
 
+/// One queued Shared-tab upload with its destination bound at enqueue
+/// time (D1). The upload FFI takes no destination folder, so every item
+/// lands in its chat's root: `folderKey` records where the user was (a
+/// drilled folder must not show the row), and the completion path only
+/// paints the owning view. `key` is the per-enqueue idempotency key.
+struct QueuedUpload: Sendable, Equatable {
+    let key: String
+    let path: String
+    let sourceURL: URL
+    let chatID: String
+    let accountID: String?
+    let folderKey: String
+}
+
 @MainActor
 public final class SharedFilesStore: ObservableObject {
     public typealias ListFetcher = @Sendable (String, Int32) throws -> SharedFilesResponse
@@ -150,19 +164,29 @@ public final class SharedFilesStore: ObservableObject {
     /// Breadcrumb path from root (empty = root). Drives view crumbs + back.
     @Published public private(set) var crumbs: [SharedFolderCrumb] = []
     @Published public private(set) var managingIDs: Set<String> = []
-    /// Paths skipped by the 4 MB pre-gate on the last upload call.
+    /// D3: the Shared tab no longer pre-gates (core resumable-uploads
+    /// over-cap files itself). Always empty; retained for API compat.
     @Published public private(set) var gatedUploads: [String] = []
-    /// Cap message for the last gated upload (composer wording).
+    /// D3: always nil (see `gatedUploads`); retained for API compat.
     @Published public private(set) var uploadError: String?
     /// Sort + type filter (bound to the toolbar controls).
     @Published public var sort: SharedFilesSort = .date
     @Published public var filter: SharedFilesTypeFilter = .all
     /// Drop queue (om-iu-dropquick): multi-file drops upload one at a
     /// time, in drop order; the picker path enqueues a single path.
-    private var uploadQueue: [String] = []
-    /// Rows uploaded since the last open(): a slower list refresh must not drop them.
-    private var uploadedSinceOpen: [SharedFile] = []
+    /// D1: bound items, never bare paths (see `QueuedUpload`).
+    private var uploadQueue: [QueuedUpload] = []
+    /// Item currently in flight (dedupe window: enqueue skips it too).
+    private var inFlight: QueuedUpload?
+    /// Rows uploaded since the last open(), per chat: a slower list
+    /// refresh must not drop them, and one chat's rows must never
+    /// surface in another chat's list (D1).
+    private var uploadedSinceOpen: [String: [SharedFile]] = [:]
     public private(set) var chatID: String?
+    /// Owning account profile id (D1: bound into every queue item at
+    /// enqueue; completions for another account never paint this view).
+    /// Set by the app next to `open(chatID:)`; nil in tests/demo.
+    public var accountID: String?
     public private(set) var isDemo = false
 
     /// True at the chat root list (no drill-in). View re-renders via crumbs.
@@ -318,7 +342,8 @@ public final class SharedFilesStore: ObservableObject {
         isDemo = false
         savedPath = nil
         openGeneration += 1
-        uploadedSinceOpen = []
+        // D1: other chats' rows stay queued for their own open().
+        let pendingRows = uploadedSinceOpen[chatID] ?? []
         let gen = openGeneration
         if let hit = chatCache[chatID] {
             cache[Self.rootKey] = hit
@@ -333,7 +358,18 @@ public final class SharedFilesStore: ObservableObject {
             do {
                 let resp = try await Task.blocking { try fetcher(chatID, limit) }.value
                 guard gen == openGeneration else { return }
-                let merged = uploadedSinceOpen.reversed().reduce(resp.files) { list, f in
+                // D1: consume only this chat's race-net rows (completed
+                // while this fetch was in flight); atomic on the main
+                // actor, so a completion landing just before this line is
+                // merged, never dropped.
+                var raceNet = uploadedSinceOpen[chatID] ?? []
+                if !pendingRows.isEmpty {
+                    raceNet = pendingRows + raceNet.filter { r in
+                        !pendingRows.contains { $0.id == r.id }
+                    }
+                }
+                uploadedSinceOpen[chatID] = nil
+                let merged = raceNet.reversed().reduce(resp.files) { list, f in
                     list.contains { $0.id == f.id } ? list : Self.upsert(f, into: list)
                 }
                 cache[Self.rootKey] = merged
@@ -532,37 +568,20 @@ public final class SharedFilesStore: ObservableObject {
         upload(paths: [path])
     }
 
-    /// Multi-upload (om-iu-rowdepth pre-gate + om-iu-dropquick queue):
-    /// probe every path, pre-gate over-cap files into
-    /// `gatedUploads`/`uploadError` (the fetcher is never called for
-    /// them), then enqueue the rest in pick order. Uploads run one at
-    /// a time via `drainUploadQueue` (re-entrant: drops arriving
-    /// mid-upload wait their turn); each result upserts into the
-    /// CURRENT level. Failures mark `state` but don't stop later
-    /// files. Demo mode fabricates each row locally.
+    /// Multi-upload (om-iu-dropquick queue): enqueue every path in pick
+    /// order — core routes over-cap files through a resumable session
+    /// itself (D3: no Shared-tab pre-gate; `gatedUploads`/`uploadError`
+    /// stay empty, retained for API compat). D1: each item binds
+    /// account, chat and the level the user was viewing at enqueue
+    /// time; uploads run one at a time via `drainUploadQueue`
+    /// (re-entrant: drops arriving mid-upload wait their turn) and each
+    /// result paints the owning view only. Failures mark `state` (when
+    /// the owning view is live) but don't stop later files. Demo mode
+    /// fabricates each row locally.
     public func upload(paths: [String]) {
-        guard !paths.isEmpty, chatID != nil else { return }
-        var ok: [String] = []
-        var gated: [(path: String, size: UInt64)] = []
-        for path in paths {
-            let size = sizeProbe(path) ?? 0
-            if ComposeAttachments.isTooLarge(size: size) {
-                gated.append((path, size))
-            } else {
-                ok.append(path)
-            }
-        }
-        gatedUploads = gated.map(\.path)
-        if let first = gated.first {
-            var msg = ComposeAttachments.capMessage(actual: first.size)
-            if gated.count > 1 { msg += " (+\(gated.count - 1) more)" }
-            uploadError = msg
-        } else {
-            uploadError = nil
-        }
-        guard !ok.isEmpty else { return }
+        guard !paths.isEmpty, let id = chatID else { return }
         if isDemo {
-            for path in ok {
+            for path in paths {
                 let name = (path as NSString).lastPathComponent
                 files.insert(
                     SharedFile(id: "demo-up-\(files.count + 1)", name: name, size: 1024),
@@ -572,57 +591,105 @@ public final class SharedFilesStore: ObservableObject {
             state = .loaded
             return
         }
-        uploadQueue.append(contentsOf: ok)
+        let at = currentKey
+        let account = accountID
+        for path in paths {
+            // Dedupe while queued or in flight (same destination + path):
+            // the key makes a re-enqueued pick a new logical upload.
+            let duplicate = uploadQueue.contains {
+                $0.chatID == id && $0.path == path
+            } || inFlight?.chatID == id && inFlight?.path == path
+            guard !duplicate else { continue }
+            uploadQueue.append(QueuedUpload(
+                key: UUID().uuidString, path: path,
+                sourceURL: URL(fileURLWithPath: path),
+                chatID: id, accountID: account, folderKey: at))
+        }
         drainUploadQueue()
     }
 
     /// Upload the head of the queue, then the rest in order. Re-entrant:
     /// drops arriving mid-upload wait their turn instead of dropping.
-    /// The `%` gauge polls while each upload streams.
+    /// Holds the process-wide `UploadGate` (D3: the core gauge is
+    /// global, so concurrent uploads would read each other's numbers);
+    /// the `%` polls while the lease is held. D1: the fetch runs with
+    /// the item's bound destination and the result paints the owning
+    /// view only — navigating away mid-upload can no longer move rows.
     private func drainUploadQueue() {
-        guard !uploading, let id = chatID, !uploadQueue.isEmpty else { return }
+        guard !uploading, !uploadQueue.isEmpty else { return }
         uploading = true
         uploadProgress = nil
-        let poll = startProgressPoll { [weak self] frac in
-            self?.uploadProgress = frac
-        }
-        let path = uploadQueue.removeFirst()
+        let item = uploadQueue.removeFirst()
+        inFlight = item
         Task {
+            await UploadGate.shared.acquire()
+            let poll = startProgressPoll { [weak self] frac in
+                self?.uploadProgress = frac
+            }
             defer {
                 poll.cancel()
+                inFlight = nil
                 uploading = false
                 uploadProgress = nil
+                UploadGate.shared.release()
                 drainUploadQueue()
             }
             let fetcher = uploadFetcher
             do {
-                let resp = try await Task.blocking { try fetcher(id, path) }.value
-                uploadedSinceOpen.append(resp.file)
-                files = Self.upsert(resp.file, into: files)
-                cache[currentKey] = files
-                state = .loaded
+                let resp = try await Task.blocking {
+                    try fetcher(item.chatID, item.sourceURL.path)
+                }.value
+                // Race net for this chat's in-flight list fetch.
+                uploadedSinceOpen[item.chatID, default: []].append(resp.file)
+                guard item.accountID == self.accountID else { return }
+                if item.chatID == self.chatID, self.isRoot {
+                    files = Self.upsert(resp.file, into: files)
+                    cache[Self.rootKey] = files
+                    chatCache[item.chatID] = files
+                    state = .loaded
+                } else if item.chatID == self.chatID {
+                    // Drilled in: the FFI lands files in the chat root,
+                    // so refresh the root cache, never the folder view.
+                    var root = cache[Self.rootKey] ?? chatCache[item.chatID] ?? []
+                    root = Self.upsert(resp.file, into: root)
+                    cache[Self.rootKey] = root
+                    chatCache[item.chatID] = root
+                } else {
+                    // Viewing another chat: stash for its next open().
+                    var known = chatCache[item.chatID] ?? []
+                    known = Self.upsert(resp.file, into: known)
+                    chatCache[item.chatID] = known
+                }
             } catch {
-                state = .error(Self.message(for: error))
+                // The banner belongs to the owning view: a failure for a
+                // chat the user already left stays out of the new view.
+                if item.accountID == self.accountID, item.chatID == self.chatID, self.isRoot {
+                    state = .error(Self.message(for: error))
+                }
             }
         }
     }
 
     /// Poll the core gauge every 200 ms until cancelled (upload %).
     /// The closure runs on the main actor; throwers keep the last value.
+    /// D3: the cancel flag is re-checked after the blocking fetch, so a
+    /// late answer never paints a finished upload's progress.
     func startProgressPoll(onTick: @escaping @MainActor (Double?) -> Void) -> Task<Void, Never> {
         let fetcher = progressFetcher
         return Task { @MainActor in
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 200_000_000)
                 if Task.isCancelled { break }
-                if let p = try? await Task.blocking(operation: { try fetcher() }).value {
+                if let p = try? await Task.blocking(operation: { try fetcher() }).value,
+                   !Task.isCancelled
+                {
                     onTick(Self.progressFraction(uploaded: p.uploaded, total: p.total))
                 }
             }
         }
     }
 
-    /// Dismiss the over-cap upload banner.
+    /// Clear the (D3: always-empty) upload banner slot.
     public func clearUploadError() {
         uploadError = nil
         gatedUploads = []
