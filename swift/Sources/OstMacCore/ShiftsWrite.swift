@@ -500,6 +500,17 @@ extension ShiftsStore {
     /// Pending requests first (stable within each state).
     public var pendingRequests: [ShiftChangeRequest] { requests.filter(\.isPending) }
 
+    /// Central write gate (mirrors the section's validate): a team is
+    /// selected, no write runs, and manager-only ops need a manager.
+    /// Connectivity is checked by the caller; the store never sees it.
+    public func canWrite(managerOnly: Bool) -> Bool {
+        guard writeOp == nil,
+              let team = selectedTeamID, !team.isEmpty
+        else { return false }
+        if managerOnly && !isManager { return false }
+        return true
+    }
+
     /// True when the week on screen holds unpublished drafts (the
     /// Publish affordance shows for managers only).
     public var hasDrafts: Bool {
@@ -510,7 +521,8 @@ extension ShiftsStore {
     /// True when the requests area earns its space: a queue, a status
     /// line, or a manager drafts banner.
     public var showsRequestsArea: Bool {
-        !requests.isEmpty || requestsError != nil || notice != nil || (isManager && hasDrafts)
+        !requests.isEmpty || requestsError != nil || notice != nil || writeError != nil
+            || (isManager && hasDrafts)
     }
 
     /// Reload the selected team's requests (manual refresh; open and

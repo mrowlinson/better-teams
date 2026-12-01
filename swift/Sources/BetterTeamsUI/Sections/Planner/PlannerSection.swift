@@ -55,6 +55,12 @@ final class PlannerSection: SectionProvider, InspectorCapable {
 
     // MARK: shared helpers
 
+    /// Present the New Plan sheet (board header, list/board empty states —
+    /// every surface that needs one without a menu-bar slot).
+    static func presentNewPlan(_ m: WindowModel) {
+        m.presentSheet(SheetRequest(PlannerCommands.newPlanSheet, in: .native(.planner)))
+    }
+
     static func current(_ m: WindowModel) -> PlannerSelection {
         PlannerSelection(m.nav.selection(in: .native(.planner)))
     }

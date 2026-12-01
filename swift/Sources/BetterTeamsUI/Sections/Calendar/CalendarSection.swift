@@ -373,8 +373,13 @@ final class CalendarSection: SectionProvider, InspectorCapable {
             guard let id = r.arg ?? Self.current(m).meetingID else { return nil }
             let week = app.calWeek
             return AnyView(CalendarRowSheet(week: week, eventID: id, content: { row in
-                DuplicateEventSheet(week: week, draft: CalendarEventDraft.duplicate(
-                    of: row!, detail: week.details[id], calendar: week.calendar, now: RelativeClock.shared.now))
+                let detailWarning: String? = week.details[id] == nil
+                    ? (week.detailErrors[id]
+                        ?? "The full details are not available yet — the copy may be missing its description or attendees.")
+                    : nil
+                return DuplicateEventSheet(week: week, draft: CalendarEventDraft.duplicate(
+                    of: row!, detail: week.details[id], calendar: week.calendar, now: RelativeClock.shared.now),
+                    detailWarning: detailWarning)
             }, needsRow: true))
         case CalendarCommands.schedulerSheet:
             let week = app.calWeek

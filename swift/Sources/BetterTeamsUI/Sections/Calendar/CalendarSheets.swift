@@ -546,6 +546,11 @@ struct DuplicateEventSheet: View {
     @ObservedObject var week: CalendarWeekStore
     let draft: CalendarEventDraft
     var title = "Duplicate Event"
+    /// Why the draft may be missing the source's description or people:
+    /// the details read failed or had not landed when the draft was
+    /// built. Shown instead of the "copied" note — never a silent copy
+    /// without its promised description or attendees.
+    var detailWarning: String?
     @State private var subject: String
     @State private var start: Date
     @State private var end: Date
@@ -555,10 +560,12 @@ struct DuplicateEventSheet: View {
     @State private var typed = ""
     @Environment(\.windowModel) private var model
 
-    init(week: CalendarWeekStore, draft: CalendarEventDraft, title: String = "Duplicate Event") {
+    init(week: CalendarWeekStore, draft: CalendarEventDraft, title: String = "Duplicate Event",
+         detailWarning: String? = nil) {
         self.week = week
         self.draft = draft
         self.title = title
+        self.detailWarning = detailWarning
         _subject = State(initialValue: draft.subject)
         _start = State(initialValue: draft.start)
         _end = State(initialValue: draft.end)
@@ -601,7 +608,11 @@ struct DuplicateEventSheet: View {
                 Toggle("Teams meeting", isOn: $online)
             }
             .formStyle(.columns)
-            if !draft.attendees.isEmpty || draft.bodyHTML != nil {
+            if let detailWarning {
+                Text(detailWarning)
+                    .font(.caption)
+                    .foregroundStyle(Palette.failed)
+            } else if !draft.attendees.isEmpty || draft.bodyHTML != nil {
                 Text("Saving sends the invitation to the attendees. The description and categories are copied.")
                     .font(.caption)
                     .foregroundStyle(.secondary)

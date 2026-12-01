@@ -1596,6 +1596,13 @@ public final class AppState: ObservableObject {
     /// active, so a mid-fetch switch can never plant account A's tags
     /// on account B. A failed read is shown in the Catch Up status bar
     /// (`tagsError`) and is not retried until the user asks.
+    /// Owns tag-fetch runs: a stale completion clears the loading flag
+    /// only when no newer run has taken it (the switch path resets the
+    /// flag mid-flight, so an unconditional clear would strand a new
+    /// run's flag off while it is still working — and admit a third,
+    /// concurrent fetch).
+    private var catchUpTagsRun = 0
+
     private func loadCatchUpTags() {
         guard !isDemo, !catchUpTagsLoading,
               let userID = catchUpTagsUserID, !userID.isEmpty else { return }
@@ -1609,20 +1616,33 @@ public final class AppState: ObservableObject {
         // the session before touching any of it.
         let account = accountSessionID
         let gen = accountGeneration
+        catchUpTagsRun += 1
+        let run = catchUpTagsRun
         catchUpTagsLoading = true
         Task { [weak self] in
-            let result = await Task.blocking(priority: .utility) { CatchUpTags.load(userID: userID) }.value
+            // Same-generation fetch + write: the fetch runs off-thread
+            // but persists nothing; the cache write below runs back on
+            // this actor only after the session re-validates, so a stale
+            // read never persists another account's names.
+            let result: Result<Set<String>, CatchUpTags.Failure> = await Task.blocking(priority: .utility) {
+                do {
+                    return .success(try CatchUpTags.fetch())
+                } catch {
+                    return .failure(CatchUpTags.Failure(message: CatchUpTags.failureMessage(for: error)))
+                }
+            }.value
             guard let self else { return }
             // Keyed apply: the account/user/session moved on — drop it.
             guard self.accounts.activeID == accountID,
                   self.catchUpTagsUserID == userID,
                   self.accountSessionID == account,
                   self.accountGeneration == gen else {
-                self.catchUpTagsLoading = false
+                if self.catchUpTagsRun == run { self.catchUpTagsLoading = false }
                 return
             }
             switch result {
             case .success(let names):
+                CatchUpTags.store(names, userID: userID)
                 self.catchUpTagNames = names
                 self.catchUpDigest.setTagsError(nil)
             case .failure(let failure):

@@ -2,9 +2,12 @@
 // summary cache for the on-device provider.
 //
 // Key = account + chatID + newest-message id + count + content
-// fingerprint (id + sender + content per message). Any new message,
-// edit, or attribution change changes the key (miss); an account or
-// chat switch misses (effective reset, no explicit clear needed).
+// fingerprint (id + sender + timestamp + content + edited + deleted
+// per message). Any new message, edit, attribution, or flag flip
+// changes the key (miss); an account or chat switch misses (effective
+// reset, no explicit clear needed). A bare flag flip with identical
+// text must still miss — otherwise a deleted message replays its
+// pre-delete summary.
 // Cloud/CLI providers never consult this cache (out of scope).
 public struct ThreadSummaryCache: Sendable {
     /// Max threads remembered; oldest evicted first (LRU).
@@ -30,7 +33,10 @@ public struct ThreadSummaryCache: Sendable {
         for m in messages {
             hasher.combine(m.id)
             hasher.combine(m.sender)
+            hasher.combine(m.timestamp)
             hasher.combine(m.content)
+            hasher.combine(m.edited)
+            hasher.combine(m.deleted)
         }
         return Key(
             accountID: accountID, chatID: chatID, count: messages.count,

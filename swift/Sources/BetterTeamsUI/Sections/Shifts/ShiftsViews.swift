@@ -20,7 +20,13 @@ struct ShiftsWeekPane: View {
             case .notSetUp:
                 EmptyPane(ShiftsPaneState.notSetUpTitle, systemImage: NativeAppID.shifts.symbol,
                           message: ShiftsPaneState.notSetUpMessage)
-            case .emptyWeek: emptyWeek
+            case .emptyWeek:
+                VStack(spacing: 0) {
+                    // A valid but empty schedule still offers its first
+                    // write: this week most needs an Add Shift.
+                    writeActions(model)
+                    emptyWeek
+                }
             case .error(let title, let message):
                 ErrorPane(title: title, message: message) { store.refresh() }
             case .week:
@@ -114,6 +120,8 @@ struct ShiftsWeekPane: View {
 }
 
 /// Theme swatch colors (Graph `scheduleEntityTheme`), system colors only.
+/// Same vocabulary the Add Shift sheet offers: every creatable theme
+/// renders in its own color, never gray.
 enum ShiftsTheme {
     static func color(_ theme: String?) -> Color {
         switch theme?.lowercased() ?? "" {
@@ -122,6 +130,7 @@ enum ShiftsTheme {
         case "purple", "darkpurple": .purple
         case "pink", "darkpink": .pink
         case "yellow", "darkyellow": .yellow
+        case "orange", "darkorange": .orange
         default: .gray
         }
     }
@@ -232,18 +241,24 @@ struct ShiftsInspectorPane: View {
                                             ShiftsCommands.swapSheet, in: .native(.shifts),
                                             arg: cell.id))
                                     }
+                                    .disabled(model?.connection == .offline || store.writeBusy)
                                 }
                                 if store.isManager {
                                     Button("Delete Shift", role: .destructive) {
+                                        guard store.canWrite(managerOnly: true),
+                                              store.claimWrite("delete:\(cell.id)")
+                                        else { return }
                                         Task {
+                                            defer { store.finishWrite("delete:\(cell.id)") }
                                             do {
                                                 try await store.deleteShift(shiftID: cell.id)
                                                 store.note("Shift deleted.")
                                             } catch {
-                                                store.note(shiftsWriteError(error))
+                                                store.noteError(shiftsWriteError(error))
                                             }
                                         }
                                     }
+                                    .disabled(model?.connection == .offline || store.writeBusy)
                                 }
                             }
                         }

@@ -731,6 +731,57 @@ final class PlannerTests: XCTestCase {
         XCTAssertEqual(model.state, .loaded)
     }
 
+    // MARK: - msg-s9b: detail-read loading signals
+
+    /// An uncached task reads as loading until its details land; a
+    /// cached re-read never does. Views use this to show "Loading…"
+    /// instead of reporting absent data as empty.
+    func testDetailsLoadingTracksFirstRead() async {
+        let gate = LockedBox(false)
+        let model = PlannerViewModel(
+            teamsFetcher: { Self.teamsJSON() },
+            plansFetcher: { _ in Self.plansJSON() },
+            bucketsFetcher: { _ in Self.bucketsJSON() },
+            tasksFetcher: { _ in Self.tasksJSON() },
+            detailsFetcher: { _ in
+                var spins = 0
+                while !gate.value, spins < 500 {
+                    Thread.sleep(forTimeInterval: 0.01)
+                    spins += 1
+                }
+                return PlannerDetailsResponse(ok: true, task_id: "T1",
+                    details: PlannerTaskDetails(etag: "W/\"d\"", description: "notes"))
+            })
+        await model.load()
+        XCTAssertFalse(model.detailsLoading.contains("T1"))
+        model.loadDetails(taskID: "T1")
+        XCTAssertTrue(model.detailsLoading.contains("T1"))
+        XCTAssertNil(model.detailsByTask["T1"])
+        gate.value = true
+        await waitFor { model.detailsByTask["T1"]?.description == "notes" }
+        XCTAssertFalse(model.detailsLoading.contains("T1"))
+        XCTAssertNil(model.boardError)
+        model.loadDetails(taskID: "T1")
+        XCTAssertFalse(model.detailsLoading.contains("T1"))
+    }
+
+    /// A failed details read clears the loading mark and surfaces the
+    /// error: the inspector shows the failure, never a phantom empty.
+    func testDetailsLoadingClearsOnFailure() async {
+        let model = PlannerViewModel(
+            teamsFetcher: { Self.teamsJSON() },
+            plansFetcher: { _ in Self.plansJSON() },
+            bucketsFetcher: { _ in Self.bucketsJSON() },
+            tasksFetcher: { _ in Self.tasksJSON() },
+            detailsFetcher: { _ in throw CoreCallError.failed("gone") })
+        await model.load()
+        model.loadDetails(taskID: "T1")
+        await waitFor { model.boardError != nil }
+        XCTAssertEqual(model.boardError, "gone")
+        XCTAssertFalse(model.detailsLoading.contains("T1"))
+        XCTAssertNil(model.detailsByTask["T1"])
+    }
+
     // MARK: review-misc4 group 2 (validate before compute)
 
     /// Out-of-range label categories throw before narrowing (a huge

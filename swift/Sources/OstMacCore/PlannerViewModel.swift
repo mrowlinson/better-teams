@@ -69,6 +69,10 @@ public final class PlannerViewModel: ObservableObject {
     @Published public var boardView: PlannerBoardView = .board
     /// Task details by task id (depth inspector; empty until loaded).
     @Published public private(set) var detailsByTask: [String: PlannerTaskDetails] = [:]
+    /// Detail reads in flight by task id. Views show a loading row while
+    /// a task is in here with no cached details — never "No description"
+    /// for a read that has not answered yet.
+    @Published public private(set) var detailsLoading: Set<String> = []
     /// Comments by thread id (depth inspector; empty until loaded).
     @Published public private(set) var commentsByThread: [String: [PlannerComment]] = [:]
 
@@ -126,6 +130,7 @@ public final class PlannerViewModel: ObservableObject {
         members = []
         membersTeamID = nil
         detailsByTask = [:]
+        detailsLoading = []
         commentsByThread = [:]
         boardCache = [:]
         boardOrder = []
@@ -748,6 +753,8 @@ extension PlannerViewModel {
 
     /// Load one task's details + comments (inspector). Demo resolves
     /// fixtures synchronously; live refreshes behind the cached rows.
+    /// Uncached tasks read as loading until the fetch settles, so the
+    /// inspector never reports absent data as empty.
     public func loadDetails(taskID: String) {
         if localEdits {
             // Fixtures seed untouched tasks only: a reload must not
@@ -765,7 +772,14 @@ extension PlannerViewModel {
             }
             return
         }
-        guard let fetcher = depthDetailsFetcher else { return }
+        // Live: a cached row still refreshes behind; only an uncached
+        // task counts as loading.
+        let firstRead = detailsByTask[taskID] == nil
+        guard let fetcher = depthDetailsFetcher else {
+            if firstRead { detailsLoading.remove(taskID) }
+            return
+        }
+        if firstRead { detailsLoading.insert(taskID) }
         // P2-B12: a pre-switch details read must not publish into the
         // new account's dictionaries (or its error state).
         let gen = accountGeneration
@@ -777,12 +791,14 @@ extension PlannerViewModel {
                     guard let self, gen == self.accountGeneration,
                           account == self.owningAccountID else { return }
                     self.detailsByTask[taskID] = response.details
+                    self.detailsLoading.remove(taskID)
                 }
             } catch {
                 await MainActor.run { [weak self] in
                     guard let self, gen == self.accountGeneration,
                           account == self.owningAccountID else { return }
                     self.boardError = Self.message(for: error)
+                    self.detailsLoading.remove(taskID)
                 }
             }
         }

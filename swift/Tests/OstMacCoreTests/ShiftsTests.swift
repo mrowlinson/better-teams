@@ -521,6 +521,87 @@ final class ShiftsTests: XCTestCase {
         store.refresh() // no hook: stands down, no state churn
         XCTAssertEqual(store.state, .empty)
     }
+
+    // MARK: - msg-s9b: draft instants, schedule zone, write gate
+
+    /// The draft builder lands both pickers on the picked day in the
+    /// schedule zone; overnight and empty ranges are rejected instead
+    /// of sending end < start.
+    func testShiftDraftIntervalBuildsSameDayInstants() {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "America/New_York")!
+        func at(_ h: Int, _ m: Int) -> Date {
+            cal.date(from: DateComponents(year: 2026, month: 2, day: 3, hour: h, minute: m))!
+        }
+        let day = cal.date(from: DateComponents(year: 2026, month: 9, day: 28, hour: 12))!
+        guard let got = ShiftDraftInterval.make(day: day, start: at(9, 15), end: at(17, 30), calendar: cal) else {
+            return XCTFail("same-day range must build")
+        }
+        let s = cal.dateComponents([.year, .month, .day, .hour, .minute], from: got.start)
+        XCTAssertEqual(s.year, 2026)
+        XCTAssertEqual(s.month, 9)
+        XCTAssertEqual(s.day, 28)
+        XCTAssertEqual(s.hour, 9)
+        XCTAssertEqual(s.minute, 15)
+        let e = cal.dateComponents([.year, .month, .day, .hour, .minute], from: got.end)
+        XCTAssertEqual(e.year, 2026)
+        XCTAssertEqual(e.month, 9)
+        XCTAssertEqual(e.day, 28)
+        XCTAssertEqual(e.hour, 17)
+        XCTAssertEqual(e.minute, 30)
+    }
+
+    func testShiftDraftIntervalRejectsOvernightAndEmpty() {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "America/New_York")!
+        func at(_ h: Int, _ m: Int) -> Date {
+            cal.date(from: DateComponents(year: 2026, month: 2, day: 3, hour: h, minute: m))!
+        }
+        let day = cal.date(from: DateComponents(year: 2026, month: 9, day: 28, hour: 12))!
+        XCTAssertNil(ShiftDraftInterval.make(day: day, start: at(22, 0), end: at(6, 0), calendar: cal),
+                     "overnight must not collapse onto one day")
+        XCTAssertNil(ShiftDraftInterval.make(day: day, start: at(9, 0), end: at(9, 0), calendar: cal))
+        XCTAssertNil(ShiftDraftInterval.make(day: day, start: at(17, 0), end: at(9, 0), calendar: cal))
+    }
+
+    /// The schedule zone comes from the server header, not the device.
+    func testScheduleCalendarUsesScheduleZone() async throws {
+        let store = ShiftsStore(week: { _ in Self.weekJSON() })
+        store.setTeams([ShiftTeam(id: "team-1", name: "Store")])
+        store.open(teamID: "team-1")
+        try await waitFor("loaded") { store.state == .loaded }
+        XCTAssertEqual(store.scheduleCalendar.timeZone.identifier, "America/New_York")
+    }
+
+    /// One write slot: a second claim fails, only the owner releases,
+    /// and manager-only ops fail closed without a roster.
+    func testWriteGateSingleSlot() {
+        let store = ShiftsStore(week: { _ in Self.weekJSON() })
+        store.setTeams([ShiftTeam(id: "team-1", name: "Store")])
+        XCTAssertTrue(store.canWrite(managerOnly: false))
+        XCTAssertFalse(store.canWrite(managerOnly: true))
+        XCTAssertTrue(store.claimWrite("publish"))
+        XCTAssertTrue(store.writeBusy)
+        XCTAssertFalse(store.canWrite(managerOnly: false))
+        XCTAssertFalse(store.claimWrite("other"))
+        store.finishWrite("other") // wrong owner: the slot stays held
+        XCTAssertTrue(store.writeBusy)
+        store.finishWrite("publish")
+        XCTAssertFalse(store.writeBusy)
+        XCTAssertTrue(store.canWrite(managerOnly: false))
+    }
+
+    /// Success and failure notices never share one line: an error must
+    /// not render with the success checkmark.
+    func testNoticeAndErrorSplit() {
+        let store = ShiftsStore(week: { _ in Self.weekJSON() })
+        store.note("Schedule published.")
+        XCTAssertEqual(store.notice, "Schedule published.")
+        XCTAssertNil(store.writeError)
+        store.noteError("Couldn't publish. Check the connection and try again.")
+        XCTAssertNil(store.notice)
+        XCTAssertEqual(store.writeError, "Couldn't publish. Check the connection and try again.")
+    }
 }
 
 /// Locked fetch log (the store calls the fetcher off-main).

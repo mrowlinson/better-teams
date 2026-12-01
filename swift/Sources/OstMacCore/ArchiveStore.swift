@@ -1,8 +1,9 @@
 // ArchiveStore.swift — d2-archive lane: chat history export/import.
 //
 // File format (all ints little-endian):
-//   magic "OMAR" (4B) | version UInt16 (1) | frameCount UInt32
+//   magic "OMAR" (4B) | version UInt16 (1...2) | frameCount UInt32
 //   per frame: codecID UInt32 | compLen UInt32 | uncompLen UInt32 | compBytes
+//   v2 frames append a CRC-32 trailer (UInt32) of the UNCOMPRESSED bytes.
 // Payload is canonical JSONL: one sorted-keys ChatMessage object + "\n" per
 // line. JSON string escaping guarantees raw 0x0A never appears inside a line,
 // so frames may split mid-line safely.
@@ -17,12 +18,13 @@ public struct ArchiveStats: Sendable, Equatable {
     public let bytesOut: Int
     public let frameCount: Int
     /// D12: codec EVIDENCE, not codec identity. Exports report the codec
-    /// actually used. Loads report the first frame's codec — for an empty
-    /// (0-frame) archive, or frames with mixed codecs, this is a placeholder
-    /// (`.lzbitmap`), not proof of what encoded the payload.
-    public let codec: ArchiveCodecID
+    /// actually used (always known — the writer chose it). Loads report
+    /// the first frame's codec, or nil when the file carries no single
+    /// answer: an empty (0-frame) archive, or frames with mixed codecs.
+    /// A nil codec is "unknown", never a claim about the payload.
+    public let codec: ArchiveCodecID?
 
-    public init(messageCount: Int, bytesIn: Int, bytesOut: Int, frameCount: Int, codec: ArchiveCodecID) {
+    public init(messageCount: Int, bytesIn: Int, bytesOut: Int, frameCount: Int, codec: ArchiveCodecID?) {
         self.messageCount = messageCount
         self.bytesIn = bytesIn
         self.bytesOut = bytesOut
@@ -114,13 +116,39 @@ public struct ArchiveLimits: Sendable, Equatable {
         self.maxLineBytes = maxLineBytes
         self.maxMessages = maxMessages
     }
+
+    /// Custom limits are validated before use: a negative bound fails
+    /// closed (every check throws) but silently accepts nothing, so a
+    /// misconfigured caller gets one explicit error, not a file that
+    /// can never load. Zero stays legal (existing tests pin
+    /// `maxFrameCount: 0` as "reject everything").
+    public func validated() throws -> ArchiveLimits {
+        for (name, value) in [
+            ("maxFrameCount", maxFrameCount),
+            ("maxCompLenPerFrame", maxCompLenPerFrame),
+            ("maxUncompLenPerFrame", maxUncompLenPerFrame),
+            ("maxTotalExpandedBytes", maxTotalExpandedBytes),
+            ("maxLineBytes", maxLineBytes),
+            ("maxMessages", maxMessages),
+        ] as [(String, Int)] {
+            guard value >= 0 else {
+                throw ArchiveStoreError.io("invalid ArchiveLimits: \(name) < 0")
+            }
+        }
+        return self
+    }
 }
 
 public enum ArchiveStore {
     public static let magic = Data([0x4F, 0x4D, 0x41, 0x52]) // "OMAR"
-    public static let version: UInt16 = 1
+    /// On-disk format version the writer emits. Readers accept v1 (no
+    /// per-frame checksum) and v2 (CRC-32 trailer per frame). Never
+    /// remove a version from the reader without a migration.
+    public static let version: UInt16 = 2
     public static let headerSize = 10
     public static let frameHeaderSize = 12
+    /// Per-frame trailer in v2 files: CRC-32 of the uncompressed bytes.
+    public static let frameTrailerSize = 4
 
     static func canonicalEncoder() -> JSONEncoder {
         let e = JSONEncoder()
@@ -151,9 +179,12 @@ public enum ArchiveStore {
 
     /// Canonical bytes for a thread (whole-array form). Round-trip identity
     /// is defined as byte-equality of this form before/after export.
+    /// Encodes the versioned snapshot form, not the wire DTO: host-side
+    /// flags (`isOwn`, `edited`, `deleted`) are part of the fingerprint,
+    /// matching what the per-line export payload carries.
     public static func canonicalData(_ messages: [ChatMessage]) throws -> Data {
         do {
-            return try canonicalEncoder().encode(messages)
+            return try canonicalEncoder().encode(messages.map { StoredChatMessage($0) })
         } catch {
             throw ArchiveStoreError.io("encode thread: \(error)")
         }
@@ -186,6 +217,17 @@ public enum ArchiveStore {
         let (frameCap, frameCapOverflow) = frameSize.addingReportingOverflow(4096)
         guard !frameCapOverflow else {
             throw ArchiveStoreError.io("frameSize \(frameSize) overflows frame capacity")
+        }
+
+        // Export/import compatibility: an export accepted by default must
+        // be importable by default. A single line, message count, or
+        // expanded total the default importer rejects is an export-time
+        // error — the temp file is removed and any pre-existing file
+        // stays intact.
+        let compat = ArchiveLimits.default
+        guard messages.count <= compat.maxMessages else {
+            throw ArchiveStoreError.io(
+                "export of \(messages.count) messages exceeds default import maxMessages \(compat.maxMessages)")
         }
 
         let fm = FileManager.default
@@ -265,7 +307,10 @@ public enum ArchiveStore {
             ArchiveIO.putU32(uncompLen, into: &fh)
             try out.write(contentsOf: fh)
             try out.write(contentsOf: comp)
-            bytesOut += frameHeaderSize + comp.count
+            var trailer = Data()
+            ArchiveIO.putU32(ArchiveCodec.crc32(frameBuf), into: &trailer)
+            try out.write(contentsOf: trailer)
+            bytesOut += frameHeaderSize + comp.count + frameTrailerSize
             frameCount = Int(count)
             frameBuf.removeAll(keepingCapacity: true)
         }
@@ -281,6 +326,14 @@ public enum ArchiveStore {
         for m in messages {
             var line = try canonicalJSON(m, encoder: encoder)
             line.append(0x0A)
+            // Default-import compatibility: a line the default importer
+            // rejects must fail here, not produce an unloadable file.
+            // (Mid-line splits below keep every frame within frameSize;
+            // that is a framing detail, not a license for unbounded lines.)
+            guard line.count <= ArchiveLimits.default.maxLineBytes else {
+                throw ArchiveStoreError.io(
+                    "message \(m.id) line \(line.count) bytes exceeds default import maxLineBytes \(ArchiveLimits.default.maxLineBytes)")
+            }
             if line.count > frameSize {
                 // Mid-line splits are safe (JSON escaping guarantees no raw
                 // 0x0A inside a line): chunk the line so no frame exceeds
@@ -299,6 +352,11 @@ public enum ArchiveStore {
             }
         }
         if !frameBuf.isEmpty { try flush() }
+
+        guard bytesIn <= ArchiveLimits.default.maxTotalExpandedBytes else {
+            throw ArchiveStoreError.io(
+                "export expanded \(bytesIn) bytes exceeds default import maxTotalExpandedBytes \(ArchiveLimits.default.maxTotalExpandedBytes)")
+        }
 
         try out.seek(toOffset: 0)
         var patched = Data()
@@ -360,23 +418,27 @@ public enum ArchiveStore {
         from url: URL, limits: ArchiveLimits = .default,
         _ visit: (ChatMessage) throws -> Void
     ) throws -> ArchiveStats {
+        let limits = try limits.validated()
         guard let fh = FileHandle(forReadingAtPath: url.path) else {
             throw ArchiveStoreError.io("open for read: \(url.path)")
         }
         defer { try? fh.close() }
-        let attrsSize = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int) ?? 0
-        // A racing writer may extend the file after the stat; the exact-EOF
-        // check at the end still rejects trailing bytes.
-        let fileSize = max(attrsSize, headerSize)
+        // Handle-based size, not a path stat: a file extended after an
+        // initial stat would leave trailing bytes undetected. A racing
+        // writer can still extend the file mid-read; the end check below
+        // re-reads the handle size, so growth lands as trailing bytes.
+        let fileSize = Int(try fh.seekToEnd())
+        try fh.seek(toOffset: 0)
 
         let header = try ArchiveIO.readExactly(fh, headerSize, what: "header")
         guard header.prefix(4) == magic else { throw ArchiveStoreError.badMagic }
         let ver = ArchiveIO.getU16(header, at: 4)
-        guard ver == version else { throw ArchiveStoreError.badVersion(ver) }
+        guard ver == 1 || ver == version else { throw ArchiveStoreError.badVersion(ver) }
         let frameCount = Int(ArchiveIO.getU32(header, at: 6))
 
         // Every frame needs at least its 12-byte header on disk.
-        guard frameCount <= limits.maxFrameCount,
+        guard fileSize >= headerSize,
+              frameCount <= limits.maxFrameCount,
               frameCount <= (fileSize - headerSize) / frameHeaderSize
         else {
             throw ArchiveStoreError.corrupt("frame count \(frameCount) exceeds file size \(fileSize)")
@@ -384,7 +446,8 @@ public enum ArchiveStore {
         var carry = Data() // partial line spanning a frame boundary
         var bytesIn = 0
         var messageCount = 0
-        var firstCodec: ArchiveCodecID = .lzbitmap
+        var firstCodec: ArchiveCodecID?
+        var mixedCodecs = false
 
         for i in 0 ..< frameCount {
             let frameOffset = try fh.offset()
@@ -395,11 +458,17 @@ public enum ArchiveStore {
             guard let codec = ArchiveCodecID(rawValue: codecRaw) else {
                 throw ArchiveStoreError.corrupt("frame \(i): unknown codec 0x\(String(codecRaw, radix: 16))")
             }
-            if i == 0 { firstCodec = codec }
+            if let first = firstCodec {
+                mixedCodecs = mixedCodecs || first != codec
+            } else {
+                firstCodec = codec
+            }
             // Validate BEFORE allocating or reading: payload must fit the
-            // file remainder, and both lengths must fit the limits.
+            // file remainder, and both lengths must fit the limits. v2
+            // frames also carry their checksum trailer on disk.
+            let trailer = ver == version ? frameTrailerSize : 0
             let payloadCeiling = fileSize - (Int(frameOffset) + frameHeaderSize)
-            guard compLen <= limits.maxCompLenPerFrame, compLen <= payloadCeiling else {
+            guard compLen <= limits.maxCompLenPerFrame, compLen + trailer <= payloadCeiling else {
                 throw ArchiveStoreError.corrupt("frame \(i): compLen \(compLen) exceeds limit/file (\(payloadCeiling) left)")
             }
             guard uncompLen <= limits.maxUncompLenPerFrame else {
@@ -419,44 +488,69 @@ public enum ArchiveStore {
             } catch let e as ArchiveCodecError {
                 throw ArchiveStoreError.codec(e)
             }
+            if ver == version {
+                let stored = try ArchiveIO.readExactly(fh, frameTrailerSize, what: "frame \(i) checksum")
+                guard ArchiveIO.getU32(stored, at: 0) == ArchiveCodec.crc32(plain) else {
+                    throw ArchiveStoreError.corrupt("frame \(i): checksum mismatch")
+                }
+            }
             bytesIn += plain.count
             // Split lines, carrying a partial tail into the next frame.
             // D9: snapshot lines first, legacy wire lines behind them.
+            // Capacity is checked BEFORE every append — including the
+            // unterminated tail — so `carry` can never grow past the
+            // line limit across a run of newline-free frames.
             var start = plain.startIndex
             for idx in plain.indices where plain[idx] == 0x0A {
-                carry.append(contentsOf: plain[start ..< idx])
-                guard carry.count <= limits.maxLineBytes else {
+                let segLen = plain.distance(from: start, to: idx)
+                let (grown, growOverflow) = carry.count.addingReportingOverflow(segLen)
+                guard !growOverflow, grown <= limits.maxLineBytes else {
                     throw ArchiveStoreError.corrupt("frame \(i): line exceeds limit")
                 }
+                carry.append(contentsOf: plain[start ..< idx])
                 guard messageCount < limits.maxMessages else {
                     throw ArchiveStoreError.corrupt("message count exceeds limit")
                 }
+                // Decode first: a visitor's own throw is the visitor's
+                // error and must propagate unwrapped, never disguised
+                // as "bad message JSON".
+                let message: ChatMessage
                 do {
                     // D9: snapshot lines first, legacy wire lines behind
                     // them; bounds above still gate every allocation.
-                    try visit(ChatSnapshot.decodeLine(carry))
+                    message = try ChatSnapshot.decodeLine(carry)
                 } catch let e as ArchiveStoreError {
                     throw e
                 } catch {
                     throw ArchiveStoreError.corrupt("frame \(i): bad message JSON: \(error)")
                 }
+                try visit(message)
                 messageCount += 1
                 carry.removeAll(keepingCapacity: true)
                 start = plain.index(after: idx)
+            }
+            let tailLen = plain.distance(from: start, to: plain.endIndex)
+            let (grown, growOverflow) = carry.count.addingReportingOverflow(tailLen)
+            guard !growOverflow, grown <= limits.maxLineBytes else {
+                throw ArchiveStoreError.corrupt("frame \(i): line exceeds limit")
             }
             carry.append(contentsOf: plain[start...])
         }
         if !carry.isEmpty {
             throw ArchiveStoreError.truncated("dangling partial line (\(carry.count) bytes)")
         }
-        // Exact EOF: archives that accept trailing bytes hide a zero-frame
-        // placeholder (or any other payload) with data behind it.
+        // Exact EOF on the handle's own size: archives that accept
+        // trailing bytes hide a zero-frame placeholder (or any other
+        // payload) with data behind it, including bytes appended after
+        // the file was opened.
         let endOffset = Int(try fh.offset())
-        guard endOffset == fileSize else {
-            throw ArchiveStoreError.corrupt("trailing bytes: end \(endOffset), file \(fileSize)")
+        let endSize = Int(try fh.seekToEnd())
+        guard endOffset == endSize else {
+            throw ArchiveStoreError.corrupt("trailing bytes: end \(endOffset), file \(endSize)")
         }
         return ArchiveStats(
             messageCount: messageCount, bytesIn: bytesIn,
-            bytesOut: fileSize, frameCount: frameCount, codec: firstCodec)
+            bytesOut: endSize, frameCount: frameCount,
+            codec: mixedCodecs ? nil : firstCodec)
     }
 }

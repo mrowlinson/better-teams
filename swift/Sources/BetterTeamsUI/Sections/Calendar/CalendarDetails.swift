@@ -135,8 +135,15 @@ struct EventDetailsView: View {
 
     // MARK: main card
 
+    /// The event room booking may replace: the details read (the
+    /// authoritative full event) or nothing. The room editor stays
+    /// hidden until the full event is known — and when its read failed —
+    /// rather than replacing attendees from a lightweight row.
+    private var roomAuthoritative: MeetingItem? { detail?.event }
+
     private func main(_ m: MeetingItem) -> some View {
         let type = m.eventType(body: detail?.bodyHTML ?? detail?.bodyText)
+        let roomSource = roomAuthoritative
         return VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
                 Image(systemName: type.symbol)
@@ -201,12 +208,12 @@ struct EventDetailsView: View {
             CalendarFactRow(symbol: "mappin.and.ellipse") {
                 if let place = m.info?.location {
                     Text(place).textSelection(.enabled)
-                } else if m.isOrganizer, week.overlayCalendarID(for: m.id) == nil {
+                } else if m.isOrganizer, let roomSource, week.overlayCalendarID(for: m.id) == nil {
                     Button("Add a room") { roomShown = true }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
                         .popover(isPresented: $roomShown, arrowEdge: .bottom) {
-                            AddRoomPopover(meeting: m, week: week) { roomShown = false }
+                            AddRoomPopover(meeting: roomSource, week: week) { roomShown = false }
                         }
                 } else {
                     Text("No location added").foregroundStyle(.secondary)
@@ -216,12 +223,12 @@ struct EventDetailsView: View {
                     Text("Rooms: " + rooms.map(\.name).joined(separator: ", ")).foregroundStyle(.secondary)
                 }
                 // B10: overlay rows are read-only — no room booking into the wrong mailbox.
-                if m.isOrganizer, m.info?.location != nil, week.overlayCalendarID(for: m.id) == nil {
+                if m.isOrganizer, m.info?.location != nil, let roomSource, week.overlayCalendarID(for: m.id) == nil {
                     Button("Add a room") { roomShown = true }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
                         .popover(isPresented: $roomShown, arrowEdge: .bottom) {
-                            AddRoomPopover(meeting: m, week: week) { roomShown = false }
+                            AddRoomPopover(meeting: roomSource, week: week) { roomShown = false }
                         }
                 }
             }

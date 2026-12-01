@@ -56,16 +56,21 @@ public enum ArchiveCodec {
     }
 
     /// Ship-default rule: baseline unless a challenger has equal-or-better
-    /// ratio AND is measurably (≥10%) faster. LZMESH is never eligible.
+    /// ratio AND is measurably (≥10%) faster. Both gates test against
+    /// the BASELINE, then the fastest eligible challenger wins — the
+    /// threshold must not ratchet up as winners are found, or the
+    /// result depends on challenger order. LZMESH is never eligible.
     public static func selectWinner(baseline: CodecSample, challengers: [CodecSample]) -> ArchiveCodecID {
         var win = baseline.codec
         var winSpeed = baseline.mbPerSec
         for c in challengers {
             guard c.codec != .lzmesh else { continue }
             guard c.ratio <= baseline.ratio else { continue }
-            guard c.mbPerSec >= winSpeed * 1.10 else { continue }
-            win = c.codec
-            winSpeed = c.mbPerSec
+            guard c.mbPerSec >= baseline.mbPerSec * 1.10 else { continue }
+            if c.mbPerSec > winSpeed {
+                win = c.codec
+                winSpeed = c.mbPerSec
+            }
         }
         return win
     }
@@ -137,30 +142,82 @@ public enum ArchiveCodec {
     }
 
     /// Decompress one frame; `expectedSize` comes from the frame header.
-    /// Anything but an exact-size decode is corruption (no checksums in
-    /// the raw codecs, so the size check is the integrity gate).
+    /// Inconsistent lengths are rejected BEFORE allocation: negative
+    /// sizes (which would trap in `Data(count:)`) and empty-sized
+    /// claims over nonempty payloads (which the old code silently
+    /// returned empty for, masking a corrupt frame). The destination
+    /// is one byte OVER the claim: the buffer API silently truncates
+    /// an overlong stream into an exactly-sized buffer (verified
+    /// against COMPRESSION_LZBITMAP: an overlong stream fills however
+    /// much room it is given), so an exact-size write alone proves
+    /// nothing — a stream encoding even one byte more fills the spare
+    /// byte and is rejected here. (The raw codecs are buffer-API only,
+    /// so trailing input after a complete stream is inert padding the
+    /// decoder ignores; the decoded CONTENT is still verified exactly,
+    /// by this length gate plus the v2 frame checksum.) Callers still
+    /// bound `expectedSize` to their own
+    /// limits before calling (ArchiveStore validates the disk-declared
+    /// length against the file size and `ArchiveLimits` first).
     public static func decode(_ data: Data, codec: ArchiveCodecID, expectedSize: Int) throws -> Data {
         let algo = try algorithm(for: codec)
-        if expectedSize == 0 { return Data() }
+        guard expectedSize >= 0 else {
+            throw ArchiveCodecError.corruptFrame("negative expected size \(expectedSize)")
+        }
+        if expectedSize == 0 {
+            guard data.isEmpty else {
+                throw ArchiveCodecError.corruptFrame(
+                    "empty claim over \(data.count) payload bytes")
+            }
+            return Data()
+        }
         guard !data.isEmpty else {
             throw ArchiveCodecError.corruptFrame("empty payload, expected \(expectedSize) bytes")
+        }
+        let (dstSize, overflow) = expectedSize.addingReportingOverflow(1)
+        guard !overflow else {
+            throw ArchiveCodecError.corruptFrame("expected size \(expectedSize) overflows allocation")
         }
         return try data.withUnsafeBytes { srcRaw -> Data in
             guard let src = srcRaw.bindMemory(to: UInt8.self).baseAddress else {
                 throw ArchiveCodecError.decodeFailed(codec)
             }
-            var dst = Data(count: expectedSize)
+            var dst = Data(count: dstSize)
             let written = dst.withUnsafeMutableBytes { dstRaw -> Int in
                 let d = dstRaw.bindMemory(to: UInt8.self).baseAddress!
-                return compression_decode_buffer(d, expectedSize, src, data.count, nil, algo)
+                return compression_decode_buffer(d, dstSize, src, data.count, nil, algo)
             }
             guard written == expectedSize else {
                 throw ArchiveCodecError.corruptFrame(
                     "decoded \(written) bytes, expected \(expectedSize) (\(codec))")
             }
+            dst.count = expectedSize
             return dst
         }
     }
+
+    /// IEEE CRC-32 of one frame's UNCOMPRESSED bytes. The v2 frame
+    /// trailer carries this alongside the size check, so a bitflip that
+    /// still decompresses to the claimed length is corruption, not a
+    /// round trip. Table-driven; no dependency.
+    public static func crc32(_ data: Data) -> UInt32 {
+        var crc: UInt32 = 0xFFFF_FFFF
+        for b in data {
+            crc = crcTable[Int((crc ^ UInt32(b)) & 0xFF)] ^ (crc >> 8)
+        }
+        return crc ^ 0xFFFF_FFFF
+    }
+
+    private static let crcTable: [UInt32] = {
+        var t = [UInt32](repeating: 0, count: 256)
+        for i in 0 ..< 256 {
+            var c = UInt32(i)
+            for _ in 0 ..< 8 {
+                c = (c & 1) != 0 ? 0xEDB8_8320 ^ (c >> 1) : c >> 1
+            }
+            t[i] = c
+        }
+        return t
+    }()
 
     /// Split bytes into fixed-size frames (last may be short). Test/bench
     /// helper; ArchiveStore streams frames without materializing all of them.

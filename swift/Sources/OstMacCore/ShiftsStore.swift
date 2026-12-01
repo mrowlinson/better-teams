@@ -122,6 +122,7 @@ public final class ShiftsStore: ObservableObject {
             clearRights()
             ownUserID = nil
             notice = nil
+            writeError = nil
         }
     }
     /// Change requests of the selected team (pending first).
@@ -134,9 +135,36 @@ public final class ShiftsStore: ObservableObject {
     /// One-line write confirmation ("Published.", "Request sent.");
     /// cleared on open. Sheets show their own errors inline.
     @Published public private(set) var notice: String?
+    /// One-line write failure for the week pane (publish/delete). Kept
+    /// separate from `notice` so an error never renders as a success.
+    @Published public private(set) var writeError: String?
+    /// Central write-operation state: at most one write runs at a time.
+    /// The queue, the publish banner and the inspector delete bind to
+    /// this instead of per-surface flags, so every surface shares one
+    /// gate and one spinner owner.
+    @Published public private(set) var writeOp: String?
 
     /// Write confirmation for the week pane (sheets + queue rows).
-    public func note(_ text: String) { notice = text }
+    public func note(_ text: String) { notice = text; writeError = nil }
+
+    /// Write failure for the week pane (publish/delete).
+    public func noteError(_ text: String) { writeError = text; notice = nil }
+
+    /// True while any store write runs.
+    public var writeBusy: Bool { writeOp != nil }
+
+    /// Claim the single write slot; false when one already runs.
+    @discardableResult
+    public func claimWrite(_ op: String) -> Bool {
+        guard writeOp == nil else { return false }
+        writeOp = op
+        return true
+    }
+
+    /// Release the write slot (only the owning op releases it).
+    public func finishWrite(_ op: String) {
+        if writeOp == op { writeOp = nil }
+    }
 
     // MARK: write-side state (shifts-write lane; set from ShiftsWrite.swift)
     func adoptWriteOwn(_ id: String?) { ownUserID = id }
@@ -215,6 +243,7 @@ public final class ShiftsStore: ObservableObject {
         requests = []
         requestsError = nil
         notice = nil
+        writeError = nil
         memberNames = [:]
         weekCache.removeAll()
         memberNamesCache.removeAll()
@@ -521,6 +550,17 @@ public final class ShiftsStore: ObservableObject {
         }
     }
 
+    /// The schedule's zone (server `time_zone`), else the device zone.
+    /// Draft stamps and day math use this — never the raw user calendar.
+    public var scheduleCalendar: Calendar {
+        var cal = Calendar.current
+        if let id = lastResponse?.schedule.timeZone,
+           let tz = TimeZone(identifier: id) {
+            cal.timeZone = tz
+        }
+        return cal
+    }
+
     /// Week start for the grid (Monday 00:00 local by default).
     public nonisolated static func currentWeekStart(calendar: Calendar = .current) -> Date {
         var cal = calendar
@@ -621,6 +661,7 @@ public final class ShiftsStore: ObservableObject {
         pendingWeekStart = nil
         weekError = nil
         notice = nil
+        writeError = nil
         let start = weekStart
         if let hit = weekCache[Self.cacheKey(id, start)] {
             // Seen this session: show it now, refresh behind (the

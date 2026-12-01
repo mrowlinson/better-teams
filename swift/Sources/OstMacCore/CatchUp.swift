@@ -151,14 +151,18 @@ public enum CatchUp {
     /// Shared builder: normalized lines + tail cap. Text and truncation
     /// travel together so cache keys never measure different text than
     /// the prompt carries (one builder, no separate approximation).
-    /// Blank-content messages carry no signal and are dropped.
+    /// Blank-content messages carry no signal and are dropped; deleted
+    /// tombstones never reach a model (the noise gate drops them too).
+    /// Lines stream from the tail, so an unbounded thread never builds
+    /// its joined whole.
     public static func cappedTranscript(from messages: [ChatMessage]) -> CappedTranscript {
         let lines = messages.compactMap { m -> String? in
+            guard !m.deleted else { return nil }
             let body = singleLine(m.content)
             guard !body.isEmpty else { return nil }
             return "\(m.sender): \(body)"
         }
-        let (text, truncated) = capTail(lines.joined(separator: "\n"))
+        let (text, truncated) = capTailLines(lines)
         return CappedTranscript(text: text, truncated: truncated)
     }
 
@@ -168,12 +172,54 @@ public enum CatchUp {
     public static func capTail(
         _ text: String, limit: Int = maxTranscriptChars
     ) -> (text: String, truncated: Bool) {
+        let limit = max(0, limit)
         guard text.count > limit else { return (text, false) }
         let tail = String(text.suffix(limit))
         let cut = text.index(text.endIndex, offsetBy: -limit)
         if text[..<cut].hasSuffix("\n") { return (tail, true) }
         guard let nl = tail.firstIndex(of: "\n") else { return (tail, true) }
         return (String(tail[tail.index(after: nl)...]), true)
+    }
+
+    /// Tail-cap over pre-split lines with EXACTLY `capTail(joined)`
+    /// semantics, but streaming from the tail: only the kept tail is
+    /// ever materialized, never the joined whole. Callers with
+    /// unbounded histories must use this, not join-then-cap. Lines
+    /// must be newline-free (as the transcript builders produce):
+    /// each element is one line.
+    public static func capTailLines(
+        _ lines: [String], limit: Int = maxTranscriptChars
+    ) -> (text: String, truncated: Bool) {
+        let limit = max(0, limit)
+        let total = lines.reduce(0) { $0 + $1.count } + max(0, lines.count - 1)
+        guard total > limit else { return (lines.joined(separator: "\n"), false) }
+        // Drop `total - limit` head chars: walk line starts until the
+        // cut point. A cut inside a line drops the partial head line
+        // through its terminator (only a cut inside the LAST line keeps
+        // a mid-line tail — there is no later newline to cut to).
+        let drop = total - limit
+        var off = 0
+        for i in lines.indices {
+            let len = lines[i].count
+            if drop <= off {
+                // Cut at or before this line's start: keep the whole tail.
+                return (lines[i..<lines.count].joined(separator: "\n"), true)
+            }
+            if drop < off + len {
+                if i == lines.count - 1 {
+                    return (String(lines[i].suffix(len - (drop - off))), true)
+                }
+                return (lines[(i + 1)..<lines.count].joined(separator: "\n"), true)
+            }
+            if drop == off + len, i == lines.count - 1 {
+                // Limit 0: the cut is the very end; the tail is empty.
+                return ("", true)
+            }
+            // Cut lands on (or past) this line's separator: the
+            // separator itself is dropped, the next line starts the tail.
+            off += len + 1
+        }
+        return ("", true)
     }
 
     /// TL;DR + key points + action items instruction over the transcript.

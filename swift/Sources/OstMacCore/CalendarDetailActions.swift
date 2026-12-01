@@ -253,6 +253,11 @@ extension CalendarWeekStore {
         freeBusyGeneration &+= 1
         let gen = freeBusyGeneration
         let account = accountID
+        // The visible rows (or the in-flight read) belong to exactly
+        // this request; the assistant treats anything else as stale.
+        freeBusyEmails = list
+        freeBusyFrom = from
+        freeBusyTo = to
         guard !list.isEmpty else {
             freeBusy = []
             freeBusyError = nil

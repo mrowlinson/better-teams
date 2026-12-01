@@ -78,7 +78,7 @@ public enum ActionItems {
             }
             return "\(speaker): \(body)"
         }
-        let (text, truncated) = CatchUp.capTail(lines.joined(separator: "\n"))
+        let (text, truncated) = CatchUp.capTailLines(lines)
         return CappedTranscript(text: text, truncated: truncated)
     }
 

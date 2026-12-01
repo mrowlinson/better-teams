@@ -239,15 +239,25 @@ extension CalendarDetailsText {
     }
 
     /// Add-a-room edit: the room joins the location; with an address it
-    /// also joins the attendees as a resource.
+    /// also joins the attendees as a resource. The caller must pass the
+    /// authoritative full event (details read), never a lightweight row:
+    /// this list REPLACES the event's attendees. People, roles and
+    /// existing resources are preserved verbatim; matching is by
+    /// normalized address, so re-adding a booked room is a no-op.
     static func roomPatch(_ m: MeetingItem, name: String, address: String) -> CalendarEventPatch {
         let room = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let mail = address.trimmingCharacters(in: .whitespacesAndNewlines)
-        let place = [m.info?.location, room].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "; ")
+        let known = m.info?.location ?? ""
+        let place = known.isEmpty ? room
+            : (known.localizedCaseInsensitiveContains(room) ? known : known + "; " + room)
         var patch = CalendarEventPatch(location: place)
         if !mail.isEmpty {
-            patch.attendees = (m.info?.attendees ?? []).filter { $0.response != .organizer }
-                + [EventAttendee(name: room, email: mail, type: "resource")]
+            let base = (m.info?.attendees ?? []).filter { $0.response != .organizer }
+            if base.contains(where: { $0.email.lowercased() == mail.lowercased() }) {
+                patch.attendees = base
+            } else {
+                patch.attendees = base + [EventAttendee(name: room, email: mail, type: "resource")]
+            }
         }
         return patch
     }

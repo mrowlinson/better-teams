@@ -23,8 +23,11 @@ struct PlannerListPane: View {
             case .error(let title, let message):
                 ErrorPane(title: title, message: message) { planner.refresh() }
             case .empty:
-                EmptyPane(PlannerListState.emptyTitle, systemImage: NativeAppID.planner.symbol,
-                          message: PlannerListState.emptyMessage)
+                VStack(spacing: 8) {
+                    EmptyPane(PlannerListState.emptyTitle, systemImage: NativeAppID.planner.symbol,
+                              message: PlannerListState.emptyMessage)
+                    NewPlanButton(planner: planner)
+                }
             case .plans:
                 // R12: a refresh runs behind the plans on screen.
                 list(groups, model)
@@ -107,13 +110,20 @@ struct PlannerBoardPane: View {
                 error: planner.boardError, bucketCount: planner.buckets.count, taskCount: planner.tasks.count,
                 offline: model.connection == .offline)
             switch state {
-            case .noSelection: NoSelectionPane(PlannerBoardState.noSelectionTitle)
+            case .noSelection:
+                VStack(spacing: 8) {
+                    NoSelectionPane(PlannerBoardState.noSelectionTitle)
+                    NewPlanButton(planner: planner)
+                }
             case .loading: LoadingPane("Loading Board\u{2026}")
             case .error(let title, let message):
                 ErrorPane(title: title, message: message) { planner.refreshBoard() }
             case .noBuckets:
-                EmptyPane("No Buckets", systemImage: NativeAppID.planner.symbol,
-                          message: "Add buckets to this plan in Planner to add tasks here.")
+                VStack(spacing: 8) {
+                    EmptyPane("No Buckets", systemImage: NativeAppID.planner.symbol,
+                              message: "Add buckets to this plan in Planner to add tasks here.")
+                    NewPlanButton(planner: planner)
+                }
             case .board:
                 board(model)
                     .refreshStatus(planner.boardLoading, failure: planner.boardError,
@@ -137,7 +147,7 @@ struct PlannerBoardPane: View {
                 .labelsHidden()
                 Spacer(minLength: 8)
                 Button("New Plan…") {
-                    m.presentSheet(SheetRequest(PlannerCommands.newPlanSheet, in: .native(.planner)))
+                    PlannerSection.presentNewPlan(m)
                 }
                 .disabled(planner.teams.isEmpty)
             }
@@ -279,17 +289,18 @@ struct PlannerSchedulePane: View {
             ForEach(groups, id: \.title) { group in
                 Section(group.title) {
                     ForEach(group.tasks) { task in
-                        Button {
-                            open(task.taskId)
-                        } label: {
-                            PlannerTaskRow(
-                                task: task, now: now,
-                                assignees: PlannerFormat.assignees(task, planner).map(\.name),
-                                plan: planner.selectedPlanID.flatMap { PlannerSection.plan($0, planner) }) {
-                                PlannerSection.toggle(task, planner)
-                            }
+                        // The row keeps its own checkbox: it must not sit
+                        // inside a Button (double action). Tap elsewhere
+                        // opens the task.
+                        PlannerTaskRow(
+                            task: task, now: now,
+                            assignees: PlannerFormat.assignees(task, planner).map(\.name),
+                            plan: planner.selectedPlanID.flatMap { PlannerSection.plan($0, planner) }) {
+                            PlannerSection.toggle(task, planner)
                         }
-                        .buttonStyle(.plain)
+                        .contentShape(Rectangle())
+                        .onTapGesture { open(task.taskId) }
+                        .accessibilityAction { open(task.taskId) }
                     }
                 }
             }
@@ -377,6 +388,21 @@ struct AssignMenu: View {
                     get: { task.assignees.contains(member.id) },
                     set: { planner.assign(taskID: task.taskId, userID: member.id, assigned: $0) }))
             }
+        }
+    }
+}
+
+/// "New Plan…" for the states that otherwise strand a team with no
+/// plan to open (empty list, no selection, bucketless board). Same gate
+/// as the command: a team must exist to own the plan.
+struct NewPlanButton: View {
+    @ObservedObject var planner: PlannerViewModel
+    @Environment(\.windowModel) private var model
+
+    var body: some View {
+        if let model {
+            Button("New Plan…") { PlannerSection.presentNewPlan(model) }
+                .disabled(planner.teams.isEmpty)
         }
     }
 }
@@ -490,37 +516,56 @@ struct PlannerTaskInspector: View {
             }
         }
         .formStyle(.grouped)
+        // Task-keyed identity: every editor draft and confirmation below
+        // belongs to this task — switching tasks resets them instead of
+        // letting text typed for A save into B.
+        .id(task.taskId)
         .onAppear { planner.loadDetails(taskID: task.taskId) }
         .onChange(of: task.taskId) { planner.loadDetails(taskID: task.taskId) }
     }
 }
 
 /// Description editor (depth): the cached text, editable in place.
+/// The save stays open until the server echo lands: a failed write
+/// keeps the typed text instead of dropping it.
 private struct DetailDescriptionSection: View {
     let task: PlannerTask
     @ObservedObject var planner: PlannerViewModel
     @Environment(\.contentTextScale) private var scale
     @State private var draft = ""
     @State private var editing = false
+    @State private var saving = false
 
     var body: some View {
-        let saved = planner.detailsByTask[task.taskId]?.description ?? ""
+        let cached = planner.detailsByTask[task.taskId]
+        let saved = cached?.description ?? ""
+        let loading = cached == nil && planner.detailsLoading.contains(task.taskId)
         Section("Description") {
             if editing {
                 TextEditor(text: $draft)
                     .font(AppFont.body(scale))
                     .frame(minHeight: 60)
+                if saving {
+                    Text("Saving…").font(AppFont.caption(scale)).foregroundStyle(.secondary)
+                }
                 HStack {
-                    Button("Cancel") { editing = false }
+                    Button("Cancel") { editing = false; saving = false }
                     Spacer()
                     Button("Save") {
                         planner.setDescription(taskID: task.taskId, description: draft)
-                        editing = false
+                        saving = true
+                        // Sync path (demo): the echo is already here.
+                        if planner.detailsByTask[task.taskId]?.description == draft {
+                            editing = false
+                            saving = false
+                        }
                     }
-                    .disabled(draft == saved)
+                    .disabled(draft == saved || saving)
                 }
             } else {
-                if saved.isEmpty {
+                if loading {
+                    Text("Loading…").foregroundStyle(.secondary)
+                } else if saved.isEmpty {
                     Text("No description").foregroundStyle(.secondary)
                 } else {
                     Text(saved).textSelection(.enabled)
@@ -528,24 +573,40 @@ private struct DetailDescriptionSection: View {
                 Button("Edit Description") {
                     draft = saved
                     editing = true
+                    saving = false
                 }
                 .fixedSize()
+                .disabled(loading)
             }
+        }
+        .onChange(of: saved) {
+            // Server echo landed: close. A failure leaves the editor
+            // open with the typed text retained.
+            if saving && saved == draft { editing = false; saving = false }
+        }
+        .onChange(of: planner.boardError) {
+            if saving { saving = false }
         }
     }
 }
 
 /// Checklist (depth): toggleable items, an add field, swipe-free
-/// remove buttons (explicit, HIG).
+/// remove buttons (explicit, HIG). The add field clears only when the
+/// new item lands: a failed write keeps the typed text.
 private struct DetailChecklistSection: View {
     let task: PlannerTask
     @ObservedObject var planner: PlannerViewModel
     @State private var draft = ""
+    @State private var awaiting: Int? = nil
 
     var body: some View {
-        let items = planner.detailsByTask[task.taskId]?.checklist ?? []
+        let cached = planner.detailsByTask[task.taskId]
+        let items = cached?.checklist ?? []
+        let loading = cached == nil && planner.detailsLoading.contains(task.taskId)
         Section("Checklist") {
-            if items.isEmpty {
+            if loading && items.isEmpty {
+                Text("Loading…").foregroundStyle(.secondary)
+            } else if items.isEmpty {
                 Text("No checklist items").foregroundStyle(.secondary)
             }
             ForEach(items) { item in
@@ -567,23 +628,34 @@ private struct DetailChecklistSection: View {
             }
             AddTaskField(text: $draft, placeholder: "Add Checklist Item") {
                 planner.addChecklist(taskID: task.taskId, title: draft)
-                draft = ""
+                awaiting = items.count
             }
+        }
+        .onChange(of: items.count) {
+            // The write round-tripped: clear only on success.
+            if let base = awaiting, items.count > base { draft = ""; awaiting = nil }
         }
     }
 }
 
 /// Attachments (depth): links with remove buttons, URL + alias add.
+/// The fields clear only when the link lands: a failed write keeps
+/// the typed text.
 private struct DetailReferencesSection: View {
     let task: PlannerTask
     @ObservedObject var planner: PlannerViewModel
     @State private var url = ""
     @State private var alias = ""
+    @State private var awaiting: Int? = nil
 
     var body: some View {
-        let refs = planner.detailsByTask[task.taskId]?.references ?? []
+        let cached = planner.detailsByTask[task.taskId]
+        let refs = cached?.references ?? []
+        let loading = cached == nil && planner.detailsLoading.contains(task.taskId)
         Section("Attachments") {
-            if refs.isEmpty {
+            if loading && refs.isEmpty {
+                Text("Loading…").foregroundStyle(.secondary)
+            } else if refs.isEmpty {
                 Text("No attachments").foregroundStyle(.secondary)
             }
             ForEach(refs) { ref in
@@ -610,33 +682,41 @@ private struct DetailReferencesSection: View {
             TextField("Name (optional)", text: $alias)
             Button("Attach Link") {
                 planner.addReference(taskID: task.taskId, url: url, alias: alias)
-                url = ""
-                alias = ""
+                awaiting = refs.count
             }
             .disabled(url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+        .onChange(of: refs.count) {
+            // The write round-tripped: clear only on success.
+            if let base = awaiting, refs.count > base { url = ""; alias = ""; awaiting = nil }
         }
     }
 }
 
 /// Comments (depth): thread posts, then an add field. Tasks minted by
 /// the API have no thread until the first UI comment, so that case
-/// names itself instead of showing an empty list.
+/// names itself instead of showing an empty list. The add field clears
+/// only when the post lands: a failed write keeps the typed text.
 private struct DetailCommentsSection: View {
     let task: PlannerTask
     @ObservedObject var planner: PlannerViewModel
     @Environment(\.contentTextScale) private var scale
     @State private var draft = ""
+    @State private var awaiting: Int? = nil
 
     var body: some View {
         Section("Comments") {
             if task.threadID.isEmpty {
                 Text("No comments yet").foregroundStyle(.secondary)
             } else {
-                let posts = planner.commentsByThread[task.threadID] ?? []
-                if posts.isEmpty {
+                let posts = planner.commentsByThread[task.threadID]
+                let loading = posts == nil && planner.detailsLoading.contains(task.taskId)
+                if loading {
+                    Text("Loading…").foregroundStyle(.secondary)
+                } else if (posts ?? []).isEmpty {
                     Text("No comments yet").foregroundStyle(.secondary)
                 }
-                ForEach(posts) { post in
+                ForEach(posts ?? []) { post in
                     VStack(alignment: .leading, spacing: 2) {
                         Text(post.text)
                             .font(AppFont.body(scale))
@@ -651,9 +731,14 @@ private struct DetailCommentsSection: View {
                 }
                 AddTaskField(text: $draft, placeholder: "Add Comment") {
                     planner.postComment(taskID: task.taskId, text: draft)
-                    draft = ""
+                    awaiting = (posts ?? []).count
                 }
             }
+        }
+        .onChange(of: (planner.commentsByThread[task.threadID] ?? []).count) {
+            // The write round-tripped: clear only on success.
+            let count = planner.commentsByThread[task.threadID]?.count ?? 0
+            if let base = awaiting, count > base { draft = ""; awaiting = nil }
         }
     }
 }

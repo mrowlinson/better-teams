@@ -102,12 +102,19 @@ final class ShiftsSection: SectionProvider, InspectorCapable {
         case ShiftsCommands.addShift:
             m.presentSheet(SheetRequest(ShiftsCommands.addShiftSheet, in: .native(.shifts)))
         case ShiftsCommands.publish:
+            // Recheck the validate gate at execution (manager, drafts,
+            // connectivity, nothing running), then hold the one slot.
+            guard validate(c, arg: arg, m).enabled, store.claimWrite("publish") else {
+                store.noteError("Couldn't publish. Check the connection and try again.")
+                return true
+            }
             Task {
+                defer { store.finishWrite("publish") }
                 do {
                     try await store.publishDrafts(notifyTeam: false)
                     store.note("Schedule published.")
                 } catch {
-                    store.note(shiftsWriteError(error))
+                    store.noteError(shiftsWriteError(error))
                 }
             }
         default:
@@ -145,7 +152,7 @@ final class ShiftsSection: SectionProvider, InspectorCapable {
         case ShiftsCommands.timeOffSheet:
             return AnyView(TimeOffRequestSheet(store: store))
         case ShiftsCommands.addShiftSheet:
-            return AnyView(AddShiftSheet(store: store))
+            return AnyView(AddShiftSheet(store: store, day: store.weekStart))
         case ShiftsCommands.swapSheet:
             guard let shiftID = r.arg, !shiftID.isEmpty else { return nil }
             return AnyView(SwapRequestSheet(store: store, shiftID: shiftID))

@@ -151,8 +151,23 @@ public final class CalendarWeekStore: ObservableObject {
     @Published public internal(set) var attachmentErrors: [String: String] = [:]
     /// Scheduling assistant: free/busy per address for the window read.
     @Published public internal(set) var freeBusy: [CalendarFreeBusy] = []
+    /// The exact request the visible `freeBusy` rows (or the in-flight
+    /// read) belong to: normalized addresses + window. The assistant
+    /// binds every suggestion, band label and write to this — rows from
+    /// an old day or recipient set are stale, never advice.
+    @Published public internal(set) var freeBusyEmails: [String] = []
+    @Published public internal(set) var freeBusyFrom: Date?
+    @Published public internal(set) var freeBusyTo: Date?
     @Published public internal(set) var freeBusyLoading = false
     @Published public internal(set) var freeBusyError: String?
+
+    /// Whether the loaded (or loading) free/busy read is exactly the
+    /// `emails` + `[from, to)` request: same normalized set, same
+    /// instants. Anything else on screen is a previous request's rows.
+    public func freeBusyCovers(_ emails: [String], from: Date, to: Date) -> Bool {
+        Set(freeBusyEmails) == Set(emails.map { $0.lowercased() })
+            && freeBusyFrom == from && freeBusyTo == to
+    }
     /// Last removal ("Delete" on an invitation) failure.
     @Published public internal(set) var removeError: String?
     /// Duplicate / webinar create in flight and its last failure.
@@ -253,6 +268,9 @@ public final class CalendarWeekStore: ObservableObject {
                 overlayMeetings = [:]
                 overlayMonthMeetings = [:]
                 freeBusy = []
+                freeBusyEmails = []
+                freeBusyFrom = nil
+                freeBusyTo = nil
                 categoryList = []
                 categoriesLoaded = false
                 savedAttachments = [:]

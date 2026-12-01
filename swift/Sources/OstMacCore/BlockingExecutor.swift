@@ -38,13 +38,41 @@ public final class BlockingExecutor: TaskExecutor, @unchecked Sendable {
     public let width: Int
     public let backgroundWidth: Int
 
+    /// FIFO with amortized O(1) dequeue. `Array.removeFirst` is O(n)
+    /// under the condition lock — at launch fan-out that lock walk is
+    /// the bottleneck. Head-indexed with periodic compaction; every
+    /// element moves at most once per compaction pass.
+    struct JobQueue<Element> {
+        private var buf: [Element] = []
+        private var head = 0
+
+        var isEmpty: Bool { head >= buf.count }
+        var count: Int { buf.count - head }
+
+        mutating func enqueue(_ job: Element) { buf.append(job) }
+
+        mutating func dequeue() -> Element? {
+            guard head < buf.count else { return nil }
+            let job = buf[head]
+            head += 1
+            if head > 64, head * 2 >= buf.count {
+                buf.removeFirst(head)
+                head = 0
+            }
+            return job
+        }
+    }
+
     private let name: String
     private let cond = NSCondition()
-    private var interactive: [UnownedJob] = []
-    private var background: [UnownedJob] = []
+    private var interactive = JobQueue<UnownedJob>()
+    private var background = JobQueue<UnownedJob>()
     private var threads = 0
     private var idle = 0
     private var runningBackground = 0
+    /// Set by `shutdown`: workers drain the queues, then exit instead
+    /// of parking. Never set on `shared` (process-lifetime).
+    private var closed = false
 
     public init(name: String, width: Int, backgroundWidth: Int) {
         precondition(width >= 2 && backgroundWidth >= 1 && backgroundWidth < width)
@@ -59,11 +87,25 @@ public final class BlockingExecutor: TaskExecutor, @unchecked Sendable {
         return threads
     }
 
+    /// Stop accepting work and let the workers drain, then exit. Queued
+    /// jobs still run; executing jobs are NOT interrupted (a parked
+    /// blocking call cannot be preempted). After every worker exits the
+    /// executor deallocates — custom (test) executors must call this or
+    /// their `while`-loop threads live forever. Poll `threadCount`
+    /// to observe the drain. Never call on `shared`.
+    public func shutdown() {
+        cond.lock()
+        closed = true
+        cond.broadcast()
+        cond.unlock()
+    }
+
     public func enqueue(_ job: consuming ExecutorJob) {
         let interactiveJob = job.priority.rawValue >= TaskPriority.userInitiated.rawValue
         let unowned = UnownedJob(job)
         cond.lock()
-        if interactiveJob { interactive.append(unowned) } else { background.append(unowned) }
+        precondition(!closed, "enqueue after shutdown")
+        if interactiveJob { interactive.enqueue(unowned) } else { background.enqueue(unowned) }
         // Grow when runnable jobs outnumber idle threads (an idle thread
         // already signalled but not yet awake still counts as idle).
         let runnable = interactive.count + min(background.count, max(0, backgroundWidth - runningBackground))
@@ -85,18 +127,30 @@ public final class BlockingExecutor: TaskExecutor, @unchecked Sendable {
             cond.lock()
             var job: UnownedJob?
             var isBackground = false
+            var expired = false
             while job == nil {
                 if !interactive.isEmpty {
-                    job = interactive.removeFirst()
+                    job = interactive.dequeue()
                 } else if !background.isEmpty, runningBackground < backgroundWidth {
-                    job = background.removeFirst()
+                    job = background.dequeue()
                     isBackground = true
                     runningBackground += 1
+                } else if closed {
+                    // Drain complete: exit so the executor (and this
+                    // thread's strong capture) deallocates.
+                    threads -= 1
+                    expired = true
+                    cond.broadcast()
+                    break
                 } else {
                     idle += 1
                     cond.wait()
                     idle -= 1
                 }
+            }
+            if expired {
+                cond.unlock()
+                return
             }
             cond.unlock()
 
@@ -116,12 +170,16 @@ public final class BlockingExecutor: TaskExecutor, @unchecked Sendable {
 
     /// Run one synchronous, possibly blocking, throwing call off the
     /// cooperative pool and return its result. Interactive by default
-    /// (the callers were user-driven list/timeline reads).
+    /// (the callers were user-driven list/timeline reads). An already-
+    /// cancelled caller fails fast without consuming a thread; a
+    /// cancellation that lands mid-call does NOT interrupt the blocking
+    /// body (no backend supports that) — the late answer is dropped.
     public static func run<T: Sendable>(
         priority: TaskPriority = .userInitiated,
         _ op: @escaping @Sendable () throws -> T
     ) async throws -> T {
-        try await Task<T, Error>.blocking(priority: priority) { try op() }.value
+        try Task.checkCancellation()
+        return try await Task<T, Error>.blocking(priority: priority) { try op() }.value
     }
 }
 

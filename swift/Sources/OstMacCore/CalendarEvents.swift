@@ -497,8 +497,13 @@ public struct CalendarEventDraft: Sendable, Equatable {
                 start = next
             }
         }
+        // The details read re-fetches the full event (fresh RSVPs,
+        // complete attendees), so its metadata wins when present; the
+        // lightweight row is only the fallback. Either way the copy
+        // never silently drops people the read did not return.
+        let src = d?.event ?? m
         let mine = Set(myAddresses.map { $0.lowercased() })
-        var people = m.invitees.filter { !$0.isMe && !mine.contains($0.email.lowercased()) } + (m.info?.rooms ?? [])
+        var people = src.invitees.filter { !$0.isMe && !mine.contains($0.email.lowercased()) } + (src.info?.rooms ?? [])
         // Copying someone else's invitation: the copy is yours, so the
         // original organizer becomes an attendee.
         if !m.isOrganizer, let org = m.organizerEmail, !org.isEmpty, !mine.contains(org.lowercased()),
@@ -508,13 +513,13 @@ public struct CalendarEventDraft: Sendable, Equatable {
         return CalendarEventDraft(
             subject: m.subject, start: start, end: end, isAllDay: m.isAllDay,
             online: m.joinURL?.isEmpty == false || m.isOnline,
-            location: m.info?.location, attendees: people.map {
+            location: src.info?.location, attendees: people.map {
                 EventAttendee(name: $0.name, email: $0.email, type: $0.type)
             },
             // Plain text stays plain text: escaped into HTML so `<`/`&`
             // cannot change meaning when `body(in:)` sends it as HTML.
-            bodyHTML: d?.bodyHTML.map(stripTeamsBlock) ?? d?.bodyText.map(textAsHTML), categories: m.categories,
-            showAs: m.info?.showAs, reminderMinutes: m.info?.reminderMinutes, sensitivity: m.info?.sensitivity)
+            bodyHTML: d?.bodyHTML.map(stripTeamsBlock) ?? d?.bodyText.map(textAsHTML), categories: src.categories,
+            showAs: src.info?.showAs, reminderMinutes: src.info?.reminderMinutes, sensitivity: src.info?.sensitivity)
     }
 
     /// Plain body text → HTML for the `body(in:)` create path (which
@@ -672,6 +677,29 @@ public struct CalendarFreeBusy: Sendable, Equatable {
     func clashes(with slot: DateInterval) -> Bool {
         if unavailable { return true }
         return blocks.contains { $0.blocks && $0.start < slot.end && $0.end > slot.start }
+    }
+
+    /// The one conflict function for a slot: requested `emails`
+    /// (normalized by the caller) against the loaded `rows`. Returns the
+    /// addresses blocking `slot` and the addresses with no data at all
+    /// (no returned row: unknown, never confirmed free). `unavailable`
+    /// rows block every slot (fail closed, as in `clashes`);
+    /// `workingElsewhere` never blocks (`Block.blocks`).
+    /// Suggestions and the dragged band must both read this, so the two
+    /// can never disagree.
+    public static func slotConflicts(in slot: DateInterval, emails: [String],
+                                    rows: [CalendarFreeBusy]) -> (blocked: [String], unknown: [String]) {
+        let byAddress = Dictionary(grouping: rows) { $0.email.lowercased() }
+        var blocked: [String] = []
+        var unknown: [String] = []
+        for email in emails {
+            guard let row = byAddress[email.lowercased()]?.first else {
+                unknown.append(email)
+                continue
+            }
+            if row.clashes(with: slot) { blocked.append(email) }
+        }
+        return (blocked, unknown)
     }
 
     /// One candidate slot inside working hours: both endpoints on the

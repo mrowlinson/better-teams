@@ -154,6 +154,34 @@ public struct ShiftWeekResponse: Codable, Sendable {
     }
 }
 
+/// Add-shift instant builder: the one place that turns the sheet's day
+/// picker (YMD) plus its start/end time pickers (HM) into final Graph
+/// wall-clock instants. Both ends land on the picked day in the schedule
+/// zone; an end that is not after the start (including every overnight
+/// span) is rejected — the sheet shows an explicit message instead of
+/// sending end < start.
+public struct ShiftDraftInterval: Sendable {
+    public static func make(
+        day: Date, start: Date, end: Date, calendar: Calendar
+    ) -> (start: Date, end: Date)? {
+        let cal = calendar
+        let ymd = cal.dateComponents([.year, .month, .day], from: day)
+        func at(_ time: Date) -> Date? {
+            let hm = cal.dateComponents([.hour, .minute], from: time)
+            var c = DateComponents()
+            c.year = ymd.year
+            c.month = ymd.month
+            c.day = ymd.day
+            c.hour = hm.hour
+            c.minute = hm.minute
+            c.second = 0
+            return cal.date(from: c)
+        }
+        guard let s = at(start), let e = at(end), e > s else { return nil }
+        return (s, e)
+    }
+}
+
 /// One team in the Shifts team picker.
 public struct ShiftTeam: Codable, Sendable, Identifiable, Equatable {
     public let id: String

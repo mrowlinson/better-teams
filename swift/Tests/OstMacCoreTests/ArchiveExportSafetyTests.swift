@@ -34,7 +34,8 @@ final class ArchiveExportSafetyTests: XCTestCase {
             let uncompLen = Int(ArchiveIO.getU32(data, at: off + 8))
             XCTAssertLessThanOrEqual(uncompLen, 64, "frame \(frames) exceeds frameSize")
             let compLen = Int(ArchiveIO.getU32(data, at: off + 4))
-            off += ArchiveStore.frameHeaderSize + compLen
+            // v2 frames carry a checksum trailer the dull stride must skip.
+            off += ArchiveStore.frameHeaderSize + compLen + ArchiveStore.frameTrailerSize
             frames += 1
         }
         XCTAssertEqual(frames, stats.frameCount)

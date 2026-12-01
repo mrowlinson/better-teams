@@ -8,7 +8,9 @@ import OstMacCore
 import SwiftUI
 
 /// Graph local wall-clock stamp (`yyyy-MM-ddTHH:mm:ss`), matching the
-/// week rows and demo stamps.
+/// week rows and demo stamps. Callers pass the schedule zone
+/// (`store.scheduleCalendar`); the default keeps absolute-instant
+/// sheets on their current behavior.
 func graphStamp(_ date: Date, calendar: Calendar = .current) -> String {
     let parts = calendar.dateComponents([.year, .month, .day, .hour, .minute, .second], from: date)
     return String(format: "%04d-%02d-%02dT%02d:%02d:%02d",
@@ -98,10 +100,15 @@ struct TimeOffRequestSheet: View {
     }
 
     private func save() {
+        guard store.claimWrite("timeoff-request") else {
+            error = "Another change is still saving. Try again."
+            return
+        }
         busy = true
         error = nil
         let gen = model?.sheetGeneration
         Task {
+            defer { store.finishWrite("timeoff-request") }
             do {
                 let stamp: (Date) -> String = { graphStamp($0) }
                 try await store.createTimeOffRequest(reasonID: reasonID, start: stamp(start),
@@ -119,11 +126,13 @@ struct TimeOffRequestSheet: View {
     }
 }
 
-/// Manager: create one draft shift.
+/// Manager: create one draft shift. Both pickers land on the picked
+/// day in the schedule zone; overnight spans are rejected explicitly
+/// instead of sending end < start.
 struct AddShiftSheet: View {
     @ObservedObject var store: ShiftsStore
     @State private var userID: String?
-    @State private var day = Date()
+    @State private var day: Date
     @State private var start = Date()
     @State private var end = Date().addingTimeInterval(8 * 3600)
     @State private var name = ""
@@ -133,7 +142,19 @@ struct AddShiftSheet: View {
     @State private var error: String?
     @Environment(\.windowModel) private var model
 
+    /// The day comes from the week being edited, not today.
+    init(store: ShiftsStore, day: Date) {
+        self.store = store
+        _day = State(initialValue: day)
+    }
+
     private static let themes = ["blue", "green", "purple", "pink", "yellow", "orange", "gray"]
+
+    /// Final start/end instants, built and validated once in the
+    /// schedule zone. Nil for overnight/empty ranges.
+    private var interval: (start: Date, end: Date)? {
+        ShiftDraftInterval.make(day: day, start: start, end: end, calendar: store.scheduleCalendar)
+    }
 
     private var members: [(id: String, name: String)] {
         store.memberNames
@@ -144,7 +165,11 @@ struct AddShiftSheet: View {
 
     var body: some View {
         ShiftsSheetFrame(title: "Add Shift", action: "Add Draft",
-                         enabled: end > start, busy: busy, error: error, perform: save) {
+                         enabled: interval != nil, busy: busy,
+                         error: interval == nil
+                             ? "Ends must be later than starts on the same day; overnight shifts aren't supported."
+                             : error,
+                         perform: save) {
             Form {
                 Picker("Member", selection: $userID) {
                     Text("Open shift").tag(nil as String?)
@@ -167,20 +192,24 @@ struct AddShiftSheet: View {
     }
 
     private func save() {
+        // Recheck the validated instants at execution: the pickers may
+        // have moved since the button enabled.
+        guard let interval else { return }
+        guard store.claimWrite("create-shift") else {
+            error = "Another change is still saving. Try again."
+            return
+        }
         busy = true
         error = nil
         let gen = model?.sheetGeneration
+        let stamps = interval
         Task {
+            defer { store.finishWrite("create-shift") }
             do {
-                let cal = Calendar.current
-                func at(_ time: Date) -> String {
-                    let dc = cal.dateComponents([.hour, .minute], from: time)
-                    let base = cal.startOfDay(for: day)
-                    let at = cal.date(bySettingHour: dc.hour ?? 9, minute: dc.minute ?? 0,
-                                      second: 0, of: base) ?? base
-                    return graphStamp(at)
-                }
-                try await store.createShift(userID: userID, start: at(start), end: at(end),
+                let cal = store.scheduleCalendar
+                try await store.createShift(userID: userID,
+                                            start: graphStamp(stamps.start, calendar: cal),
+                                            end: graphStamp(stamps.end, calendar: cal),
                                             displayName: name, theme: theme, notes: notes)
                 store.note("Draft shift added. Publish to share it.")
                 model?.dismissSheet(generation: gen)
@@ -228,10 +257,15 @@ struct SwapRequestSheet: View {
     }
 
     private func save() {
+        guard store.claimWrite("swap-request") else {
+            error = "Another change is still saving. Try again."
+            return
+        }
         busy = true
         error = nil
         let gen = model?.sheetGeneration
         Task {
+            defer { store.finishWrite("swap-request") }
             do {
                 try await store.createSwapRequest(shiftID: shiftID, receiverUserID: receiverID,
                                                  message: message.trimmingCharacters(
@@ -268,12 +302,15 @@ func shiftRequestSummary(_ r: ShiftChangeRequest, names: [String: String],
 /// The change-request queue + drafts banner above the week grid.
 /// Approve/Decline render for managers only; everyone else sees the
 /// states. Scope-pending shows the approval line, never raw JSON.
+/// Busy/disabled state comes from the store's single write slot, so
+/// the queue, publish and inspector delete share one gate.
 struct ShiftsRequestsView: View {
     @ObservedObject var store: ShiftsStore
-    @State private var deciding: String?
     @State private var error: String?
     @Environment(\.windowModel) private var model
     @Environment(\.contentTextScale) private var scale
+
+    private var offline: Bool { model?.connection == .offline }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -281,6 +318,12 @@ struct ShiftsRequestsView: View {
                 Label(notice, systemImage: "checkmark.circle")
                     .font(AppFont.body(scale))
                     .foregroundStyle(.secondary)
+            }
+            if let writeError = store.writeError {
+                Label(writeError, systemImage: "exclamationmark.triangle")
+                    .font(AppFont.body(scale))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
             }
             if let requestsError = store.requestsError {
                 Label(requestsError, systemImage: "exclamationmark.triangle")
@@ -297,15 +340,21 @@ struct ShiftsRequestsView: View {
                     if store.isManager {
                         Button("Publish") { publish() }
                             .buttonStyle(.link)
-                            .disabled(deciding != nil)
+                            .disabled(store.writeBusy || offline)
+                    }
+                    if store.writeOp == "publish" {
+                        ProgressView().controlSize(.small)
                     }
                 }
             }
             if !store.requests.isEmpty {
-                ForEach(store.requests) { r in
-                    requestRow(r)
-                    Divider()
+                ScrollView {
+                    ForEach(store.requests) { r in
+                        requestRow(r)
+                        Divider()
+                    }
                 }
+                .frame(maxHeight: 240)
             }
             if let error {
                 Label(error, systemImage: "exclamationmark.triangle")
@@ -339,42 +388,44 @@ struct ShiftsRequestsView: View {
             if store.isManager, r.isPending {
                 Button("Approve") { decide(r, approve: true) }
                     .buttonStyle(.link)
-                    .disabled(deciding != nil)
+                    .disabled(store.writeBusy || offline)
                 Button("Decline") { decide(r, approve: false) }
                     .buttonStyle(.link)
-                    .disabled(deciding != nil)
+                    .disabled(store.writeBusy || offline)
             }
-            if deciding == r.id {
+            if store.writeOp == r.id {
                 ProgressView().controlSize(.small)
             }
         }
     }
 
     private func decide(_ r: ShiftChangeRequest, approve: Bool) {
-        deciding = r.id
+        guard !offline, store.canWrite(managerOnly: true), store.claimWrite(r.id) else { return }
         error = nil
         Task {
+            defer { store.finishWrite(r.id) }
             do {
                 try await store.decideRequest(r, approve: approve)
                 store.note(approve ? "Request approved." : "Request declined.")
             } catch {
                 self.error = shiftsWriteError(error)
             }
-            deciding = nil
         }
     }
 
     private func publish() {
-        deciding = "publish"
+        guard !offline, store.canWrite(managerOnly: true), store.hasDrafts,
+              store.claimWrite("publish")
+        else { return }
         error = nil
         Task {
+            defer { store.finishWrite("publish") }
             do {
                 try await store.publishDrafts(notifyTeam: false)
                 store.note("Schedule published.")
             } catch {
-                self.error = shiftsWriteError(error)
+                store.noteError(shiftsWriteError(error))
             }
-            deciding = nil
         }
     }
 }

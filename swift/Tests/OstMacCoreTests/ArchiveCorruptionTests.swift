@@ -21,7 +21,10 @@ final class ArchiveCorruptionTests: XCTestCase {
     private func header(frameCount: UInt32) -> Data {
         var h = Data()
         h.append(ArchiveStore.magic)
-        ArchiveIO.putU16(ArchiveStore.version, into: &h)
+        // Pinned v1: these fixtures prove the no-checksum reader path
+        // keeps rejecting bad sizes and trailing bytes. v2 coverage
+        // (trailer present) lives in the msg-s8c regression tests.
+        ArchiveIO.putU16(1, into: &h)
         ArchiveIO.putU32(frameCount, into: &h)
         return h
     }

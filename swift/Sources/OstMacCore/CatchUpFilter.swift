@@ -262,6 +262,16 @@ public enum CatchUpNoise {
         has(decision, text) || has(deadline, text) || has(blocker, text) || has(fileOrLink, text) || has(planChange, text)
     }
 
+    /// The text with URL runs removed. A bare GIF link matches both
+    /// `gifHost` and `fileOrLink` (any https URL is a link cue), so the
+    /// GIF-noise branch must test the work cue on the text WITHOUT its
+    /// links — otherwise a plain GIF-only message can never be noise
+    /// while a GIF link next to real work text still rescues it.
+    static func withoutURLs(_ text: String) -> String {
+        text.replacingOccurrences(of: #"https?://\S+"#, with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     /// Why a message is noise, or nil when it may carry signal. `now`
     /// decides whether an immediacy ask has expired. A strong work cue
     /// always rescues the message: a blocker report that also asks
@@ -294,7 +304,7 @@ public enum CatchUpNoise {
         if text.isEmpty { return .empty }
         if has(reaction, text) { return .reaction }
         if w.isEmpty { return .emojiOnly }
-        if has(gifHost, text), w.count <= 12, !workCue(text) { return .emojiOnly }
+        if has(gifHost, text), w.count <= 12, !workCue(withoutURLs(text)) { return .emojiOnly }
         // Food/coffee orders are social even with a time on them.
         if has(food, text) {
             if has(foodOrder, text) { return .food }
