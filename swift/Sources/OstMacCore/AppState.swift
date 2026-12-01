@@ -19,6 +19,20 @@ public struct QuickSendRecord: Equatable {
     public let error: String?
 }
 
+/// Monotonic sweep gate (misc3 P2-5): at most one sweep per interval
+/// across the tick + event paths — a message burst shares the tick's
+/// sweep instead of re-running it per message (Focus file probe,
+/// presence ticks, snooze sweep, scheduled scan, call FFI).
+struct SweepGate {
+    var last: Date = .distantPast
+    /// True when a sweep is due (stamps the pass).
+    mutating func take(now: Date, every interval: TimeInterval) -> Bool {
+        guard now.timeIntervalSince(last) >= interval else { return false }
+        last = now
+        return true
+    }
+}
+
 @MainActor
 public final class AppState: ObservableObject {
     public let isDemo: Bool
@@ -111,6 +125,9 @@ public final class AppState: ObservableObject {
     private var removedAccountIDs = Set<String>()
     /// Debounced OMIX save (2s quiet window after each index write).
     private var searchIndexSaveTask: Task<Void, Never>?
+    /// In-flight index load (launch/switch): history batches await it
+    /// so a swap-in never wipes just-indexed docs.
+    private var searchIndexLoadTask: Task<Void, Never>?
     /// File + people search (om-jb-filesearch): the jump palette's
     /// Files/People sections search through this store. Demo runs
     /// substring-over-fixtures (offline); live hits Graph via core.
@@ -545,15 +562,8 @@ public final class AppState: ObservableObject {
         searchIndexAccountID = accounts.activeID ?? AccountProfile.defaultID
         // Demo builds its index in memory from demo threads only: it
         // never reads (or, below, writes) the account's on-disk index.
-        if !isDemo {
-            do {
-                try localSearch.loadDefault(for: searchIndexAccountID)
-                localSearch.removeFixtureDocs() // DEMOLEAK: stale demo docs
-                searchIndexDocs = localSearch.docCount
-            } catch {
-                searchIndexError = "index load: \(error)"
-            }
-        }
+        // The async load starts in wireSearchIndex (self is capturable
+        // there); history indexed while it is in flight awaits it.
         // (conv.onHistory/onDelete wire in wireSearchIndex below —
         // closures capture self, which isn't ready this early.)
         filePeople = isDemo
@@ -851,6 +861,13 @@ public final class AppState: ObservableObject {
         activity.onMentionFlagsCleared = { [weak self] chatID in
             Task { @MainActor [weak self] in
                 self?.mentions.markRead(chatID: chatID)
+            }
+        }
+        // Reverse: a mention back in the queue (Activity "Mark as
+        // Unread") re-flags its chat.
+        activity.onMentionFlagged = { [weak self] chatID in
+            Task { @MainActor [weak self] in
+                self?.mentions.seed([chatID: Date()])
             }
         }
         // localnotif: mute flips reclassify pre-existing unread at once
@@ -1335,6 +1352,25 @@ public final class AppState: ObservableObject {
     /// batches + confirmed deletes flow into `localSearch`. The
     /// closures hop to MainActor (ConversationStore is unisolated).
     private func wireSearchIndex() {
+        // Launch load: read + decode run off-main; history indexed
+        // while the load is in flight awaits it (indexHistory and
+        // dropIndexed hop on the load task) so nothing is wiped by the
+        // swap-in. Demo never reads the on-disk index.
+        if !isDemo {
+            searchIndexLoadTask?.cancel()
+            let accountID = searchIndexAccountID
+            searchIndexLoadTask = Task { @MainActor [weak self] in
+                do {
+                    try await self?.localSearch.loadDefault(for: accountID)
+                    guard let self, accountID == self.searchIndexAccountID else { return }
+                    self.localSearch.removeFixtureDocs() // DEMOLEAK: stale demo docs
+                    self.searchIndexDocs = self.localSearch.docCount
+                } catch {
+                    guard let self, accountID == self.searchIndexAccountID else { return }
+                    self.searchIndexError = "index load: \(error)"
+                }
+            }
+        }
         // A6: each callback captures the index scope (account+generation)
         // at fire time — conv's own generation check already passed, so
         // the scope is current now — and drops the batch when a switch
@@ -1344,7 +1380,7 @@ public final class AppState: ObservableObject {
             let scope = self?.historyScope()
             Task { @MainActor [weak self] in
                 guard let self, let scope, scope == self.historyScope() else { return }
-                self.indexHistory(chatID: chatID, messages: msgs)
+                await self.indexHistory(chatID: chatID, messages: msgs)
                 self.catchUpDigest.ingest(chatID: chatID, chatName: self.displayName(for: chatID), messages: msgs)
             }
         }
@@ -1352,7 +1388,7 @@ public final class AppState: ObservableObject {
             let scope = self?.historyScope()
             Task { @MainActor [weak self] in
                 guard let self, let scope, scope == self.historyScope() else { return }
-                self.dropIndexed(chatID: chatID, messageID: id)
+                await self.dropIndexed(chatID: chatID, messageID: id)
             }
         }
         // §106: settled own sends + polled arrivals keep the chat row's
@@ -2278,11 +2314,15 @@ public final class AppState: ObservableObject {
         searchIndexRebuild.cancel()
         searchIndexSaveTask?.cancel()
         searchIndexSaveTask = nil
+        searchIndexLoadTask?.cancel()
+        searchIndexLoadTask = nil
         // Flush the dirty index to the account that wrote it (a pending
         // debounced save belongs to searchIndexAccountID, never to
-        // whatever account loads next).
+        // whatever account loads next). Synchronous — termination (or
+        // teardown) cannot await the debounced save — but skips clean
+        // snapshots.
         if !isDemo {
-            try? localSearch.saveDefault(for: searchIndexAccountID)
+            try? localSearch.flushDefault(for: searchIndexAccountID)
         }
         feed.stop()
     }
@@ -2379,15 +2419,17 @@ public final class AppState: ObservableObject {
         }
         // review-acc1 A1: bind the send to the initiation-time account —
         // a window flip-flop mid-send cannot move it (refuses on desync).
-        let gate = profileGate
+        // msg-b02 B04: via the ambient coordinator (feed pause inside
+        // the claim, verified restoration + restart).
+        let ambient = makeAmbientRunner()
         let acct = accounts.activeID
         Task {
             do {
                 let (id, content) = (targetID, body)
                 _ = try await Task.blocking {
-                    try gate.sendVerified( // §106
-                        chatID: id, text: content, accountID: acct,
-                        flip: { try RustCore.profileSet($0) })
+                    try ambient.run(
+                        { try SendPipeline.postVerified(chatID: id, text: content) },
+                        accountID: acct)
                 }.value
                 self.lastQuickSend = QuickSendRecord(
                     targetID: targetID, targetName: targetName, text: body,
@@ -2656,6 +2698,22 @@ public final class AppState: ObservableObject {
 
     // MARK: - Account windows (gap-g2)
 
+    /// Single ambient-profile coordinator (msg-b02 B04): every op that
+    /// may flip the global profile runs through a window-runner sharing
+    /// this gate/feed/halt/flip — pause inside the claim, verified
+    /// restoration, restart on verified restore even when the op failed,
+    /// never after halt. Window graphs own instances over the same
+    /// shared state; all ambient writes below use this instead of raw
+    /// gate/RustCore so no path bypasses the feed transaction.
+    private func makeAmbientRunner() -> AccountWindowRunner {
+        AccountWindowRunner(
+            gate: profileGate, feed: feed, halted: feedHalted,
+            flip: { try RustCore.profileSet($0) }
+        ) { [weak self] in
+            Task { @MainActor [weak self] in self?.noteWindowOpResumed() }
+        }
+    }
+
     /// Build one window graph: per-profile list reads + stamped conv
     /// with the flip-flop runner. Demo runs the memory blocked store
     /// (never the real defaults — main-window reset parity).
@@ -2783,9 +2841,16 @@ public final class AppState: ObservableObject {
         }
         let name = person.displayName
         let email = person.email
+        // msg-b02 B04: bind the create to the initiation-time account
+        // through the ambient coordinator (gated flip + feed pause) —
+        // never ambient RustCore on whatever profile happens to be up.
+        let ambient = makeAmbientRunner()
+        let acct = accounts.activeID
         Task { @MainActor [weak self] in
             let created: ChatCreateResponse? = try? await Task.blocking {
-                try RustCore.chatCreateOneToOne(user: ref)
+                try ambient.run(
+                    { try RustCore.chatCreateOneToOne(user: ref) },
+                    accountID: acct)
             }.value
             guard let self, let chat = created?.chat else {
                 self?.copyEmail(email)
@@ -2821,12 +2886,14 @@ public final class AppState: ObservableObject {
         // review-acc1 A1: create + post both run inside the gate under
         // the initiation-time account (no window flip-flop can move
         // either onto another profile; desync refuses loudly).
-        let gate = profileGate
+        // msg-b02 B04: via the ambient coordinator (feed pause inside
+        // the claim, verified restoration + restart).
+        let ambient = makeAmbientRunner()
         let acct = accounts.activeID
         let created: String? = try? await Task.blocking {
-            try gate.run(under: acct, {
+            try ambient.run({
                 try RustCore.chatCreateOneToOne(user: ref).chat.chatId
-            }, flip: { try RustCore.profileSet($0) })
+            }, accountID: acct)
         }.value
         guard let chat = created else { return nil }
         if conv.chatID == chat {
@@ -2834,9 +2901,9 @@ public final class AppState: ObservableObject {
         } else {
             do {
                 _ = try await Task.blocking {
-                    try gate.sendVerified(
-                        chatID: chat, text: body, accountID: acct,
-                        flip: { try RustCore.profileSet($0) })
+                    try ambient.run(
+                        { try SendPipeline.postVerified(chatID: chat, text: body) },
+                        accountID: acct)
                 }.value
             } catch {
                 return nil
@@ -2904,9 +2971,15 @@ public final class AppState: ObservableObject {
             jump(chatID: GroupChat.demoChatID(refs: refs, topic: cleanTopic), chatName: name)
             return true
         }
+        // msg-b02 B04: group create binds the initiation-time account
+        // through the ambient coordinator (gated flip + feed pause).
+        let ambient = makeAmbientRunner()
+        let acct = accounts.activeID
         do {
             let created = try await Task.blocking {
-                try RustCore.chatCreateGroup(users: refs, topic: cleanTopic)
+                try ambient.run(
+                    { try RustCore.chatCreateGroup(users: refs, topic: cleanTopic) },
+                    accountID: acct)
             }.value
             jump(chatID: created.chat.chatId, chatName: created.chat.name.isEmpty ? name : created.chat.name)
             return true
@@ -3095,7 +3168,10 @@ public final class AppState: ObservableObject {
     // MARK: - Offline search index (gap-g6g7)
 
     /// Index one history batch (conv.onHistory: open/seek/loadMore/demo).
-    private func indexHistory(chatID: String, messages: [ChatMessage]) {
+    /// Awaits the in-flight index load first (launch/switch swap-in
+    /// must not wipe just-indexed docs).
+    private func indexHistory(chatID: String, messages: [ChatMessage]) async {
+        await searchIndexLoadTask?.value
         guard !messages.isEmpty else { return }
         localSearch.index(chatID: chatID, messages: messages)
         searchIndexRebuild.noteIndexed(chatID: chatID, messages: messages)
@@ -3104,8 +3180,10 @@ public final class AppState: ObservableObject {
         scheduleSearchIndexSave()
     }
 
-    /// Drop one doc after a confirmed delete (conv.onDelete).
-    private func dropIndexed(chatID: String, messageID: String) {
+    /// Drop one doc after a confirmed delete (conv.onDelete). Awaits
+    /// the in-flight index load first (same swap-in race as indexing).
+    private func dropIndexed(chatID: String, messageID: String) async {
+        await searchIndexLoadTask?.value
         localSearch.remove(chatID: chatID, messageID: messageID)
         searchIndexRebuild.noteRemoved(chatID: chatID, messageID: messageID)
         searchIndexDocs = localSearch.docCount
@@ -3139,7 +3217,7 @@ public final class AppState: ObservableObject {
             self.localSearch.adopt(fresh)
             self.searchIndexDocs = self.localSearch.docCount
             do {
-                try self.localSearch.saveDefault(for: accountID)
+                try await self.localSearch.saveDefault(for: accountID)
                 self.searchIndexError = nil
                 return .finished(docs: self.searchIndexDocs)
             } catch {
@@ -3167,7 +3245,7 @@ public final class AppState: ObservableObject {
             try? await Task.sleep(nanoseconds: 2_000_000_000)
             guard !Task.isCancelled else { return }
             do {
-                try self?.localSearch.saveDefault(for: accountID)
+                try await self?.localSearch.saveDefault(for: accountID)
             } catch {
                 self?.searchIndexError = "index save: \(error)"
             }
@@ -3175,30 +3253,48 @@ public final class AppState: ObservableObject {
     }
 
     /// Flush the old account's index, then point the store at the new
-    /// account's file (empty when the account never indexed).
+    /// account's file (empty when the account never indexed). The load
+    /// runs off-main; batches indexed while it is in flight await it.
     private func switchSearchIndex(to accountID: String) {
         searchIndexRebuild.cancel()
         searchIndexSaveTask?.cancel()
         searchIndexSaveTask = nil
+        searchIndexLoadTask?.cancel()
         // A removed account's file was just deleted: flushing the
         // in-memory copy back would resurrect it. Consume the marker.
+        // The flush is synchronous (the account is leaving now) but
+        // skips clean snapshots.
         if removedAccountIDs.remove(searchIndexAccountID) == nil {
             do {
-                try localSearch.saveDefault(for: searchIndexAccountID)
+                try localSearch.flushDefault(for: searchIndexAccountID)
             } catch {
                 searchIndexError = "index save: \(error)"
             }
         }
         searchIndexAccountID = accountID
         localSearch.removeAll()
-        do {
-            try localSearch.loadDefault(for: accountID)
-            localSearch.removeFixtureDocs() // DEMOLEAK: stale demo docs
-            searchIndexError = nil
-        } catch {
-            searchIndexError = "index load: \(error)"
-        }
         searchIndexDocs = localSearch.docCount
+        searchIndexLoadTask = Task { @MainActor [weak self] in
+            do {
+                try await self?.localSearch.loadDefault(for: accountID)
+                guard let self, accountID == self.searchIndexAccountID else { return }
+                self.localSearch.removeFixtureDocs() // DEMOLEAK: stale demo docs
+                self.searchIndexError = nil
+                self.searchIndexDocs = self.localSearch.docCount
+            } catch {
+                guard let self, accountID == self.searchIndexAccountID else { return }
+                self.searchIndexError = "index load: \(error)"
+                self.searchIndexDocs = self.localSearch.docCount
+            }
+        }
+    }
+
+    /// System-stream check (48:notifications): the activity feed owns
+    /// these — a system notification is not a chat message, so it
+    /// never reaches chat ingest, offline indexing, digest, unread
+    /// or banners.
+    nonisolated static func isSystemStream(_ msg: RealtimeMessage) -> Bool {
+        msg.chatID == ActivityFeed.conversationID
     }
 
     private func handleRealtime(_ msg: RealtimeMessage) {
@@ -3212,10 +3308,11 @@ public final class AppState: ObservableObject {
             return
         }
         refreshFeedStatus()
-        // DEMOLEAK: a new Teams activity item → re-read the feed (the
-        // item itself is not a chat message).
-        if msg.chatID == ActivityFeed.conversationID {
+        // System stream: the feed refresh above owns it. Return
+        // before the chat path.
+        if Self.isSystemStream(msg) {
             Task { @MainActor [weak self] in await self?.activity.refresh() }
+            return
         }
         // TEAMSYNC: a post in a channel the tree doesn't know means a
         // channel was added (or a team joined) elsewhere.
@@ -3242,7 +3339,12 @@ public final class AppState: ObservableObject {
         // same doc; reaction-only events carry no text — never index
         // an empty body over real content).
         if !msg.text.isEmpty {
-            indexHistory(chatID: msg.chatID, messages: [msg.asChatMessage])
+            // Indexed off the hot path (awaits any in-flight load, then
+            // indexes + debounces the save without blocking ingest).
+            let chatID = msg.chatID, batch = [msg.asChatMessage]
+            Task { @MainActor [weak self] in
+                await self?.indexHistory(chatID: chatID, messages: batch)
+            }
             // AICATCH: mentions flag now; the summary follows per mode.
             catchUpDigest.ingest(chatID: msg.chatID, chatName: displayName(for: msg.chatID),
                                  messages: [msg.asChatMessage])
@@ -3271,8 +3373,23 @@ public final class AppState: ObservableObject {
         noteAlertStats(decision: decision)
         switch decision {
         case .notify(let reason):
-            notifPosted += 1
             notifLastReason = reason
+            let posted: Bool
+            // C6 priority access: priority chats banner THROUGH the
+            // local quiet snapshot (the rules decision above already
+            // broke them through DND/quiet in the filter; the banner
+            // path below must not re-suppress them).
+            if quiet, !rules.config.priorityChatIDs.contains(msg.chatID) {
+                noteSuppressedIfWarranted(msg, chatName: chatName, decision: decision)
+                posted = false
+            } else {
+                posted = maybeNotify(
+                    msg, chatName: chatName, decision: decision,
+                    mutedChatIDs: rules.config.mutedChatIDs)
+            }
+            // Posted-count counts posts, not decisions: a suppressed
+            // or gated .notify never increments.
+            if posted { notifPosted += 1 }
         case .skip(let reason):
             notifSkipped += 1
             notifLastReason = reason
@@ -3312,18 +3429,8 @@ public final class AppState: ObservableObject {
                 chatID: msg.chatID, messageID: targetID, reactions: r,
                 chatName: chatName, isOwnMessage: own)
         }
-        // C6 priority access: priority chats banner THROUGH the local
-        // quiet snapshot (the rules decision above already broke them
-        // through DND/quiet in the filter; this keeps the banner path
-        // from re-suppressing them).
-        let priority = rules.config.priorityChatIDs.contains(msg.chatID)
-        if quiet, !priority {
-            noteSuppressedIfWarranted(msg, chatName: chatName, decision: decision)
-        } else {
-            maybeNotify(
-                msg, chatName: chatName, decision: decision,
-                mutedChatIDs: rules.config.mutedChatIDs)
-        }
+        // (Banner posting moved up next to the rules decision: the
+        // posted-count increments only when a banner actually posts.)
         // om-meet-chat: meeting-thread events adopt the meeting panel
         // (any meeting thread, not just the open chat). The panel owns
         // its thread; the chat list is untouched by this path.
@@ -3453,16 +3560,20 @@ public final class AppState: ObservableObject {
     /// it, userInfo routes to it) plus the snapshot owner identity for
     /// the breakthrough subtitle. Live calls omit all four (nil = active
     /// account, live conv identity — unchanged behavior).
+    /// True when a banner actually posted: the call sites count
+    /// `notifPosted` from this, never from the bare .notify decision
+    /// (a suppressed or gated .notify is not a post).
+    @discardableResult
     private func maybeNotify(
         _ msg: RealtimeMessage, chatName: String,
         decision: ChatFilter.Decision, mutedChatIDs: Set<String>,
         accountID: String? = nil, accountName: String? = nil,
         ownerDisplayName: String? = nil, ownerMRI: String? = nil
-    ) {
-        guard notifs.enabled else { return }
-        guard !mutedChatIDs.contains(msg.chatID) else { return }
-        guard !snooze.isSnoozed(chatID: msg.chatID) else { return }
-        guard case .notify(let reason) = decision else { return }
+    ) -> Bool {
+        guard notifs.enabled else { return false }
+        guard !mutedChatIDs.contains(msg.chatID) else { return false }
+        guard !snooze.isSnoozed(chatID: msg.chatID) else { return false }
+        guard case .notify(let reason) = decision else { return false }
         // d2-alerts: keyword hits elevate like breakthrough mentions
         // (OM_MENTION style family, "Keyword alert" subtitle).
         let keyword = KeywordAlert.elevation(forReason: reason)
@@ -3492,12 +3603,13 @@ public final class AppState: ObservableObject {
             showPreview: notifs.showPreview, sound: notifs.sound,
             isMention: breakthrough, subtitle: subtitle,
             accountName: accountName)
-        else { return }
+        else { return false }
         Notifier.shared.post(
             title: banner.title, body: banner.body,
             id: banner.id.isEmpty ? nil : banner.id, chatID: banner.chatID,
             sound: banner.sound, isMention: banner.isMention, subtitle: banner.subtitle,
             accountID: accountID)
+        return true
     }
 
     /// Wire the notifier: categories + auth for rules-posted banners.
@@ -3519,13 +3631,15 @@ public final class AppState: ObservableObject {
         // blocking send runs on the executor's threads, never MainActor.
         // `gate` is captured here (Sendable) so the closure reads no
         // MainActor state off-thread.
-        let gate = profileGate
+        // msg-b02 B04: replies run through the ambient coordinator
+        // (feed pause inside the claim, verified restoration).
+        let ambient = makeAmbientRunner()
         Notifier.shared.onReply = { chatID, text, accountID in
             do {
                 _ = try await BlockingExecutor.run {
-                    try gate.sendVerified( // §106
-                        chatID: chatID, text: text, accountID: accountID,
-                        flip: { try RustCore.profileSet($0) })
+                    try ambient.run(
+                        { try SendPipeline.postVerified(chatID: chatID, text: text) },
+                        accountID: accountID)
                 }
                 return .success(())
             } catch {
@@ -3624,7 +3738,9 @@ public final class AppState: ObservableObject {
         // switch, no active-profile fallback). A refused bind fails
         // loud instead of cross-sending (system note, MainActor-hopped
         // like the A9 lane's main-side failure posts).
-        let gate = profileGate
+        // msg-b02 B04: via the ambient coordinator (feed pause inside
+        // the claim, verified restoration + restart).
+        let ambient = makeAmbientRunner()
         let acct = accountID ?? accounts.activeID
         if acct == accounts.activeID, openChatID == id {
             conv.send(text: text)
@@ -3632,9 +3748,9 @@ public final class AppState: ObservableObject {
         }
         Task.blocking {
             do {
-                try gate.sendVerified( // §106
-                    chatID: id, text: text, accountID: acct,
-                    flip: { try RustCore.profileSet($0) })
+                try ambient.run(
+                    { try SendPipeline.postVerified(chatID: id, text: text) },
+                    accountID: acct)
             } catch {
                 Task { @MainActor in
                     Notifier.shared.postSystem(
@@ -3727,9 +3843,22 @@ public final class AppState: ObservableObject {
         // The account may have been removed mid-sweep — drop the event.
         guard let account = accounts.accounts.first(where: { $0.id == ev.accountID }) else { return }
         let msg = ev.asRealtimeMessage
-        // Blocked senders skip everything (device-global list, same
-        // gate as the live path; groupness rides the polled row).
-        if blocked.isBlocked(chatID: msg.chatID, senderName: msg.sender, isGroup: ev.isGroup) {
+        // The account may have been ACTIVATED mid-sweep (the poll ran
+        // off-main): the live leg owns it now. Route through the live
+        // path so content, unread and the banner resolve under the
+        // active account's rules exactly once — never the background
+        // roll-up (the switch already drained its stash).
+        if ev.accountID == accounts.activeID {
+            handleRealtime(msg)
+            return
+        }
+        // Blocked senders skip everything — against the EVENT
+        // account's list (this store rebinds to the active account on
+        // switch), reusing the cached window graph's store when open.
+        // Groupness rides the polled row, as on the live path.
+        let eventBlocked = accountWindows.graph(for: ev.accountID)?.chats.blocked
+            ?? BlockedStore(key: BlockedStore.key(for: ev.accountID))
+        if eventBlocked.isBlocked(chatID: msg.chatID, senderName: msg.sender, isGroup: ev.isGroup) {
             notifSkipped += 1
             notifLastReason = "blocked-user"
             return
@@ -3746,34 +3875,39 @@ public final class AppState: ObservableObject {
             quietActive: localQuietNow,
             snoozedChatIDs: snooze.activeIDs())
         noteAlertStats(decision: decision)
-        switch decision {
-        case .notify(let reason):
-            notifPosted += 1
-            notifLastReason = reason
-        case .skip(let reason):
-            notifSkipped += 1
-            notifLastReason = reason
-        }
-        guard case .notify = decision else { return }
-        // gap-g2 fan-out (background leg): a window open on this
-        // account owns the event (list bump + open-conv bubble + its
-        // own unread) instead of the switch roll-up; the banner below
-        // still posts (the window may be behind).
+        // Content routes independently of the alert decision: a window
+        // open on this account takes the event into its timeline even
+        // when the rules skip it (muted/snoozed rows still land — only
+        // the banner and the switch roll-up stay silent).
         if accountWindows.isOpen(accountID: ev.accountID) {
             _ = accountWindows.ingest(
                 msg, decision: decision, activeID: accounts.activeID)
-        } else {
+        } else if case .notify = decision {
             bgRollup.note(accountID: ev.accountID, chatID: ev.chatID)
         }
-        if localQuietNow {
-            noteSuppressedIfWarranted(msg, chatName: ev.chatName, decision: decision)
-        } else {
-            maybeNotify(
-                msg, chatName: ev.chatName, decision: decision,
-                mutedChatIDs: rules.config.mutedChatIDs,
-                accountID: ev.accountID, accountName: ev.accountName,
-                ownerDisplayName: account.displayName,
-                ownerMRI: BackgroundRules.ownerMRI(account: account))
+        switch decision {
+        case .notify(let reason):
+            notifLastReason = reason
+            let posted: Bool
+            // C6 priority access (live parity): priority chats banner
+            // through the local quiet snapshot (the decision above
+            // already broke them through the DND/quiet gates).
+            if localQuietNow, !cfg.priorityChatIDs.contains(msg.chatID) {
+                noteSuppressedIfWarranted(msg, chatName: ev.chatName, decision: decision)
+                posted = false
+            } else {
+                posted = maybeNotify(
+                    msg, chatName: ev.chatName, decision: decision,
+                    mutedChatIDs: cfg.mutedChatIDs,
+                    accountID: ev.accountID, accountName: ev.accountName,
+                    ownerDisplayName: account.displayName,
+                    ownerMRI: BackgroundRules.ownerMRI(account: account))
+            }
+            // Posted-count counts posts, not decisions.
+            if posted { notifPosted += 1 }
+        case .skip(let reason):
+            notifSkipped += 1
+            notifLastReason = reason
         }
     }
 
@@ -3785,9 +3919,19 @@ public final class AppState: ObservableObject {
     /// reads) is gated on visible surfaces; the next visible tick
     /// catches it up (≤2s stale, invisible anyway). Event paths still
     /// call refreshFeedStatus directly (never gated).
+    /// Sweep coalescing: at most one background sweep per interval
+    /// (the 2s tick cadences steady state; event bursts share it).
+    nonisolated static let sweepCoalesceInterval: TimeInterval = 1
+    private var sweepGate = SweepGate()
+
     private func tick() {
         let visible = Self.surfacesVisible()
-        runBackgroundSweeps(visible: visible)
+        // Coalesced sweep (misc3 P2-5): at most one background sweep
+        // per interval across tick + event paths — a message burst
+        // shares the tick's sweep instead of re-running it per message.
+        if sweepGate.take(now: Date(), every: Self.sweepCoalesceInterval) {
+            runBackgroundSweeps(visible: visible)
+        }
         guard visible else { return }
         refreshPresentation()
     }
@@ -3797,9 +3941,22 @@ public final class AppState: ObservableObject {
         NSApp.windows.contains { $0.isVisible && !$0.isMiniaturized }
     }
 
-    private func refreshFeedStatus() {
+    /// Feed-status nudge (realtime events, account ops): presentation
+    /// mirrors immediately (cheap assigns); the heavier sweeps run at
+    /// most once per coalesce interval — a burst never re-sweeps.
+    private func refreshFeedStatus(now: Date = Date()) {
         refreshPresentation()
-        runBackgroundSweeps(visible: true)
+        // Events force visible (a hidden window must never stall
+        // delivery — the next visible tick catches presentation up);
+        // the sweep itself still coalesces across paths.
+        runCoalescedSweeps(visible: true, now: now)
+    }
+
+    /// Monotonic sweep gate: cheap presentation always runs; the
+    /// background sweep runs only when due.
+    private func runCoalescedSweeps(visible: Bool, now: Date = Date()) {
+        guard sweepGate.take(now: now, every: Self.sweepCoalesceInterval) else { return }
+        runBackgroundSweeps(visible: visible)
     }
 
     /// Presentation-only: mirror feed state into @Published fields.
@@ -3886,17 +4043,18 @@ public final class AppState: ObservableObject {
     /// fire-time account (serialized vs flips; refuses on desync).
     /// Stored items carry no profile (D2 owns that gap).
     private func deliverScheduled(_ item: ScheduledItem) async {
-        let gate = profileGate
+        // msg-b02 B04: scheduled dispatch via the ambient coordinator —
+        // feed pause inside the claim, verified restoration + restart.
+        let ambient = makeAmbientRunner()
         let acct = accounts.activeID
         let request = OutgoingSend(
             chatID: item.chatID, text: item.text, route: .plain,
             clientMessageID: item.clientMessageID)
         let outcome: SendOutcome = await Task.blocking {
             do {
-                return try gate.run(
-                    under: acct,
+                return try ambient.run(
                     { SendPipeline.run(request, transport: .live, verifyFirst: true) },
-                    flip: { try RustCore.profileSet($0) })
+                    accountID: acct)
             } catch {
                 return .failed(String(describing: error))
             }

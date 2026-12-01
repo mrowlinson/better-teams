@@ -157,12 +157,14 @@ public final class SnoozeStore: ObservableObject {
     /// Purge expired entries (no-op otherwise). Called from the app's
     /// 2s tick (drives the row label off) — matching itself never needs
     /// it, since expired entries never match.
+    /// Assign-on-change only: an unchanged map is never reassigned
+    /// (an idle sweep must not republish — else the root re-evals —
+    /// nor rewrite defaults).
     public func refresh(now: Date = Date()) {
-        let before = expiries.count
-        expiries = expiries.filter { now < $0.value }
-        if expiries.count != before {
-            persist()
-        }
+        let pruned = expiries.filter { now < $0.value }
+        guard pruned.count != expiries.count else { return }
+        expiries = pruned
+        persist()
     }
 
     /// Short local time ("2:30 PM") for an expiry instant.

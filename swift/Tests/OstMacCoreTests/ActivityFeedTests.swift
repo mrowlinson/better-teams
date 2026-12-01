@@ -58,7 +58,7 @@ final class ActivityFeedTests: XCTestCase {
             message(id: "7", type: "customActivity", thread: nil, source: nil, actor: "Approvals"),
             ["id": "8", "properties": ["isread": "false"]], // not an activity item
         ])
-        let items = ActivityFeed.parse(data)
+        let items = try! ActivityFeed.parse(data)
         XCTAssertEqual(items.map(\.kind), [.mention, .channelBlast, .reply, .reaction, .missedCall, .meeting, .app])
         XCTAssertEqual(items[0].id, ActivityItem.makeID(kind: .mention, chatID: "19:abc@thread.v2",
                                                         messageID: "1759000000000"),
@@ -76,7 +76,7 @@ final class ActivityFeedTests: XCTestCase {
 
     func testAdoptFeedKeepsLocalStateAndPublishesOnlyOnChange() {
         let store = ActivityStore(defaults: defaults)
-        let first = ActivityFeed.parse(page([
+        let first = try! ActivityFeed.parse(page([
             message(id: "1", type: "mentionInChat", at: "2026-09-28T09:06:00Z"),
             message(id: "2", type: "replyInChat", source: "1759000000002", at: "2026-09-28T09:05:00Z"),
         ]))
@@ -88,7 +88,7 @@ final class ActivityFeedTests: XCTestCase {
         store.adoptFeed(first) // same page again, server still unread
         XCTAssertEqual(publishes, 0, "an unchanged page must not republish (no flash)")
         XCTAssertTrue(store.item(id: first[0].id)!.reviewed, "local review survives a refresh")
-        store.adoptFeed(ActivityFeed.parse(page([
+        store.adoptFeed(try! ActivityFeed.parse(page([
             message(id: "2", type: "replyInChat", source: "1759000000002", at: "2026-09-28T09:05:00Z", read: true),
         ])))
         XCTAssertTrue(store.item(id: first[1].id)!.reviewed, "read in Teams → reviewed here")
@@ -99,7 +99,7 @@ final class ActivityFeedTests: XCTestCase {
 
     func testRefreshFailureKeepsRowsAndSetsQuietError() async {
         let store = ActivityStore(defaults: defaults)
-        let rows = ActivityFeed.parse(page([message(id: "1", type: "mentionInChat")]))
+        let rows = try! ActivityFeed.parse(page([message(id: "1", type: "mentionInChat")]))
         store.feedReader = { rows }
         await store.refresh()
         XCTAssertEqual(store.items.count, 1)
@@ -125,7 +125,7 @@ final class ActivityFeedTests: XCTestCase {
         let gate = try XCTUnwrap(DemoGate.launch(args: ["--demo"]))
         let demoRows = ActivityStore.demo(gate).items
         XCTAssertFalse(demoRows.isEmpty)
-        var real = ActivityFeed.parse(page([message(id: "1", type: "mentionInChat")]))
+        var real = try! ActivityFeed.parse(page([message(id: "1", type: "mentionInChat")]))
         real[0].snippet = "demo-plan"
         defaults.set(try JSONEncoder().encode(real + demoRows), forKey: ActivityStore.defaultsKey)
         let nav = #"{"selection":{"chat":{"path":["19:abc@thread.v2","mention:demo-showcase:sc-1"]}},"section":"chat"}"#
@@ -174,7 +174,7 @@ final class ActivityFeedTests: XCTestCase {
         XCTAssertEqual(ActivityFeed.kind(type: "mention", subtype: "team"), .channelBlast)
         XCTAssertEqual(ActivityFeed.kind(type: "mentionInChat", subtype: "person"), .mention)
         XCTAssertEqual(ActivityFeed.kind(type: "reactionInChat", subtype: "yes-tone2"), .reaction)
-        let items = ActivityFeed.parse(page([
+        let items = try! ActivityFeed.parse(page([
             message(id: "1", type: "follow", subtype: "channelNewMessage", source: "1759000000011"),
             message(id: "2", type: "msGraph", subtype: "privateMeetingUpdated", thread: nil, source: "1759000000012"),
         ]))
@@ -183,4 +183,124 @@ final class ActivityFeedTests: XCTestCase {
         XCTAssertEqual(post?.id, ActivityItem.makeID(kind: .channelPost, chatID: "19:abc@thread.v2", messageID: "1759000000011"))
         XCTAssertEqual(items.first { $0.kind == .meeting }?.chatID, "", "Graph meeting items have no thread")
     }
+
+    // MARK: misc3 P2-1: malformed root throws, blank IDs fall back, reactions redacted
+
+    /// A malformed top level throws (never a silent `[]`): refresh
+    /// maps the throw to `lastError` instead of clearing real rows.
+    func testMalformedTopLevelThrows() {
+        for bad in [
+            Data("not json".utf8),
+            Data("[]".utf8),
+            Data(#"{"value": []}"#.utf8),
+            Data(#"{"messages": {}}"#.utf8),
+        ] {
+            XCTAssertThrowsError(try ActivityFeed.parse(bad)) { error in
+                XCTAssertEqual(
+                    error as? ActivityFeed.ParseError, .malformedTopLevel,
+                    "malformed top level must throw, not parse as empty")
+            }
+        }
+    }
+
+    /// An empty `activityId` falls back to the message id (a blank id
+    /// must not block the fallback and drop the row).
+    func testBlankActivityIDFallsBackToMessageID() {
+        let act: [String: Any] = [
+            "activityType": "meetingStarted", "activityId": "",
+            "sourceUserImDisplayName": "Emma Clarke",
+            "messagePreview": "The meeting has started",
+            "activityTimestamp": "2026-09-28T09:00:00.000Z",
+        ]
+        let actValue = String(data: try! JSONSerialization.data(withJSONObject: act), encoding: .utf8)!
+        let data = page([["id": "m-7", "properties": ["activity": actValue, "isread": "false"]]])
+        let items = try! ActivityFeed.parse(data)
+        XCTAssertEqual(items.count, 1, "blank activityId must fall back to the message id")
+        guard items.count == 1 else { return }
+        XCTAssertEqual(items[0].id, "meeting:-:nm-7")
+    }
+
+    /// A reaction row never carries the actor (privacy contract —
+    /// ReactionCount has no reactor identity, MCP exports the field).
+    func testReactionActorRedactedAtModelBoundary() {
+        let items = try! ActivityFeed.parse(page([
+            message(id: "4", type: "reactionInChat", source: "1759000000004",
+                    actor: "Emma Clarke", at: "2026-09-28T09:00:00.000Z"),
+        ]))
+        XCTAssertEqual(items.count, 1)
+        guard items.count == 1 else { return }
+        XCTAssertEqual(items[0].actor, "", "reaction actor redacted at the model boundary")
+        XCTAssertNil(items[0].actorDisplayName)
+    }
+
+    /// A malformed page keeps the last real rows and sets the quiet
+    /// error (a parse failure is never an empty feed).
+    func testRefreshSurfacesMalformedPageAsError() async {
+        let store = ActivityStore(defaults: defaults)
+        let rows = try! ActivityFeed.parse(page([message(id: "1", type: "mentionInChat")]))
+        store.feedReader = { rows }
+        await store.refresh()
+        XCTAssertEqual(store.items.count, 1)
+        store.feedReader = { try ActivityFeed.parse(Data("oops".utf8)) }
+        await store.refresh()
+        XCTAssertEqual(store.items.map(\.id), rows.map(\.id), "malformed page keeps the last real rows")
+        XCTAssertNotNil(store.lastError)
+    }
+
+    // MARK: misc3 P2-3: system-stream boundary + trailing-read coalescing
+
+    /// The system stream owns 48:notifications: feed messages never
+    /// enter the chat path (ingest/index/digest/unread/banners).
+    func testSystemStreamBoundary() {
+        let feed = RealtimeMessage(
+            chatID: ActivityFeed.conversationID, msgId: "f1", sender: "",
+            text: "x", time: "2026-09-28T09:00:00Z", isEdit: false)
+        XCTAssertTrue(AppState.isSystemStream(feed))
+        let chat = RealtimeMessage(
+            chatID: "19:abc@thread.v2", msgId: "m1", sender: "Emma Clarke",
+            text: "hi", time: "2026-09-28T09:00:00Z", isEdit: false)
+        XCTAssertFalse(AppState.isSystemStream(chat))
+    }
+
+    /// Overlapping refreshes coalesce: a request arriving mid-read
+    /// runs one trailing read after (never dropped, never stacked).
+    func testRefreshCoalescesTrailingRead() async {
+        let store = ActivityStore(defaults: defaults)
+        let enteredFirst = DispatchSemaphore(value: 0)
+        let releaseFirst = DispatchSemaphore(value: 0)
+        let calls = RefreshCounter()
+        let mention = try! ActivityFeed.parse(page([message(id: "1", type: "mentionInChat")]))
+        store.feedReader = {
+            let n = calls.next()
+            if n == 1 {
+                enteredFirst.signal()
+                releaseFirst.wait()
+            }
+            return n == 1 ? [] : mention
+        }
+        let first = Task { await store.refresh() }
+        let entered = await Task.detached { enteredFirst.wait(timeout: .now() + 10) }.value
+        XCTAssertEqual(entered, .success, "first read never started")
+        guard entered == .success else {
+            releaseFirst.signal()
+            await first.value
+            return
+        }
+        // The first read is in flight off-main: the trailing request
+        // must not drop.
+        let second = Task { await store.refresh() }
+        await second.value
+        releaseFirst.signal()
+        await first.value
+        XCTAssertEqual(calls.count, 2, "the trailing read runs instead of dropping")
+        XCTAssertEqual(store.items.map(\.id), mention.map(\.id))
+    }
+}
+
+/// Locked call counter (the reader runs off-main).
+private final class RefreshCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var n = 0
+    func next() -> Int { lock.withLock { n += 1; return n } }
+    var count: Int { lock.withLock { n } }
 }

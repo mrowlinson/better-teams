@@ -976,7 +976,7 @@ public enum CoreReads {
         let data = try chatGET(
             "\(chatServiceURL(slots))/v1/users/ME/conversations/\(ActivityFeed.conversationID)/messages?pageSize=50",
             code: "activity", skype: skype, http: ctx.http)
-        return ActivityFeed.parse(data)
+        return try ActivityFeed.parse(data)
     }
 
     /// Row preview for a last message: the stripped text, or "Sent an

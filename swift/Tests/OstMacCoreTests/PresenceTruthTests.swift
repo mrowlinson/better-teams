@@ -210,13 +210,16 @@ final class PresenceTruthTests: XCTestCase {
         truth.tick(now: now.addingTimeInterval(2))
         await waitForWants(calls, count: 1)
         XCTAssertEqual(calls.values, ["away"])
+        // Confirmed-only transitions (misc3 P2-4): the log + undo land
+        // with the successful echo, never with the attempt.
+        await waitForEcho(presence, availability: "Away")
         XCTAssertEqual(truth.entries.first?.cause, .idle)
         XCTAssertEqual(truth.undoOffer?.status, .available)
-        await waitForEcho(presence, availability: "Away")
         // Undo restores Available and disarms.
         truth.undoLastAutoChange(now: now.addingTimeInterval(4))
         await waitForWants(calls, count: 2)
         XCTAssertEqual(calls.values, ["away", "available"])
+        await waitForEcho(presence, availability: "Available")
         XCTAssertEqual(truth.entries.first?.cause, .undo)
         XCTAssertNil(truth.undoOffer)
     }
@@ -235,6 +238,7 @@ final class PresenceTruthTests: XCTestCase {
         truth.tick(now: now.addingTimeInterval(4))
         await waitForWants(calls, count: 1)
         XCTAssertEqual(calls.values, ["away"])
+        await waitForEcho(presence, availability: "Away")
         XCTAssertEqual(truth.entries.first?.note, "locked")
     }
 
@@ -284,6 +288,7 @@ final class PresenceTruthTests: XCTestCase {
         truth.tick(now: now.addingTimeInterval(4))
         await waitForWants(calls, count: 2)
         XCTAssertEqual(calls.values, ["away", "available"])
+        await waitForEcho(presence, availability: "Available")
         XCTAssertEqual(truth.entries.first?.cause, .active)
         XCTAssertEqual(truth.undoOffer?.status, .away)
     }
@@ -585,5 +590,87 @@ final class PresenceTruthTests: XCTestCase {
             cause: .idle, note: "idle 6m", undoStatus: .available)
         XCTAssertEqual(
             entry.summary(calendar: cal), "14:53 Available → Away · Idle (idle 6m)")
+    }
+
+    // MARK: misc3 P2-4: disabled schedule, idle cooldown, confirmed-only, stale-drop
+
+    func testDisabledScheduleNeverHoldsIdle() async {
+        // A disabled schedule with a matching window owns nothing:
+        // idle logic fires (the old wiring held it via activeEntry).
+        // Async like the other idle tests: the set runs off-main, so
+        // the assertion waits for the fetch instead of racing it.
+        let (presence, truth, calls) = makePair()
+        presence.adoptOwn(truthEcho(.available))
+        truth.idleProvider = { 9999 }
+        let sched = PresenceScheduleStore(defaults: isolatedDefaults())
+        sched.entries = [PresenceScheduleEntry(
+            window: QuietHoursWindow(enabled: true, startMinutes: 0, endMinutes: 24 * 60 - 1),
+            status: .busy)]
+        sched.enabled = false
+        // Same shape as the App wiring (schedule.activeEntry()).
+        truth.scheduleActive = { [weak sched] in sched?.activeEntry() != nil }
+        truth.tick()
+        truth.tick()
+        await waitForWants(calls, count: 1)
+        XCTAssertEqual(calls.count, 1, "disabled schedule never holds idle logic")
+    }
+
+    func testFailedIdleWriteLeavesNoLogOrUndo() async {
+        // A failed idle write logs nothing and offers no undo (no
+        // phantom entries); ticks inside the cooldown do not retry.
+        struct Boom: Error {}
+        let calls = TruthCallLog()
+        let presence = PresenceStore()
+        let truth = PresenceTruthStore(
+            defaults: isolatedDefaults(),
+            setFetcher: { want in calls.append(want); throw Boom() },
+            presence: presence)
+        truth.idleProvider = { 9999 }
+        presence.adoptOwn(truthEcho(.available))
+        let t0 = Date(timeIntervalSince1970: 1_789_000_000)
+        truth.tick(now: t0)
+        truth.tick(now: t0.addingTimeInterval(2))
+        await waitForWants(calls, count: 1)
+        await TestWait.until { truth.error != nil }
+        XCTAssertTrue(truth.entries.isEmpty, "a failed write logs nothing")
+        XCTAssertNil(truth.undoOffer, "a failed write offers no undo")
+        XCTAssertNotNil(truth.error)
+        // Two seconds later: still cooling (the old code retried).
+        truth.tick(now: t0.addingTimeInterval(4))
+        try? await Task.sleep(nanoseconds: 200_000_000) // negative window: proves the retry holds
+        XCTAssertEqual(calls.count, 1)
+        // Past the cooldown: the retry fires.
+        truth.tick(now: t0.addingTimeInterval(63))
+        await waitForWants(calls, count: 2)
+    }
+
+    func testClearSessionDropsInflightResult() async {
+        // A write in flight across sign-out lands on nothing: no
+        // adopt, no log (never re-adopt stale presence after a clear).
+        let entered = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        let presence = PresenceStore()
+        let truth = PresenceTruthStore(
+            defaults: isolatedDefaults(),
+            setFetcher: { _ in
+                entered.signal()
+                release.wait()
+                return truthEcho(.away)
+            },
+            presence: presence)
+        truth.idleProvider = { 9999 }
+        presence.adoptOwn(truthEcho(.available))
+        let t0 = Date(timeIntervalSince1970: 1_789_000_000)
+        truth.tick(now: t0)
+        truth.tick(now: t0.addingTimeInterval(2))
+        let started = await Task.detached { entered.wait(timeout: .now() + 10) }.value
+        XCTAssertEqual(started, .success, "write never started")
+        guard started == .success else { return }
+        truth.clearSession()
+        release.signal()
+        try? await Task.sleep(nanoseconds: 300_000_000) // let the stale completion land
+        XCTAssertEqual(presence.own?.availability, "Available")
+        XCTAssertTrue(truth.entries.isEmpty)
+        XCTAssertNil(truth.error)
     }
 }

@@ -191,4 +191,110 @@ final class MessageSearchOfflineTests: XCTestCase {
         XCTAssertEqual(store.source, .none)
         XCTAssertTrue(local.hits.isEmpty) // blank clears the local window too
     }
+
+    // MARK: misc3 P2-7: per-source paging, composite merge, cursors
+
+    func testSecondOnlinePageLandsAboveExtras() async {
+        // Page 2 stays in the online section (never below extras);
+        // totals and provenance recompute from both sources.
+        let o1 = Self.onlineHit()
+        let o2 = SearchHit(
+            messageID: "m10", chatID: "19:online@thread.v2",
+            sender: "Ava Lindqvist",
+            timestamp: "2026-09-22T09:13:05Z",
+            preview: "ship second window")
+        let store = MessageSearchStore(searcher: { _, from, _ in
+            from == 0
+                ? SearchResponse(ok: true, total: 2, more: true, next_from: 1, hits: [o1])
+                : SearchResponse(ok: true, total: 2, more: false, next_from: nil, hits: [o2])
+        })
+        store.local = attachedLocal()
+        await store.search(query: "ship")
+        XCTAssertEqual(store.hits.map(\.id), [o1.id, "c1:m1", "c1:m2"])
+        await store.loadMore()
+        XCTAssertEqual(store.hits.map(\.id), [o1.id, o2.id, "c1:m1", "c1:m2"])
+        XCTAssertEqual(store.total, 4) // server 2 + 2 extras
+        XCTAssertEqual(store.source, .mixed)
+    }
+
+    func testServerRowWinsOverlapOnLaterPage() async {
+        // The overlapping server row replaces the stale local copy
+        // (authoritative metadata), never a duplicate.
+        let o1 = Self.onlineHit()
+        let serverM1 = SearchHit(
+            messageID: "m1", chatID: "c1",
+            sender: "Megan Harper",
+            timestamp: "2026-09-21T10:00:00Z",
+            preview: "ship it — server authoritative")
+        let store = MessageSearchStore(searcher: { _, from, _ in
+            from == 0
+                ? SearchResponse(ok: true, total: 2, more: true, next_from: 1, hits: [o1])
+                : SearchResponse(ok: true, total: 2, more: false, next_from: nil, hits: [serverM1])
+        })
+        store.local = attachedLocal()
+        await store.search(query: "ship")
+        XCTAssertEqual(store.hits.count, 3)
+        await store.loadMore()
+        XCTAssertEqual(store.hits.map(\.id), [o1.id, serverM1.id, "c1:m2"])
+        XCTAssertEqual(
+            store.hits.first(where: { $0.id == serverM1.id })?.preview,
+            "ship it — server authoritative")
+        XCTAssertEqual(store.total, 3) // server 2 + 1 extra
+    }
+
+    func testWithinPageDupesCollapse() async {
+        // Duplicates inside one window collapse by composite id.
+        let m1 = SearchHit(
+            messageID: "m1", chatID: "c1", sender: "A",
+            timestamp: "2026-09-22T09:12:05Z", preview: "one")
+        let store = MessageSearchStore(searcher: { _, _, _ in
+            SearchResponse(ok: true, total: 2, more: false, next_from: nil, hits: [m1, m1])
+        })
+        await store.search(query: "ship")
+        XCTAssertEqual(store.hits.map(\.messageID), ["m1"])
+    }
+
+    func testInvalidCursorNeverAdvances() async {
+        // A negative cursor fetches nothing (an unrepresentable one
+        // would trap Int32()): paging stops instead of firing.
+        let calls = LockedBox(0)
+        let m1 = SearchHit(
+            messageID: "m1", chatID: "c1", sender: "A",
+            timestamp: "2026-09-22T09:12:05Z", preview: "one")
+        let store = MessageSearchStore(searcher: { _, _, _ in
+            calls.mutate { $0 += 1 }
+            return SearchResponse(ok: true, total: 99, more: true, next_from: -1, hits: [m1])
+        })
+        await store.search(query: "ship")
+        XCTAssertEqual(calls.value, 1)
+        XCTAssertFalse(store.canLoadMore, "an invalid cursor advances nothing")
+        await store.loadMore()
+        XCTAssertEqual(calls.value, 1, "no fetch on an invalid cursor")
+        XCTAssertEqual(store.hits.count, 1)
+    }
+
+    func testOperatorOnlyPagesLocally() async {
+        // 30 local docs, operator-only query: the 25-cap is a window,
+        // not the total — loadMore pages the local chain (no fetch).
+        let local = LocalSearchStore()
+        var msgs: [ChatMessage] = []
+        for i in 0 ..< 30 {
+            msgs.append(ChatMessage(
+                id: "op\(i)", sender: "Ann",
+                timestamp: "2026-09-20T09:12:05Z",
+                content: "sync note number \(i)"))
+        }
+        local.index(chatID: "c1", messages: msgs)
+        let store = MessageSearchStore(searcher: { _, _, _ in
+            XCTFail("operator-only queries never fetch")
+            return SearchResponse(ok: true, total: 0, more: false, hits: [])
+        })
+        store.local = local
+        await store.search(query: "in:c1")
+        XCTAssertEqual(store.hits.count, 25)
+        XCTAssertEqual(store.total, 30)
+        await store.loadMore()
+        XCTAssertEqual(store.hits.count, 30, "local paging advances past the first window")
+        XCTAssertFalse(store.canLoadMore)
+    }
 }

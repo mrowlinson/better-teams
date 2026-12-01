@@ -268,4 +268,55 @@ final class SnoozeTests: XCTestCase {
         let count = await MainActor.run { unread.count(for: "19:snooze@thread.v2") }
         XCTAssertEqual(count, 0)
     }
+
+    // MARK: misc3 P2-2: absolute snooze precedes breakthrough
+
+    func testSnoozedBeatsGlobalBreakthrough() {
+        // Global mute + snooze + elevated mention: the snooze is
+        // absolute in decision AND label — a breakthrough above must
+        // not revive it (one precedence: banner and unread agree on
+        // the skip, zero unread per the snooze contract, not even to
+        // the muted bucket).
+        var global = cfg()
+        global.muted = true
+        let m = msg(text: "hi Me", raw: #"hi <at id="0">@Me</at>"#)
+        let d = ChatFilter.decide(
+            message: m, chatDisplayName: "Team Chat",
+            ownerMRI: "8:orgid:me", rules: global,
+            snoozedChatIDs: ["19:snooze@thread.v2"])
+        XCTAssertEqual(d, .skip(reason: ChatFilter.snoozedReason))
+        XCTAssertFalse(UnreadStore.shouldCount(
+            decision: d, chatID: m.chatID, openChatID: nil))
+    }
+
+    // MARK: misc3 P2-5: diff-only publish
+
+    func testRefreshNoOpNeverPublishes() async {
+        // Measurement: an unchanged sweep republishes nothing (else
+        // the root re-evals every 2s and defaults rewrites); only a
+        // real prune publishes — once.
+        let defaults = isolatedDefaults()
+        let now = Date()
+        let cal = fixedCalendar()
+        await MainActor.run {
+            let store = SnoozeStore(defaults: defaults)
+            var publishes = 0
+            let sub = store.objectWillChange.sink { publishes += 1 }
+            store.refresh(now: now)
+            XCTAssertEqual(publishes, 0, "an empty sweep publishes nothing")
+            store.snooze(chatID: "c-live", duration: .fourHours, now: now, calendar: cal)
+            let afterSnooze = publishes
+            XCTAssertGreaterThan(afterSnooze, 0)
+            store.refresh(now: now)
+            XCTAssertEqual(publishes, afterSnooze, "an unchanged map republishes nothing")
+            // An expired entry lingers until refresh prunes it.
+            store.snooze(chatID: "c-old", duration: .oneHour,
+                         now: now.addingTimeInterval(-7200), calendar: cal)
+            let beforePrune = publishes
+            store.refresh(now: now)
+            XCTAssertEqual(publishes, beforePrune + 1, "a real prune publishes once")
+            XCTAssertEqual(store.activeIDs(now: now), ["c-live"])
+            _ = sub
+        }
+    }
 }

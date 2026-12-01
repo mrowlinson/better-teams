@@ -74,6 +74,14 @@ public final class MessageSearchStore: ObservableObject {
 
     private let searcher: Searcher
     private var generation = 0
+    /// Authoritative online rows across all loaded windows (each page
+    /// appends here; the composite below re-derives from this + the
+    /// local window after every page — online pages never strand
+    /// below local extras).
+    private var onlineRows: [SearchHit] = []
+    /// Last reported server total (the local advance of `loadMore`
+    /// recomputes the composite against this).
+    private var lastServerTotal: Int?
 
     public init(
         searcher: @escaping Searcher = { query, from, size in
@@ -104,6 +112,8 @@ public final class MessageSearchStore: ObservableObject {
             source = .none
             onlineIDs = []
             offlineMs = nil
+            onlineRows = []
+            lastServerTotal = nil
             local?.clear()
             return
         }
@@ -111,6 +121,8 @@ public final class MessageSearchStore: ObservableObject {
         isSearching = true
         loadingMore = false
         error = nil
+        onlineRows = []
+        lastServerTotal = nil
         let parsed = MessageSearchQuery.parse(q)
         // `/saved` serves the saved-messages list, not search hits: no
         // local pass, no server window. Free text filters sender/preview.
@@ -182,27 +194,15 @@ public final class MessageSearchStore: ObservableObject {
             // Client-side operator predicates: Graph ranks the free text;
             // `from:`/`in:`/`date:`/`/unread` narrow here, identically to
             // the on-device index.
-            let ranked = response.hits.filter {
+            let page = Self.deduped(response.hits.filter {
                 parsed.matches($0, chatName: chatName, isUnread: isUnread)
-            }
-            onlineIDs = Set(ranked.map(\.id))
+            })
+            onlineRows = page
+            lastServerTotal = response.total
             // Unfiltered queries keep the server total verbatim (legacy
             // numbers); filtered totals count the rows on screen.
-            let serverTotal = parsed.hasFilters ? ranked.count : response.total
-            if local == nil {
-                hits = ranked
-                total = serverTotal
-                source = ranked.isEmpty ? .none : .online
-            } else {
-                let extras = localHits.filter { l in
-                    !ranked.contains(where: { $0.id == l.id })
-                }
-                hits = ranked + extras
-                total = (serverTotal ?? ranked.count) + extras.count
-                source = ranked.isEmpty
-                    ? (extras.isEmpty ? .none : .offline)
-                    : (extras.isEmpty ? .online : .mixed)
-            }
+            rebuildComposite(
+                serverTotal: parsed.hasFilters ? page.count : response.total)
             more = response.more
             nextFrom = response.next_from
             isSearching = false
@@ -228,41 +228,54 @@ public final class MessageSearchStore: ObservableObject {
         }
     }
 
-    /// True while the next window exists and no fetch is in flight.
+    /// True while either source has another window and no fetch is in
+    /// flight: the online cursor (validated before narrowing) or the
+    /// local chain — operator-only and offline answers page locally.
     public var canLoadMore: Bool {
-        more && nextFrom != nil && !isSearching && !loadingMore
+        (Self.validatedCursor(nextFrom) != nil || local?.canLoadMore == true)
+            && !isSearching && !loadingMore
     }
 
-    /// Append the next window (overlap deduped by row id). No-op without
-    /// a cursor or while a fetch is in flight. A mid-chain failure keeps
-    /// the loaded hits with the error surfaced and the cursor intact —
-    /// tapping again retries the same window.
+    /// Append the next window from each source that has one (overlap
+    /// deduped by composite row id, server rows authoritative). No-op
+    /// without a cursor or local window, or while a fetch is in flight.
+    /// A mid-chain failure keeps the loaded hits with the error surfaced
+    /// and the cursor intact — tapping again retries the same window.
     public func loadMore() async {
-        guard canLoadMore, let cursor = nextFrom else { return }
+        guard canLoadMore else { return }
         let parsed = MessageSearchQuery.parse(lastQuery)
-        guard !parsed.text.isEmpty else { return } // no server chain
         loadingMore = true
         error = nil
         let gen = generation
-        let searcher = searcher
-        do {
-            let response = try await Task.blocking {
-                try searcher(parsed.text, Int32(cursor), Self.pageSize)
-            }.value
+        defer { loadingMore = false }
+        // Local chain first (independent of the server chain).
+        if local?.canLoadMore == true {
+            await local?.loadMore()
             guard gen == generation else { return } // superseded
-            let page = response.hits.filter {
-                parsed.matches($0, chatName: chatName, isUnread: isUnread)
+            rebuildComposite(
+                serverTotal: parsed.hasFilters ? onlineRows.count : lastServerTotal)
+        }
+        // Online chain (validated cursor — Int32() would trap).
+        if let cursor = Self.validatedCursor(nextFrom), !parsed.text.isEmpty {
+            let searcher = searcher
+            do {
+                let response = try await Task.blocking {
+                    try searcher(parsed.text, cursor, Self.pageSize)
+                }.value
+                guard gen == generation else { return } // superseded
+                let page = Self.deduped(response.hits.filter {
+                    parsed.matches($0, chatName: chatName, isUnread: isUnread)
+                })
+                onlineRows = Self.merged(onlineRows, page)
+                lastServerTotal = response.total
+                rebuildComposite(
+                    serverTotal: parsed.hasFilters ? onlineRows.count : response.total)
+                more = response.more
+                nextFrom = response.next_from
+            } catch {
+                guard gen == generation else { return } // superseded
+                self.error = Self.message(for: error)
             }
-            hits = Self.merged(hits, page)
-            onlineIDs.formUnion(page.map(\.id))
-            total = response.total
-            more = response.more
-            nextFrom = response.next_from
-            loadingMore = false
-        } catch {
-            guard gen == generation else { return } // superseded
-            loadingMore = false
-            self.error = Self.message(for: error)
         }
     }
 
@@ -286,6 +299,8 @@ public final class MessageSearchStore: ObservableObject {
         source = .none
         onlineIDs = []
         offlineMs = nil
+        onlineRows = []
+        lastServerTotal = nil
         local?.clear()
     }
 
@@ -293,6 +308,37 @@ public final class MessageSearchStore: ObservableObject {
     public nonisolated static func merged(_ old: [SearchHit], _ new: [SearchHit]) -> [SearchHit] {
         let known = Set(old.map(\.id))
         return old + new.filter { !known.contains($0.id) }
+    }
+
+    /// Dedupe one window by composite id (overlap within `new`
+    /// survives `merged` — first row wins).
+    nonisolated static func deduped(_ rows: [SearchHit]) -> [SearchHit] {
+        var seen = Set<String>()
+        return rows.filter { seen.insert($0.id).inserted }
+    }
+
+    /// Server cursor as the Int32 the searcher takes: absent, negative
+    /// or unrepresentable cursors never advance (`Int32()` would trap).
+    nonisolated static func validatedCursor(_ from: Int?) -> Int32? {
+        guard let from, from >= 0, from <= Int(Int32.max) else { return nil }
+        return Int32(from)
+    }
+
+    /// Composite merge after every page: authoritative online rows
+    /// first, then local-only extras in local order. Overlap resolves
+    /// to the server row (never a stale local copy, never a dupe);
+    /// totals and provenance recompute from both sources every time.
+    private func rebuildComposite(serverTotal: Int?) {
+        let ids = Set(onlineRows.map(\.id))
+        let extras = (local?.hits ?? []).filter { !ids.contains($0.id) }
+        hits = onlineRows + extras
+        // Unfiltered totals keep the server number verbatim (legacy);
+        // filtered totals count the rows on screen.
+        total = (serverTotal ?? onlineRows.count) + extras.count
+        source = onlineRows.isEmpty
+            ? (extras.isEmpty ? .none : .offline)
+            : (extras.isEmpty ? .online : .mixed)
+        onlineIDs = ids
     }
 
     static func message(for error: Error) -> String {

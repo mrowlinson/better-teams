@@ -100,6 +100,9 @@ final class PresenceScheduleTests: XCTestCase {
     func testActiveEntryFirstMatchWins() {
         let cal = fixedCalendar()
         let store = PresenceScheduleStore(defaults: isolatedDefaults())
+        // Active-entry matching assumes the schedule toggle is on (a
+        // disabled schedule owns nothing — misc3 P2-4).
+        store.enabled = true
         let first = PresenceScheduleEntry(
             window: QuietHoursWindow(enabled: true, startMinutes: 9 * 60, endMinutes: 17 * 60),
             status: .busy)
@@ -380,5 +383,118 @@ final class PresenceScheduleTests: XCTestCase {
         // Applied state is session-only (never persisted).
         XCTAssertNil(second.appliedEntryID)
         XCTAssertNil(second.lastSetAt)
+    }
+
+    // MARK: misc3 P2-4: per-occurrence budgets, backoff, confirmed-only, stale-drop
+
+    func testFailureBudgetResetsNextOccurrence() async {
+        // Same entry, next day: a fresh budget (UUID-keyed budgets
+        // held the entry forever across recurring windows).
+        struct Boom: Error {}
+        let cal = fixedCalendar()
+        let log = SetCallLog()
+        let store = PresenceScheduleStore(
+            defaults: isolatedDefaults(),
+            setFetcher: { _ in log.append("x"); throw Boom() })
+        store.enabled = true
+        store.entries = [workEntry()]
+        store.tick(now: dt(25, 9, 0, cal), calendar: cal)
+        await awaitError(store)
+        store.tick(now: dt(25, 9, 1, cal), calendar: cal)
+        await awaitCalls(log, 2)
+        await awaitIdle(store)
+        XCTAssertEqual(log.count, 2)
+        // Next occurrence (Saturday): budget fresh, fires again.
+        store.tick(now: dt(26, 9, 0, cal), calendar: cal)
+        await awaitCalls(log, 3)
+        await awaitIdle(store)
+        XCTAssertEqual(log.count, 3)
+    }
+
+    func testRetryWaitsForBackoff() async {
+        // Attempts 30s apart hold; past the backoff the budgeted
+        // retry fires (the old code retried on the next 2s tick).
+        struct Boom: Error {}
+        let cal = fixedCalendar()
+        let log = SetCallLog()
+        let store = PresenceScheduleStore(
+            defaults: isolatedDefaults(),
+            setFetcher: { _ in log.append("x"); throw Boom() })
+        store.enabled = true
+        store.entries = [workEntry()]
+        store.tick(now: dt(25, 9, 0, cal), calendar: cal)
+        await awaitError(store)
+        XCTAssertEqual(log.count, 1)
+        store.tick(now: dt(25, 9, 0, cal).addingTimeInterval(30), calendar: cal)
+        try? await Task.sleep(nanoseconds: 200_000_000) // negative window: proves the retry holds
+        XCTAssertEqual(log.count, 1)
+        store.tick(now: dt(25, 9, 2, cal), calendar: cal)
+        await awaitCalls(log, 2)
+        await awaitIdle(store)
+        XCTAssertEqual(log.count, 2)
+    }
+
+    func testFailedEntryRetriesDespiteOtherEntrySuccess() async {
+        // A succeeds at 9:55; B fails at 10:05; B retries at 10:06 —
+        // A's fresh success stamp must not delay B's retry (split
+        // success/attempt bookkeeping).
+        struct Boom: Error {}
+        let cal = fixedCalendar()
+        let log = SetCallLog()
+        let store = PresenceScheduleStore(
+            defaults: isolatedDefaults(),
+            setFetcher: { want in
+                log.append(want)
+                if want == "away" { throw Boom() }
+                return schedEcho(.busy)
+            })
+        store.enabled = true
+        let day = PresenceScheduleEntry(
+            window: QuietHoursWindow(enabled: true, startMinutes: 9 * 60, endMinutes: 10 * 60),
+            status: .busy)
+        let late = PresenceScheduleEntry(
+            window: QuietHoursWindow(enabled: true, startMinutes: 10 * 60, endMinutes: 11 * 60),
+            status: .away)
+        store.entries = [day, late]
+        store.tick(now: dt(25, 9, 55, cal), calendar: cal)
+        await awaitSettled(store)
+        XCTAssertEqual(log.values, ["busy"])
+        store.tick(now: dt(25, 10, 5, cal), calendar: cal)
+        await awaitError(store)
+        XCTAssertEqual(log.values, ["busy", "away"])
+        store.tick(now: dt(25, 10, 6, cal), calendar: cal)
+        await awaitCalls(log, 3)
+        await awaitIdle(store)
+        XCTAssertEqual(log.values, ["busy", "away", "away"])
+    }
+
+    func testClearAppliedDropsInflightResult() async {
+        // A set in flight across sign-out lands on nothing: no adopt,
+        // no applied state, no success stamp (stale re-adopt).
+        let entered = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        let cal = fixedCalendar()
+        let presence = PresenceStore()
+        presence.adoptOwn(schedEcho(.available))
+        let store = PresenceScheduleStore(
+            defaults: isolatedDefaults(),
+            setFetcher: { _ in
+                entered.signal()
+                release.wait()
+                return schedEcho(.busy)
+            },
+            presence: presence)
+        store.enabled = true
+        store.entries = [workEntry()]
+        store.tick(now: dt(25, 10, 0, cal), calendar: cal)
+        let started = await Task.detached { entered.wait(timeout: .now() + 10) }.value
+        XCTAssertEqual(started, .success, "set never started")
+        guard started == .success else { return }
+        store.clearApplied()
+        release.signal()
+        try? await Task.sleep(nanoseconds: 300_000_000) // let the stale completion land
+        XCTAssertNil(store.appliedEntryID)
+        XCTAssertNil(store.lastSetAt)
+        XCTAssertEqual(presence.own?.availability, "Available")
     }
 }

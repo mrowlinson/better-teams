@@ -481,11 +481,11 @@ final class MCPTests: XCTestCase {
         // user_id is a user id (like live), never a chat id.
         let client = MockTeamsClient()
         let text = toolText(MCPServer.handle(
-            line: toolCall("get-presence", args: ["user_id": "ava-demo"]),
+            line: toolCall("get-presence", args: ["user_id": "demo-u-ava"]),
             client: client)!)
         let payload = json(text)
         XCTAssertEqual(payload["availability"] as? String, "Busy")
-        XCTAssertEqual(payload["id"] as? String, "ava-demo")
+        XCTAssertEqual(payload["id"] as? String, "demo-u-ava")
         XCTAssertEqual(client.seenPresenceIDs.count, 1)
     }
 

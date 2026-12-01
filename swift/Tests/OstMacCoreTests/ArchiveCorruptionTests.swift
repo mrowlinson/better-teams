@@ -97,19 +97,23 @@ final class ArchiveCorruptionTests: XCTestCase {
         let store = LocalSearchStore()
         let url = tmpURL("ls-trailing").appendingPathExtension("idx")
         defer { try? FileManager.default.removeItem(at: url) }
-        try store.save(to: url)
+        try await store.save(to: url)
         var data = try Data(contentsOf: url)
         data.append(contentsOf: [0xDE, 0xAD])
         try data.write(to: url)
-        XCTAssertThrowsError(try LocalSearchStore().load(from: url),
-                              "index with trailing bytes accepted")
+        do {
+            try await LocalSearchStore().load(from: url)
+            XCTFail("index with trailing bytes accepted")
+        } catch {
+            // Any throw rejects trailing bytes.
+        }
     }
 
     func testLocalSearchHugeUncompLenRejected() async throws {
         let store = LocalSearchStore()
         let url = tmpURL("ls-huge").appendingPathExtension("idx")
         defer { try? FileManager.default.removeItem(at: url) }
-        try store.save(to: url)
+        try await store.save(to: url)
         var data = try Data(contentsOf: url)
         XCTAssertGreaterThanOrEqual(data.count, 18)
         // Patch uncompLen (bytes 14..<18) to 300MB; compLen stays valid.
@@ -119,9 +123,12 @@ final class ArchiveCorruptionTests: XCTestCase {
         data[16] = UInt8((patched >> 16) & 0xFF)
         data[17] = UInt8((patched >> 24) & 0xFF)
         try data.write(to: url)
-        XCTAssertThrowsError(try LocalSearchStore().load(from: url)) { e in
-            guard case LocalSearchError.corrupt = e else {
-                return XCTFail("expected .corrupt size rejection, got \(e)")
+        do {
+            try await LocalSearchStore().load(from: url)
+            XCTFail("expected .corrupt size rejection")
+        } catch {
+            guard case LocalSearchError.corrupt = error else {
+                return XCTFail("expected .corrupt size rejection, got \(error)")
             }
         }
     }

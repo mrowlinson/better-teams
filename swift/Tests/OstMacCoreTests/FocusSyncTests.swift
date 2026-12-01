@@ -96,17 +96,71 @@ final class FocusSyncTests: XCTestCase {
         let live = FocusLiveBox()
         let store = FocusSyncStore(defaults: isolatedDefaults(), reader: { live.value })
         store.syncEnabled = true
-        store.refresh()
+        let t0 = Date()
+        store.refresh(now: t0)
         var quiet = store.quietNow
         XCTAssertFalse(quiet)
         live.set(true) // mid-session Focus flip
-        store.refresh()
+        // Cached observation: a call inside the interval re-reads
+        // nothing (burst protection) — the flip is not visible yet.
+        store.refresh(now: t0.addingTimeInterval(0.5))
+        XCTAssertEqual(store.probeCount, 1)
+        XCTAssertFalse(store.quietNow)
+        // Past the interval: the flip lands on the next probe.
+        store.refresh(now: t0.addingTimeInterval(2.5))
         quiet = store.quietNow
         XCTAssertTrue(quiet)
         live.set(false)
-        store.refresh()
+        store.refresh(now: t0.addingTimeInterval(5))
         quiet = store.quietNow
         XCTAssertFalse(quiet)
+        XCTAssertEqual(store.probeCount, 3)
+    }
+
+    func testDisabledSyncNeverProbes() {
+        // Disabled sync never reads the file (a quiet probe per tick
+        // for a feature the owner turned off), records no error, and
+        // stays not-quiet even when the reader would throw.
+        struct Boom: Error {}
+        let store = FocusSyncStore(defaults: isolatedDefaults(), reader: { throw Boom() })
+        store.syncEnabled = false
+        store.refresh()
+        store.refresh()
+        XCTAssertEqual(store.probeCount, 0, "disabled sync never probes")
+        XCTAssertNil(store.error, "skipped probes record no error")
+        XCTAssertFalse(store.quietNow)
+    }
+
+    func testBurstSharesOneProbe() {
+        // Measurement: five rapid refreshes (a message burst) cost one
+        // disk read; the next interval re-probes once.
+        let live = FocusLiveBox()
+        let store = FocusSyncStore(defaults: isolatedDefaults(), reader: { live.value })
+        store.syncEnabled = true
+        let t0 = Date()
+        for dt in [0.0, 0.2, 0.4, 0.6, 0.8] {
+            store.refresh(now: t0.addingTimeInterval(dt))
+        }
+        XCTAssertEqual(store.probeCount, 1, "a burst shares one cached observation")
+        live.set(true)
+        store.refresh(now: t0.addingTimeInterval(2.5))
+        XCTAssertTrue(store.quietNow)
+        XCTAssertEqual(store.probeCount, 2)
+    }
+
+    // MARK: misc3 P2-5: sweep coalescing
+
+    func testSweepGateCoalescesBursts() {
+        // Pins AppState.SweepGate: at most one sweep per interval
+        // across the tick + event paths (presentation always runs;
+        // the heavy sweep runs only when due).
+        var gate = SweepGate()
+        let t0 = Date()
+        XCTAssertTrue(gate.take(now: t0, every: 1))
+        XCTAssertFalse(gate.take(now: t0.addingTimeInterval(0.5), every: 1))
+        XCTAssertFalse(gate.take(now: t0.addingTimeInterval(0.999), every: 1))
+        XCTAssertTrue(gate.take(now: t0.addingTimeInterval(1), every: 1))
+        XCTAssertFalse(gate.take(now: t0.addingTimeInterval(1.5), every: 1))
     }
 
     func testReaderFailureFailsOpen() {

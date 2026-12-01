@@ -30,9 +30,10 @@ import Foundation
 /// - Teams per-chat mute: chats muted in the Teams client skip with
 ///   reason "teams-muted" — except elevated mentions, which break
 ///   through like the global mute. Beats everything below (keywords,
-///   meeting signals, plain mentions); only DND, quiet hours, and the
-///   global mute above keep their reason. (OstMac passes an empty set
-///   today — no Teams-side source yet; the gate is ready for one.)
+///   meeting signals, plain mentions); DND, quiet hours, the global
+///   mute, and the absolute per-chat mute/snooze above keep their
+///   reason. (OstMac passes an empty set today — no Teams-side
+///   source yet; the gate is ready for one.)
 /// - OstMac per-chat mute: chats muted in Settings skip with reason
 ///   "chat-muted". Same level as the Teams mute (which keeps its
 ///   reason when both apply): beats keywords, meeting signals and
@@ -201,41 +202,50 @@ public enum ChatFilter {
             chatID: message.chatID, senderName: message.sender,
             chatDisplayName: chatDisplayName
         )
+        // Absolute per-chat silence (Settings mute + snooze): resolved
+        // FIRST so a breakthrough below can never revive a silenced
+        // chat — one precedence for banner, unread and review. Labels
+        // preserve every legacy order: the snooze keeps its own reason
+        // under any mute above (its zero-unread contract never accrues,
+        // not even to the muted bucket); a both-muted-and-snoozed chat
+        // still reports chat-muted; the Settings mute keeps
+        // global > Teams > per-chat. Claims no meeting window.
+        let perChatMuted = eff.mutedChatIDs.contains(message.chatID)
+        let snoozed = snoozedChatIDs.contains(message.chatID)
+        if snoozed, !perChatMuted {
+            return .skip(reason: snoozedReason)
+        }
+        let silenced = perChatMuted || snoozed
         // Mute gate: suppresses all message notifications except
-        // elevated mentions (breakthrough).
+        // elevated mentions (breakthrough) — never through absolute
+        // per-chat silence.
         if eff.muted {
-            if breaksThrough(
-                message: message, text: text, signal: signal,
-                ownerMRI: ownerMRI, eff: eff)
+            if !silenced,
+               breaksThrough(
+                   message: message, text: text, signal: signal,
+                   ownerMRI: ownerMRI, eff: eff)
             {
                 return .notify(reason: MentionAlert.breakthroughReason)
             }
             return .skip(reason: mutedReason)
         }
         // Teams per-chat mute: beats everything below (keyword gates,
-        // meeting signals, plain mentions) except elevated mentions.
-        // Above the meeting branch on purpose: a muted skip claims no
-        // window, so unmuting later still fires meeting-starting for
-        // that meeting.
+        // meeting signals, plain mentions) except elevated mentions —
+        // never through absolute per-chat silence. Above the meeting
+        // branch on purpose: a muted skip claims no window, so
+        // unmuting later still fires meeting-starting for that meeting.
         if teamsMutedChatIDs.contains(message.chatID) {
-            if breaksThrough(
-                message: message, text: text, signal: signal,
-                ownerMRI: ownerMRI, eff: eff)
+            if !silenced,
+               breaksThrough(
+                   message: message, text: text, signal: signal,
+                   ownerMRI: ownerMRI, eff: eff)
             {
                 return .notify(reason: MentionAlert.breakthroughReason)
             }
             return .skip(reason: teamsMutedReason)
         }
-        // OstMac per-chat mute (Settings): same level as the Teams
-        // mute — beats keywords, meeting signals and mentions, claims
-        // no meeting window.
-        if eff.mutedChatIDs.contains(message.chatID) {
+        if silenced {
             return .skip(reason: chatMutedReason)
-        }
-        // Snoozed chat (d2-send): same absolute level — beats keywords,
-        // meeting signals and mentions, claims no meeting window.
-        if snoozedChatIDs.contains(message.chatID) {
-            return .skip(reason: snoozedReason)
         }
         // Keyword block beats everything below (keeps its reason even
         // on structural/meeting bodies).

@@ -504,4 +504,106 @@ final class ActivityTests: XCTestCase {
             chatName: "General", visibleChatIDs: ["19:other@thread.v2"])
         XCTAssertEqual(s.visibleItems.count, 1)
     }
+
+    // MARK: - misc3 P2-1: mention-flag reconciliation + stable call identity
+
+    func testAdoptFeedReviewFiresFlagClearHook() {
+        let s = store()
+        ingest(s, live(chatID: "c1", msgId: "m1", raw: "<at>Smith, Alex</at> a"))
+        var cleared: [String] = []
+        s.onMentionFlagsCleared = { cleared.append($0) }
+        var reviewed = s.items[0]
+        reviewed.reviewed = true
+        s.adoptFeed([reviewed])
+        XCTAssertEqual(cleared, ["c1"], "feed-driven review reconciles like manual review")
+    }
+
+    func testAdoptFeedEvictionFiresFlagClearHook() {
+        let s = store()
+        var cleared: [String] = []
+        s.onMentionFlagsCleared = { cleared.append($0) }
+        var seed: [ActivityItem] = []
+        for i in 0..<(ActivityStore.maxItems - 1) {
+            seed.append(ActivityItem(
+                kind: .mention, chatID: "other", messageID: "r\(i)",
+                actor: "X", at: 1_700_000_000 + UInt64(i), reviewed: true))
+        }
+        seed.append(ActivityItem(
+            kind: .mention, chatID: "c1", messageID: "old",
+            actor: "X", at: 1_600_000_000))
+        s.adoptFeed(seed)
+        XCTAssertEqual(s.items.count, ActivityStore.maxItems)
+        s.adoptFeed([ActivityItem(
+            kind: .mention, chatID: "c2", messageID: "new",
+            actor: "Y", at: 1_800_000_000)])
+        XCTAssertEqual(s.items.count, ActivityStore.maxItems)
+        XCTAssertFalse(s.items.contains { $0.chatID == "c1" }, "cap evicted the oldest row")
+        XCTAssertEqual(cleared, ["c1"], "eviction reconciles like review")
+    }
+
+    func testMarkUnreviewedReflagsMentionChat() {
+        let s = store()
+        ingest(s, live(chatID: "c1", msgId: "m1", raw: "<at>Smith, Alex</at> a"))
+        let id = s.visibleItems[0].id
+        s.markReviewed(id: id)
+        var flagged: [String] = []
+        s.onMentionFlagged = { flagged.append($0) }
+        s.markUnreviewed(id: id)
+        XCTAssertEqual(flagged, ["c1"], "a mention back in the queue re-flags its chat")
+    }
+
+    func testMarkUnreviewedNeverFlagsBlasts() {
+        let s = store()
+        ingest(s, live(raw: "<at>channel</at> all"))
+        let id = s.visibleItems[0].id
+        s.markReviewed(id: id)
+        var flagged: [String] = []
+        s.onMentionFlagged = { flagged.append($0) }
+        s.markUnreviewed(id: id)
+        XCTAssertTrue(flagged.isEmpty, "blasts never held a MentionStore flag")
+    }
+
+    func testSecondEventIDIsASecondCall() {
+        let s = store()
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        s.noteMissedCall(
+            chatID: "19:c@thread.v2", eventID: "ev-1", callerID: "8:orgid:caller-1",
+            actor: "Doe, Jane", chatName: "", at: t0)
+        s.noteMissedCall(
+            chatID: "19:c@thread.v2", eventID: "ev-2", callerID: "8:orgid:caller-1",
+            actor: "Doe, Jane", chatName: "", at: t0.addingTimeInterval(60))
+        XCTAssertEqual(s.items.count, 2, "two distinct event ids are two calls")
+        s.noteMissedCall(
+            chatID: "19:c@thread.v2", eventID: "ev-1", callerID: "8:orgid:caller-1",
+            actor: "Doe, Jane", chatName: "", at: t0.addingTimeInterval(61))
+        XCTAssertEqual(s.items.count, 2, "a re-delivered event is the same sighting")
+    }
+
+    func testSecondRecordIDIsASecondCall() {
+        let s = store()
+        s.noteCallRecord(CallRecord(
+            id: "c1", direction: .missed, peer: "8:orgid:caller-1", peerName: "Doe, Jane",
+            thread: "19:c@thread.v2", startedAt: 1_800_000_000, endedAt: 1_800_000_030),
+                         chatName: "")
+        s.noteCallRecord(CallRecord(
+            id: "c2", direction: .missed, peer: "8:orgid:caller-1", peerName: "Doe, Jane",
+            thread: "19:c@thread.v2", startedAt: 1_800_000_060, endedAt: 1_800_000_090),
+                         chatName: "")
+        XCTAssertEqual(s.items.count, 2, "two distinct record ids are two calls")
+    }
+
+    func testRecordMergesIntoEventRow() {
+        // Cross-path parity (CoreAChatGapsTests covers event-then-record):
+        // a record for the call the event already listed merges.
+        let s = store()
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        s.noteCallRecord(CallRecord(
+            id: "call-1", direction: .missed, peer: "8:orgid:caller-1", peerName: "Doe, Jane",
+            thread: "19:c@thread.v2", startedAt: 1_800_000_000, endedAt: 1_800_000_010),
+                         chatName: "")
+        s.noteMissedCall(
+            chatID: "19:c@thread.v2", eventID: "ev-1", callerID: "8:orgid:caller-1",
+            actor: "Doe, Jane", chatName: "", at: t0.addingTimeInterval(60))
+        XCTAssertEqual(s.items.count, 1, "record-then-event for one call lists once")
+    }
 }

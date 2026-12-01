@@ -22,9 +22,105 @@ struct IndexedDoc: Codable, Sendable, Equatable {
     let content: String
 }
 
-struct SearchSnapshot: Codable {
+struct SearchSnapshot: Codable, Sendable {
     var docs: [String: IndexedDoc] = [:]
     var postings: [String: [String]] = [:]
+    /// Sorted vocabulary for prefix lookup (transient — rebuilt from
+    /// postings, never persisted; the OMIX frame stays docs+postings).
+    var vocab: [String] = []
+
+    enum CodingKeys: String, CodingKey {
+        case docs
+        case postings
+    }
+
+    // MARK: - Pure index ops (run on any thread over a value snapshot)
+
+    /// Merge messages in (re-indexing a doc replaces it). Returns the
+    /// tokens that gained their first posting (vocab inserts).
+    @discardableResult
+    mutating func index(
+        chatID: String, teamID: String? = nil, channelID: String? = nil,
+        messages: [ChatMessage]
+    ) -> Set<String> {
+        var added: Set<String> = []
+        for m in messages {
+            let key = LocalSearchStore.docKey(chatID: chatID, messageID: m.id)
+            // Re-index: unlink the old doc's postings first so an edited
+            // message neither duplicates keys nor stays findable by stale words.
+            if let old = docs[key] {
+                for tok in Set(LocalSearchStore.tokenize("\(old.sender) \(old.content)")) {
+                    postings[tok]?.removeAll(where: { $0 == key })
+                    if postings[tok]?.isEmpty == true {
+                        postings.removeValue(forKey: tok)
+                        removeVocabToken(tok)
+                    }
+                }
+            }
+            docs[key] = IndexedDoc(
+                chatID: chatID, teamID: teamID, channelID: channelID,
+                messageID: m.id, sender: m.sender,
+                timestamp: m.timestamp, content: m.content)
+            var seen = Set<String>()
+            for tok in LocalSearchStore.tokenize("\(m.sender) \(m.content)") {
+                guard seen.insert(tok).inserted else { continue }
+                if postings[tok] == nil { added.insert(tok) }
+                postings[tok, default: []].append(key)
+            }
+        }
+        for tok in added { insertVocabToken(tok) }
+        return added
+    }
+
+    /// Drop one doc, unlinking only its own terms (never a full
+    /// postings walk). Unknown keys are no-ops.
+    mutating func removeDoc(chatID: String, messageID: String) -> Bool {
+        let key = LocalSearchStore.docKey(chatID: chatID, messageID: messageID)
+        guard let old = docs.removeValue(forKey: key) else { return false }
+        for tok in Set(LocalSearchStore.tokenize("\(old.sender) \(old.content)")) {
+            postings[tok]?.removeAll(where: { $0 == key })
+            if postings[tok]?.isEmpty == true {
+                postings.removeValue(forKey: tok)
+                removeVocabToken(tok)
+            }
+        }
+        return true
+    }
+
+    /// Fold another snapshot in (rebuild threads commit per thread).
+    mutating func merge(_ other: SearchSnapshot) {
+        for (key, doc) in other.docs { docs[key] = doc }
+        for (tok, keys) in other.postings { postings[tok, default: []].append(contentsOf: keys) }
+        for tok in other.vocab { insertVocabToken(tok) }
+    }
+
+    /// Rebuild the transient vocab from postings (load/removeAll/bulk).
+    mutating func rebuildVocab() {
+        vocab = postings.keys.sorted()
+    }
+
+    /// First index with `vocab[i] >= target` (binary insertion point).
+    nonisolated static func vocabInsertionIndex(_ vocab: [String], _ target: String) -> Int {
+        var lo = 0
+        var hi = vocab.count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if vocab[mid] < target { lo = mid + 1 } else { hi = mid }
+        }
+        return lo
+    }
+
+    mutating func insertVocabToken(_ tok: String) {
+        let i = Self.vocabInsertionIndex(vocab, tok)
+        guard i >= vocab.count || vocab[i] != tok else { return }
+        vocab.insert(tok, at: i)
+    }
+
+    mutating func removeVocabToken(_ tok: String) {
+        let i = Self.vocabInsertionIndex(vocab, tok)
+        guard i < vocab.count, vocab[i] == tok else { return }
+        vocab.remove(at: i)
+    }
 }
 
 public enum LocalSearchError: Error, Equatable, Sendable {
@@ -94,6 +190,13 @@ public final class LocalSearchStore: ObservableObject {
     private var snapshot = SearchSnapshot()
     /// Ranked doc keys for the active query (paging slices this).
     private var rankedKeys: [String] = []
+    /// True while the in-memory index differs from the last save
+    /// (exit-flush and debounced saves consult this — clean snapshots
+    /// never pay for an encode).
+    public private(set) var hasUnsavedChanges = false
+    /// Mutation stamp: a save only clears the dirty bit when nothing
+    /// mutated since its snapshot was captured.
+    private var mutationCount = 0
 
     public init() {}
 
@@ -116,57 +219,31 @@ public final class LocalSearchStore: ObservableObject {
 
     // MARK: - Index
 
-    static func docKey(chatID: String, messageID: String) -> String {
+    nonisolated static func docKey(chatID: String, messageID: String) -> String {
         "\(chatID)\n\(messageID)"
     }
 
     /// Merge messages into the index (re-indexing a doc replaces it).
-    /// Archived (decoded) and live messages index identically.
+    /// Archived (decoded) and live messages index identically. One
+    /// rerun per batch (never per doc), preserving the loaded window.
     public func index(
         chatID: String, teamID: String? = nil, channelID: String? = nil,
         messages: [ChatMessage]
     ) {
-        for m in messages {
-            let key = Self.docKey(chatID: chatID, messageID: m.id)
-            // Re-index: unlink the old doc's postings first so an edited
-            // message neither duplicates keys nor stays findable by stale words.
-            if let old = snapshot.docs[key] {
-                for tok in Set(Self.tokenize("\(old.sender) \(old.content)")) {
-                    snapshot.postings[tok]?.removeAll(where: { $0 == key })
-                    if snapshot.postings[tok]?.isEmpty == true {
-                        snapshot.postings.removeValue(forKey: tok)
-                    }
-                }
-            }
-            snapshot.docs[key] = IndexedDoc(
-                chatID: chatID, teamID: teamID, channelID: channelID,
-                messageID: m.id, sender: m.sender,
-                timestamp: m.timestamp, content: m.content)
-            var seen = Set<String>()
-            for tok in Self.tokenize("\(m.sender) \(m.content)") {
-                guard seen.insert(tok).inserted else { continue }
-                snapshot.postings[tok, default: []].append(key)
-            }
-        }
-        // Re-indexing invalidates the active window; re-run if one exists.
-        if !lastQuery.isEmpty {
-            runQuery(lastQuery)
-        }
+        guard !messages.isEmpty else { return }
+        snapshot.index(chatID: chatID, teamID: teamID, channelID: channelID, messages: messages)
+        hasUnsavedChanges = true
+        mutationCount += 1
+        rerunQuery()
     }
 
-    /// Drop one doc (local delete); unknown keys are a no-op.
+    /// Drop one doc (local delete), unlinking only its own terms;
+    /// unknown keys are a no-op. One rerun, preserving the window.
     public func remove(chatID: String, messageID: String) {
-        let key = Self.docKey(chatID: chatID, messageID: messageID)
-        guard snapshot.docs.removeValue(forKey: key) != nil else { return }
-        for tok in snapshot.postings.keys {
-            snapshot.postings[tok]?.removeAll(where: { $0 == key })
-            if snapshot.postings[tok]?.isEmpty == true {
-                snapshot.postings.removeValue(forKey: tok)
-            }
-        }
-        if !lastQuery.isEmpty {
-            runQuery(lastQuery)
-        }
+        guard snapshot.removeDoc(chatID: chatID, messageID: messageID) else { return }
+        hasUnsavedChanges = true
+        mutationCount += 1
+        rerunQuery()
     }
 
     /// DEMOLEAK: drop docs an old demo run indexed into the account's
@@ -187,7 +264,12 @@ public final class LocalSearchStore: ObservableObject {
                 snapshot.postings[tok] = kept
             }
         }
-        if !lastQuery.isEmpty { runQuery(lastQuery) }
+        // Bulk unlink: rebuild the transient vocab once (per-doc
+        // maintenance would re-sort per removal).
+        snapshot.rebuildVocab()
+        hasUnsavedChanges = true
+        mutationCount += 1
+        rerunQuery()
         return bad.count
     }
 
@@ -212,13 +294,17 @@ public final class LocalSearchStore: ObservableObject {
     func allMatches(for query: String) -> [String] {
         let terms = Self.tokenize(query)
         guard !terms.isEmpty else { return [] }
-        // Candidate keys per term (prefix expansion), then AND.
+        // Candidate keys per term (exact postings + sorted-prefix
+        // vocabulary range — never a full postings scan), then AND.
         var perTerm: [Set<String>] = []
         perTerm.reserveCapacity(terms.count)
         for term in terms {
             var keys = Set<String>()
-            for (tok, list) in snapshot.postings where tok.hasPrefix(term) {
-                keys.formUnion(list)
+            if let exact = snapshot.postings[term] { keys.formUnion(exact) }
+            var i = SearchSnapshot.vocabInsertionIndex(snapshot.vocab, term)
+            while i < snapshot.vocab.count, snapshot.vocab[i].hasPrefix(term) {
+                if let list = snapshot.postings[snapshot.vocab[i]] { keys.formUnion(list) }
+                i += 1
             }
             if keys.isEmpty { return [] } // one term unmatched => AND is empty
             perTerm.append(keys)
@@ -227,17 +313,20 @@ public final class LocalSearchStore: ObservableObject {
         for s in perTerm.dropFirst() { joint.formIntersection(s) }
         if joint.isEmpty { return [] }
         // Rank: exact-token hits beat prefix hits; then newest first.
-        func score(_ key: String) -> Int {
-            guard let doc = snapshot.docs[key] else { return 0 }
+        // Scores computed once (never retokenized per comparison).
+        var scores: [String: Int] = [:]
+        scores.reserveCapacity(joint.count)
+        for key in joint {
+            guard let doc = snapshot.docs[key] else { continue }
             let toks = Set(Self.tokenize("\(doc.sender) \(doc.content)"))
             var s = 0
             for term in terms {
-                if toks.contains(term) { s += 2 } else { s += 1 }
+                s += toks.contains(term) ? 2 : 1
             }
-            return s
+            scores[key] = s
         }
         return joint.sorted { a, b in
-            let sa = score(a), sb = score(b)
+            let sa = scores[a] ?? 0, sb = scores[b] ?? 0
             if sa != sb { return sa > sb }
             let ta = snapshot.docs[a]?.timestamp ?? ""
             let tb = snapshot.docs[b]?.timestamp ?? ""
@@ -399,24 +488,41 @@ public final class LocalSearchStore: ObservableObject {
 
     /// Load the default index when present; missing file = empty index
     /// (fresh install), corrupt file = thrown for Diagnostics surfacing.
-    public func loadDefault(for accountID: String = AccountProfile.defaultID) throws {
+    /// Read + decode run off the caller's thread.
+    public func loadDefault(for accountID: String = AccountProfile.defaultID) async throws {
         guard let url = Self.defaultIndexURL(for: accountID) else { return }
         guard FileManager.default.fileExists(atPath: url.path) else { return }
-        try load(from: url)
+        try await load(from: url)
     }
 
     /// Save to the default index path (creating the dir as needed).
-    public func saveDefault(for accountID: String = AccountProfile.defaultID) throws {
+    /// Encode + compress + write run off the caller's thread.
+    public func saveDefault(for accountID: String = AccountProfile.defaultID) async throws {
         guard let url = Self.defaultIndexURL(for: accountID) else { return }
         try FileManager.default.createDirectory(
             at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try save(to: url)
+        try await save(to: url)
+    }
+
+    /// Synchronous exit-flush to the default path (termination only —
+    /// the debounced async save may never run before quit). Skips clean
+    /// snapshots (no encode on the way out) and never conjures an index
+    /// file for an empty store.
+    public func flushDefault(for accountID: String = AccountProfile.defaultID) throws {
+        guard hasUnsavedChanges else { return }
+        guard let url = Self.defaultIndexURL(for: accountID) else { return }
+        guard FileManager.default.fileExists(atPath: url.path) || !snapshot.docs.isEmpty else { return }
+        try FileManager.default.createDirectory(
+            at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try flush(to: url)
     }
 
     /// Drop the whole index + query state (account switch re-points at
     /// another account's file; the store identity is stable).
     public func removeAll() {
         snapshot = SearchSnapshot()
+        hasUnsavedChanges = true
+        mutationCount += 1
         clear()
     }
 
@@ -454,18 +560,48 @@ public final class LocalSearchStore: ObservableObject {
         }
     }
 
-    /// Take `other`'s index wholesale (a finished rebuild swaps in); an
-    /// active query re-runs against it.
+    /// Fold one off-main-built partial snapshot in (rebuild threads
+    /// commit per thread; the vocab merges with them).
+    func mergeSnapshot(_ other: SearchSnapshot) {
+        snapshot.merge(other)
+    }
+
+    /// Take `other`'s index wholesale (a finished rebuild commits one
+    /// complete version, never partial deltas); an active query
+    /// re-runs against it, preserving the loaded window.
     public func adopt(_ other: LocalSearchStore) {
         snapshot = other.snapshot
-        rankedKeys = []
-        if !lastQuery.isEmpty {
-            runQuery(lastQuery)
+        hasUnsavedChanges = true
+        mutationCount += 1
+        rerunQuery()
+    }
+
+    /// Re-run the active query after an index delta (no-op without
+    /// one), preserving the loaded window: newly indexed messages must
+    /// not yank page 3 back to page 1. `rankedKeys` refreshes fully;
+    /// only the displayed slice is restored.
+    private func rerunQuery() {
+        guard !lastQuery.isEmpty else {
+            rankedKeys = []
+            return
+        }
+        let shown = hits.count
+        runQuery(lastQuery)
+        guard shown > hits.count else { return }
+        let page = Array(rankedKeys.prefix(shown)).compactMap { hit(for: $0) }
+        hits = page
+        if page.count < rankedKeys.count {
+            more = true
+            nextFrom = page.count
+        } else {
+            more = false
+            nextFrom = nil
         }
     }
 
-    /// Write the index snapshot to `url` (overwritten).
-    public func save(to url: URL) throws {
+    /// Pure OMIX frame builder (JSON encode + compress + framing):
+    /// runs on any thread over an immutable snapshot value.
+    nonisolated static func framedData(for snapshot: SearchSnapshot) throws -> Data {
         let codec = ArchiveCodec.resolve(ArchiveCodec.defaultCodec)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
@@ -488,22 +624,42 @@ public final class LocalSearchStore: ObservableObject {
         ArchiveIO.putU32(UInt32(comp.count), into: &out)
         ArchiveIO.putU32(UInt32(plain.count), into: &out)
         out.append(comp)
+        return out
+    }
+
+    /// Write the index snapshot to `url` (overwritten). The snapshot is
+    /// captured by value up front; encode + compress + write run off the
+    /// caller's thread (never the MainActor).
+    public func save(to url: URL) async throws {
+        let snap = snapshot
+        let mark = mutationCount
+        let data = try await Task.blocking { try Self.framedData(for: snap) }.value
         do {
-            try out.write(to: url, options: .atomic)
+            try data.write(to: url, options: .atomic)
         } catch {
             throw LocalSearchError.io("write \(url.path): \(error)")
         }
+        if mutationCount == mark { hasUnsavedChanges = false }
+    }
+
+    /// Synchronous exit-flush path (termination only — the debounced
+    /// async save may never run before quit): encode + write inline.
+    /// Everything else uses the async save.
+    public func flush(to url: URL) throws {
+        try Self.framedData(for: snapshot).write(to: url, options: .atomic)
+        hasUnsavedChanges = false
     }
 
     /// Replace the index with the snapshot at `url`.
-    public func load(from url: URL) throws {
-        try load(from: url, limits: .default)
+    public func load(from url: URL) async throws {
+        try await load(from: url, limits: .default)
     }
 
     /// Replace the index with the snapshot at `url` under explicit bounds.
     /// The file size is checked via attributes BEFORE the file is read, and
-    /// the declared snapshot size BEFORE it reaches the allocator.
-    public func load(from url: URL, limits: SearchIndexLimits) throws {
+    /// the declared snapshot size BEFORE it reaches the allocator. Read +
+    /// decode run off the caller's thread; the snapshot swaps in on it.
+    public func load(from url: URL, limits: SearchIndexLimits) async throws {
         let fileSize = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int) ?? 0
         guard fileSize >= 18 else {
             // Too small to hold a header: surface the precise failure below.
@@ -515,6 +671,18 @@ public final class LocalSearchStore: ObservableObject {
         guard fileSize <= limits.maxFileBytes else {
             throw LocalSearchError.corrupt("index size \(fileSize) exceeds limit \(limits.maxFileBytes)")
         }
+        let snap = try await Task.blocking {
+            try Self.decodedSnapshot(from: url, limits: limits)
+        }.value
+        snapshot = snap
+        snapshot.rebuildVocab()
+        hasUnsavedChanges = false
+        clear()
+    }
+
+    /// Pure snapshot reader (any thread): bounds-checked file read +
+    /// frame validation + decode.
+    nonisolated static func decodedSnapshot(from url: URL, limits: SearchIndexLimits) throws -> SearchSnapshot {
         let data: Data
         do {
             data = try Data(contentsOf: url)
@@ -545,10 +713,9 @@ public final class LocalSearchStore: ObservableObject {
             throw LocalSearchError.codec(e)
         }
         do {
-            snapshot = try JSONDecoder().decode(SearchSnapshot.self, from: plain)
+            return try JSONDecoder().decode(SearchSnapshot.self, from: plain)
         } catch {
             throw LocalSearchError.corrupt("bad snapshot JSON: \(error)")
         }
-        clear()
     }
 }

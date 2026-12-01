@@ -180,6 +180,10 @@ public final class ActivityStore: ObservableObject {
     /// Fired when the last unreviewed `.mention` for a chat is
     /// reviewed (App clears the MentionStore flag — no orphan flags).
     public var onMentionFlagsCleared: ((String) -> Void)?
+    /// Fired when a `.mention` row becomes unreviewed again (Activity
+    /// "Mark as Unread"). App re-flags the chat in MentionStore —
+    /// the mention is back in the review queue.
+    public var onMentionFlagged: ((String) -> Void)?
 
     public nonisolated static let defaultsKey = "omActivityV1"
     /// Per-account key (d1-accounts): default keeps the legacy key.
@@ -195,6 +199,12 @@ public final class ActivityStore: ObservableObject {
     private var reactionTotals: [String: Int] = [:]
     /// Item ids already counted by a dismissed rail badge (persisted).
     private var badgeSeen: Set<String>
+    /// Row ids of missed-call rows first seen via chat Event/Call
+    /// (vs call-history records or feed parses). The 180s caller
+    /// heuristic only merges across provenances: two distinct event
+    /// ids (or two record ids) are two calls. Persisted — a relaunch
+    /// replaying history must still merge into a live event row.
+    private var eventCallRowIDs: Set<String>
 
     /// Main-actor init (Swift 6): View inits are main-actor, so views
     /// can still take a default; the stored state is main-actor-isolated.
@@ -210,7 +220,11 @@ public final class ActivityStore: ObservableObject {
             initialValue: Self.load(defaults: defaults, key: key))
         self.badgeSeen = Set(
             defaults.stringArray(forKey: Self.badgeSeenKey(for: key)) ?? [])
+        self.eventCallRowIDs = Set(
+            defaults.stringArray(forKey: Self.callEventsKey(for: key)) ?? [])
     }
+
+    nonisolated static func callEventsKey(for key: String) -> String { key + ".callEvents" }
 
     // MARK: - Derived
 
@@ -363,8 +377,9 @@ public final class ActivityStore: ObservableObject {
             messageID: record.id)
         guard !items.contains(where: { $0.id == id }) else { return }
         // core-a: the same call may already be listed from its
-        // `Event/Call` chat event (same caller, near-same time).
-        guard !hasMissedCall(callerID: record.peer, at: record.startedAt) else { return }
+        // `Event/Call` chat event (same caller, near-same time) — a
+        // cross-path merge. A second record id is a second call.
+        guard !mergeableMissedCall(callerID: record.peer, at: record.startedAt, fromEvent: false) else { return }
         insert(ActivityItem(
             kind: .missedCall, chatID: record.thread,
             messageID: nil, actor: record.displayName,
@@ -375,38 +390,65 @@ public final class ActivityStore: ObservableObject {
     }
 
     /// Missed-call row from a chat `Event/Call` event (core-a). The
-    /// caller id rides `callerID` (MRI, CallRecord.peer parity). Known
-    /// event ids and a same-caller row within `missedCallWindow`
-    /// seconds (the CallRecord path saw it first) are no-ops.
+    /// caller id rides `callerID` (MRI, CallRecord.peer parity). A
+    /// known event id is the same sighting (no-op); a same-caller row
+    /// within `missedCallWindow` seconds merges only across paths
+    /// (the CallRecord path saw this call first) — a second event id
+    /// is a second call.
     public func noteMissedCall(
         chatID: String, eventID: String, callerID: String, actor: String,
         chatName: String, at: Date = Date()
     ) {
+        let id = ActivityItem.makeID(
+            kind: .missedCall, chatID: chatID, messageID: eventID)
+        // Stable identity first: a re-delivered event is the same
+        // sighting, whatever the caller heuristic says.
+        guard !items.contains(where: { $0.id == id }) else { return }
         let stamp = Self.stamp(at)
-        guard !hasMissedCall(callerID: callerID, at: stamp) else { return }
+        guard !mergeableMissedCall(callerID: callerID, at: stamp, fromEvent: true) else { return }
         let when = CallRecord.displayTime(for: at)
         insert(ActivityItem(
             kind: .missedCall, chatID: chatID, messageID: nil,
             actor: actor, chatName: chatName.isEmpty ? actor : chatName,
             snippet: "Missed call · \(when)", at: stamp,
-            id: ActivityItem.makeID(kind: .missedCall, chatID: chatID, messageID: eventID),
+            id: id,
             callerID: callerID))
+        eventCallRowIDs.insert(id)
+        saveCallEvents()
     }
 
     /// Seconds within which two missed-call rows for one caller are the
     /// same call (invitation stamp vs chat-event arrival).
     public nonisolated static let missedCallWindow: UInt64 = 180
 
-    private func hasMissedCall(callerID: String, at: UInt64) -> Bool {
+    /// Same-caller missed-call row within the merge window whose
+    /// provenance differs from the incoming sighting (event vs
+    /// record/feed): the two paths saw one call. Same-provenance
+    /// rows never match — two distinct event ids (or record ids) are
+    /// two calls, even seconds apart. The stable row id is checked by
+    /// the caller first; this is only the cross-path fallback.
+    private func mergeableMissedCall(callerID: String, at: UInt64, fromEvent: Bool) -> Bool {
         let want = callerID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !want.isEmpty else { return false }
         return items.contains { item in
             guard item.kind == .missedCall,
                   let c = item.callerID?.lowercased(), c == want
             else { return false }
+            if fromEvent == eventCallRowIDs.contains(item.id) { return false }
             let gap = item.at > at ? item.at - at : at - item.at
             return gap <= Self.missedCallWindow
         }
+    }
+
+    /// Prune event-call provenance to live rows and persist it (the
+    /// badgeSeen precedent). No-op when the demo store is in memory.
+    private func saveCallEvents() {
+        let live = Set(items.lazy.map(\.id))
+        eventCallRowIDs.formIntersection(live)
+        guard persists else { return }
+        defaults.set(
+            Array(eventCallRowIDs).sorted(),
+            forKey: Self.callEventsKey(for: key))
     }
 
     /// Explicit history seam: owner mentions (display-name backup) and
@@ -472,12 +514,14 @@ public final class ActivityStore: ObservableObject {
     }
 
     /// Undo a review (Activity context menu "Mark as Unread"). Unknown
-    /// or already-unreviewed ids are a no-op.
+    /// or already-unreviewed ids are a no-op. A `.mention` row back in
+    /// the queue re-flags its chat (the reverse of the clear hook).
     public func markUnreviewed(id: String) {
         guard let i = items.firstIndex(where: { $0.id == id }) else { return }
         guard items[i].reviewed else { return }
         items[i].reviewed = false
         save()
+        if items[i].kind == .mention { onMentionFlagged?(items[i].chatID) }
     }
 
     /// Opening a chat reviews its items (called alongside
@@ -778,26 +822,43 @@ public final class ActivityStore: ObservableObject {
     /// Last feed read failure (quiet inline notice); nil after a good read.
     @Published public private(set) var lastError: String?
     private var refreshing = false
+    /// A refresh requested while `refreshing`: the in-flight read runs
+    /// one trailing pass instead of dropping the request.
+    private var refreshAgain = false
 
     /// Fetch the feed and merge it in. A failure keeps every row and
     /// only sets `lastError` — never blanks the list, never demo.
+    /// A malformed page throws out of the parser (never a silent
+    /// `[]`), so the error surfaces here instead of clearing rows.
+    /// Overlapping refreshes coalesce: a request arriving mid-read
+    /// runs one trailing read after (never dropped, never stacked).
     public func refresh() async {
-        guard let reader = feedReader, !refreshing else { return }
+        guard feedReader != nil else { return }
+        if refreshing {
+            refreshAgain = true
+            return
+        }
         refreshing = true
         defer { refreshing = false }
-        do {
-            let fetched = try await ChatListViewModel.offPool { try reader() }
-            adoptFeed(fetched)
-            if lastError != nil { lastError = nil }
-        } catch {
-            let text = "\(error)"
-            if lastError != text { lastError = text }
-        }
+        repeat {
+            refreshAgain = false
+            let reader = feedReader
+            do {
+                let fetched = try await ChatListViewModel.offPool { try reader!() }
+                adoptFeed(fetched)
+                if lastError != nil { lastError = nil }
+            } catch {
+                let text = "\(error)"
+                if lastError != text { lastError = text }
+            }
+        } while refreshAgain
     }
 
     /// Merge one feed read: new rows land, known rows keep their local
     /// state (a row reviewed here stays reviewed; a row the feed marks
     /// read becomes reviewed), rows the feed no longer lists stay.
+    /// Chats whose last unreviewed mention resolved — reviewed in the
+    /// feed, or evicted by the cap — clear their MentionStore flag.
     /// Publishes only when something changed (no reload flash).
     public func adoptFeed(_ fetched: [ActivityItem]) {
         var merged = items
@@ -819,9 +880,20 @@ public final class ActivityStore: ObservableObject {
         }
         merged.sort { $0.at == $1.at ? $0.id < $1.id : $0.at > $1.at }
         if merged.count > Self.maxItems { merged = Array(merged.prefix(Self.maxItems)) }
+        // Feed-driven reconciliation (the manual-review hook parity):
+        // chats holding no unreviewed mention after this merge clear.
+        let before = Self.mentionChats(in: items)
+        let after = Self.mentionChats(in: merged)
         guard merged != items else { return }
         items = merged
         save()
+        for chatID in before.subtracting(after) { onMentionFlagsCleared?(chatID) }
+    }
+
+    /// Chats holding an unreviewed `.mention` row (MentionStore flag
+    /// parity — blasts never flag).
+    private static func mentionChats(in rows: [ActivityItem]) -> Set<String> {
+        Set(rows.lazy.filter { !$0.reviewed && $0.kind == .mention }.map(\.chatID))
     }
 
     /// d1-accounts (A4): drop every identity-bound row and re-key to
@@ -835,8 +907,10 @@ public final class ActivityStore: ObservableObject {
         items = []
         reactionTotals = [:]
         badgeSeen = []
+        eventCallRowIDs = []
         items = Self.load(defaults: defaults, key: newKey)
         badgeSeen = Set(defaults.stringArray(forKey: Self.badgeSeenKey(for: newKey)) ?? [])
+        eventCallRowIDs = Set(defaults.stringArray(forKey: Self.callEventsKey(for: newKey)) ?? [])
     }
 
     // MARK: - Persistence

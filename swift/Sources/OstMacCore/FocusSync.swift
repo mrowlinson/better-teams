@@ -70,6 +70,15 @@ public final class FocusSyncStore: ObservableObject {
     @Published public private(set) var focusActive = false
     /// Last probe failure (cleared on the next successful read).
     @Published public private(set) var error: String?
+    /// Minimum probe spacing: the Focus observation is cached, so a
+    /// message burst shares one disk read (steady state already
+    /// cadences on the 2s tick).
+    public static let minProbeInterval: TimeInterval = 2
+    /// Disk probes performed (measurement: bursts must not multiply
+    /// this; session-only, never persisted).
+    public private(set) var probeCount = 0
+    /// Last probe instant (session-only; tests pin it with `now`).
+    private var lastProbeAt: Date?
 
     /// Main-actor init (Swift 6): View inits are main-actor, so views
     /// can still take a default; the stored state is main-actor-isolated.
@@ -101,7 +110,17 @@ public final class FocusSyncStore: ObservableObject {
     /// to inactive and the error is recorded (never stuck quiet).
     /// State flips and probe failures log one [focus-sync] line each
     /// (gap-g5 live-observation hook; idle ticks stay silent).
-    public func refresh() {
+    /// Disabled sync never probes (no file read for a feature the
+    /// owner turned off); rapid calls share the cached observation
+    /// (bursts cost one probe per interval, never one per call).
+    public func refresh(now: Date = Date()) {
+        // Skip disabled: no probe, no publish, no error touch.
+        guard syncEnabled else { return }
+        guard lastProbeAt == nil
+            || now.timeIntervalSince(lastProbeAt!) >= Self.minProbeInterval
+        else { return }
+        lastProbeAt = now
+        probeCount += 1
         let reader = reader
         do {
             let active = try reader()

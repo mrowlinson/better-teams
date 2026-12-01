@@ -16,10 +16,11 @@
 // adopt the echo into PresenceStore.own).
 //
 // Failure (ost non-critical rule): a failed scheduled set records
-// `error`, retries at most once per window (no retry storm), never
-// clears the last good `own`, never touches peers. Failure budgets
-// reset on window change. Applied state is session-only; sign-out
-// clears it via clearApplied() (next to PresenceStore.clear()).
+// `error`, retries at most once per window occurrence (backed off, no
+// retry storm), never clears the last good `own`, never touches peers.
+// Failure budgets reset on window change and across recurrences.
+// Applied state is session-only; sign-out clears it via clearApplied()
+// (next to PresenceStore.clear()).
 import Foundation
 
 /// One schedule entry: a quiet-style window + the status to hold while
@@ -57,13 +58,23 @@ public final class PresenceScheduleStore: ObservableObject {
     public static let refreshInterval: TimeInterval = 50 * 60
     /// Attempts per window before the window holds (1 + 1 retry).
     public static let maxAttemptsPerWindow = 2
+    /// Minimum gap between attempts in one occurrence (no 2s retry
+    /// storm; transitions are never delayed — only retries wait).
+    public static let retryBackoff: TimeInterval = 60
 
     private let defaults: UserDefaults
     private let setFetcher: PresenceStore.SetFetcher
     /// Echo adoption target (own dot); nil in unit tests.
     private weak var presence: PresenceStore?
-    /// Failed attempts by entry id (budgets reset on window change).
-    private var failures: [UUID: Int] = [:]
+    /// Failed attempts by occurrence key (entry id + opening day —
+    /// budgets reset on window change AND across recurrences, so a
+    /// daily entry failing twice Monday retries fresh Tuesday).
+    private var failures: [String: Int] = [:]
+    /// Last attempt instant (drives the retry backoff; success has its
+    /// own stamp — a success timestamp never delays a retry).
+    private var lastAttemptAt: Date?
+    /// Bumps on sign-out: in-flight results from a dead session drop.
+    private var generation = 0
     /// Manual-pause arm: schedule holds while the active entry equals
     /// this id (contract (i) — cleared at the next boundary).
     private var pausedEntryID: UUID?
@@ -136,8 +147,12 @@ public final class PresenceScheduleStore: ObservableObject {
     }
 
     /// First enabled entry whose window contains `date` (list order).
+    /// Nil while the schedule itself is off — a disabled schedule owns
+    /// nothing, so a matching window on a schedule the owner turned off
+    /// never holds idle logic (or arms manual pauses).
     public func activeEntry(at date: Date = Date(), calendar: Calendar = .current) -> PresenceScheduleEntry? {
-        entries.first { $0.window.contains(date, calendar: calendar) }
+        guard enabled else { return nil }
+        return entries.first { $0.window.contains(date, calendar: calendar) }
     }
 
     /// Tick the applier (app 2s tick; idle = no-op, no publishes).
@@ -152,16 +167,25 @@ public final class PresenceScheduleStore: ObservableObject {
             if pausedEntryID != nil { pausedEntryID = nil }
             return
         }
+        // Per-occurrence budgets: only the current occurrence's
+        // counter survives (bounds the map; recurrences start fresh).
+        let key = failureKey(entry: active, now: now, calendar: calendar)
+        failures = failures[key].map { [key: $0] } ?? [:]
         // Boundary crossed (or pause never armed): resume.
         if pausedEntryID != nil, pausedEntryID != active.id { pausedEntryID = nil }
         // Contract (i): manual set holds until the next boundary.
         if pausedEntryID == active.id { return }
-        if active.id == appliedEntryID {
+        // Failure budget: initial + one retry per occurrence, then hold.
+        if (failures[key] ?? 0) >= Self.maxAttemptsPerWindow { return }
+        if (failures[key] ?? 0) > 0 {
+            // Retry of this occurrence's failed attempt: back off (no
+            // 2s retry storm). A success timestamp never gates a retry
+            // — only the attempt instant does.
+            if let last = lastAttemptAt, now.timeIntervalSince(last) < Self.retryBackoff { return }
+        } else if active.id == appliedEntryID {
             // Same window: re-set only past the refresh line.
             if let last = lastSetAt, now.timeIntervalSince(last) < Self.refreshInterval { return }
         }
-        // Failure budget: initial + one retry per window, then hold.
-        if (failures[active.id] ?? 0) >= Self.maxAttemptsPerWindow { return }
         // Ghost (f1-ghost): the applier still runs to this point, then
         // holds the write (counted) — no applied arming, no budget
         // spend, so the CURRENT window fires on lift (no stale replay).
@@ -172,7 +196,7 @@ public final class PresenceScheduleStore: ObservableObject {
         // Truth lock (top10-presence): same hold shape as ghost (the
         // CURRENT window fires on lift — no stale replay, no spend).
         if externalHold?() == true { return }
-        fire(entry: active, now: now)
+        fire(entry: active, key: key, now: now)
     }
 
     /// Note a manual picker set (via PresenceStore.manualSetHook).
@@ -186,13 +210,16 @@ public final class PresenceScheduleStore: ObservableObject {
 
     /// Drop session state after sign-out (fail closed; the schedule
     /// resumes clean on the next tick). Entries + toggle persist.
+    /// In-flight results from the dead session drop on landing.
     public func clearApplied() {
+        generation += 1
         appliedEntryID = nil
         lastSetAt = nil
         lastStatus = nil
         error = nil
         pausedEntryID = nil
         failures = [:]
+        lastAttemptAt = nil
     }
 
     /// Add an entry (false at the cap — caller shows refusal text).
@@ -213,27 +240,55 @@ public final class PresenceScheduleStore: ObservableObject {
     /// never double-fire); the result completes async. S3: the privacy
     /// toggle is enforced here (the last write), not just in the UI —
     /// a held window re-fires on re-enable.
-    private func fire(entry: PresenceScheduleEntry, now: Date) {
+    private func fire(entry: PresenceScheduleEntry, key: String, now: Date) {
         if let privacy, !privacy.broadcastPresence { return }
         inflight = true
-        appliedEntryID = entry.id
+        lastAttemptAt = now
+        let gen = generation
         let fetcher = setFetcher
         let want = entry.status.rawValue
         Task {
             defer { inflight = false }
             do {
                 let resp = try await Task.blocking { try fetcher(want) }.value
-                failures[entry.id] = 0
+                // Signed out mid-flight: drop the stale result on
+                // landing (never adopt, log, or arm from a dead
+                // session) — the guard sits past the fetch, never
+                // before it.
+                guard gen == generation else { return }
+                failures.removeValue(forKey: key)
+                // Confirmed-only transitions: applied state, the success
+                // stamp, and the truth-log hook land on success — a
+                // failed set arms nothing and delays nothing.
+                appliedEntryID = entry.id
                 lastSetAt = now
                 lastStatus = entry.status
                 error = nil
                 presence?.adoptOwn(resp)
                 onApplied?(entry.status)
             } catch {
-                failures[entry.id, default: 0] += 1
+                // Stale failures neither spend budget nor surface errors.
+                guard gen == generation else { return }
+                failures[key, default: 0] += 1
                 self.error = String(describing: error)
             }
         }
+    }
+
+    /// Failure-budget key: entry id + the day its current occurrence
+    /// opened (the morning arm of an overnight window belongs to the
+    /// opening day). One budget per entry per occurrence.
+    private func failureKey(entry: PresenceScheduleEntry, now: Date, calendar: Calendar) -> String {
+        var day = now
+        // Morning arm of an overnight window opened yesterday.
+        if entry.window.isOvernight,
+           QuietHoursWindow.minutes(of: now, calendar: calendar)
+            < QuietHoursWindow.norm(entry.window.endMinutes)
+        {
+            day = calendar.date(byAdding: .day, value: -1, to: now) ?? now
+        }
+        let dayStart = calendar.startOfDay(for: day)
+        return "\(entry.id.uuidString):\(Int(dayStart.timeIntervalSince1970))"
     }
 
     /// An edit (or add/remove) that changes which entry is active, or the
@@ -251,7 +306,9 @@ public final class PresenceScheduleStore: ObservableObject {
         if appliedEntryID != nil { appliedEntryID = nil }
         if lastSetAt != nil { lastSetAt = nil }
         pausedEntryID = nil
-        if let newActive { failures[newActive.id] = 0 }
+        if let newActive {
+            failures.removeValue(forKey: failureKey(entry: newActive, now: clock(), calendar: clockCalendar))
+        }
     }
 
     private func persistEntries() {

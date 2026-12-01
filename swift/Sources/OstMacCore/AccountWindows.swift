@@ -159,23 +159,46 @@ struct AccountWindowRunner: AccountCoreRunner {
     let onResumed: @Sendable () -> Void
 
     func run<T>(_ op: () throws -> T, accountID: String?) throws -> T {
-        // wasLive is sampled outside the claim (the stop must precede
-        // the flip); the restart below rechecks that the feed is still
-        // stopped, so a stale sample can only skip a restart another
-        // window's afterRestore already performed — never start one
-        // early or miss one owed.
-        let wasLive = feed.currentState != .stopped
-        if wasLive { feed.stop() }
-        return try gate.run(
-            under: accountID, op,
-            flip: flip) {
-                if wasLive, !halted.isSet,
-                   feed.currentState == .stopped
-                {
-                    feed.start()
-                    onResumed()
+        // msg-b02 B04: the pause lives INSIDE the gate claim (via
+        // onClaimed, before the first flip), so two overlapping window
+        // ops cannot interleave stop/flip/start. The restart runs in
+        // afterRestore after verified restoration — even when the op
+        // failed — and never after halt/desync (the gate skips
+        // afterRestore when restoration is unverified).
+        var didPause = false
+        do {
+            return try gate.run(
+                under: accountID, op,
+                flip: flip,
+                onClaimed: {
+                    if feed.currentState != .stopped {
+                        feed.stop()
+                        didPause = true
+                    }
+                }) {
+                    if didPause, !halted.isSet,
+                       feed.currentState == .stopped
+                    {
+                        feed.start()
+                        onResumed()
+                    }
                 }
+        } catch let e as AccountGateError {
+            // Fail closed (review-acc1 A3 shape): a refused op leaves
+            // the feed stopped — a desynchronized or unseeded gate must
+            // never keep polling an unconfirmed profile. Stopping here
+            // (no flip ran, no restart follows) cannot race a flip.
+            switch e {
+            case .desynchronized, .unknownProfile:
+                if feed.currentState != .stopped {
+                    feed.stop()
+                }
+            case .explicitTargetUnsupported, .unexpectedProfile,
+                 .nestedProfileConflict, .busy:
+                break
             }
+            throw e
+        }
     }
 }
 

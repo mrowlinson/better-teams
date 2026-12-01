@@ -399,8 +399,15 @@ public final class PresenceTruthStore: ObservableObject {
     private var idleArmed = false
     /// Set in flight (synchronous guard: ticks never stack network).
     private var inflight = false
-    /// Last auto-set tick (reassert cooldown + PT1H refresh).
+    /// Last CONFIRMED auto-set (drives the PT1H grant refresh).
     private var lastAutoSetAt: Date?
+    /// Last attempt, success or failure (drives the reassert
+    /// cooldown — split from the success stamp so a success
+    /// timestamp never delays a retry, nor a failure the refresh).
+    private var lastAttemptAt: Date?
+    /// Bumps on sign-out: completions from a dead session drop (never
+    /// adopt, log, or arm from a stale write).
+    private var generation = 0
     /// Adopted extra device rows (tests, previews, future core).
     private var adoptedDevices: [PresenceDevice] = []
     /// Lock/sleep flags (AppState observers; tests set directly).
@@ -651,8 +658,8 @@ public final class PresenceTruthStore: ObservableObject {
         let drifted = echo != locked.status.availability
         let refreshDue = lastAutoSetAt == nil
             || now.timeIntervalSince(lastAutoSetAt!) >= PresenceScheduleStore.refreshInterval
-        let cooled = lastAutoSetAt == nil
-            || now.timeIntervalSince(lastAutoSetAt!) >= Self.reassertCooldown
+        let cooled = lastAttemptAt == nil
+            || now.timeIntervalSince(lastAttemptAt!) >= Self.reassertCooldown
         if drifted, cooled {
             fire(
                 status: locked.status, cause: .reaffirm,
@@ -671,6 +678,12 @@ public final class PresenceTruthStore: ObservableObject {
         let idle = activity().isIdleLike
         let echo = presence?.own?.availability
         if idle, autoAway, echo == PresenceStatus.available.availability {
+            // Reassert cooldown (locked-tick parity): a failed away
+            // write retries on cooldown, not every 2s tick. Restore is
+            // arm-driven below, never throttled by this.
+            guard lastAttemptAt == nil
+                || now.timeIntervalSince(lastAttemptAt!) >= Self.reassertCooldown
+            else { return }
             fire(
                 status: .away, cause: .idle, note: activitySummary,
                 undo: .available, now: now)
@@ -725,8 +738,11 @@ public final class PresenceTruthStore: ObservableObject {
     }
 
     /// Drop session state after sign-out (fail closed). The persisted
-    /// lock goes too — status belongs to the account.
+    /// lock goes too — status belongs to the account. In-flight
+    /// results from the dead session drop on landing (never re-adopt
+    /// stale presence after a clear).
     public func clearSession() {
+        generation += 1
         lock = nil
         persistLock()
         entries = []
@@ -739,6 +755,7 @@ public final class PresenceTruthStore: ObservableObject {
         manualNotedAt = nil
         idleArmed = false
         error = nil
+        lastAttemptAt = nil
     }
 
     // MARK: Private
@@ -818,27 +835,44 @@ public final class PresenceTruthStore: ObservableObject {
         guard liveWrites, !inflight else { return }
         inflight = true
         pendingEcho = status.availability
-        lastAutoSetAt = now
-        // Lock placements log at the call site (with duration detail);
-        // every other fire logs here.
-        if cause != .lock {
-            let from = presence?.own?.availability ?? lastSeen?.avail ?? ""
-            appendLog(from: from, to: status.availability, cause: cause, note: note, undo: undo, now: now)
-        }
-        if let undo {
-            undoOffer = PresenceUndoOffer(
-                status: undo, text: "\(cause.label) set \(status.title) — back to \(undo.title)?",
-                expiresAt: now.addingTimeInterval(Self.undoWindow))
-        }
+        lastAttemptAt = now
+        let gen = generation
+        // Log baseline read now (the success block stamps it): the
+        // echo could move while the write is in flight.
+        let from = presence?.own?.availability ?? lastSeen?.avail ?? ""
         let fetcher = setFetcher
         let want = status.rawValue
         Task {
             defer { inflight = false }
             do {
                 let resp = try await Task.blocking { try fetcher(want) }.value
+                // Signed out mid-flight: drop the stale result on
+                // landing (never adopt, log, or arm from a dead
+                // session) — the guard sits past the fetch, never
+                // before it.
+                guard gen == generation else { return }
+                // Confirmed-only transitions: the success stamp, the
+                // log, and the undo offer land on success — a failed
+                // write leaves no phantom entry and no undo. (Lock
+                // placements log at the call site with duration
+                // detail; this skips that cause as before.) Ordered
+                // before the echo adoption so an echo-wait implies the
+                // log landed.
+                lastAutoSetAt = now
+                if cause != .lock {
+                    appendLog(from: from, to: status.availability, cause: cause, note: note, undo: undo, now: now)
+                }
+                if let undo {
+                    undoOffer = PresenceUndoOffer(
+                        status: undo, text: "\(cause.label) set \(status.title) — back to \(undo.title)?",
+                        expiresAt: now.addingTimeInterval(Self.undoWindow))
+                }
                 error = nil
                 presence?.adoptOwn(resp)
             } catch {
+                // Stale failures neither release a live arm nor surface
+                // errors from a dead session.
+                guard gen == generation else { return }
                 // No echo is coming — release the arm so a later genuine
                 // server move isn't consumed as ours (only when the arm
                 // is still this fire's; a schedule note may own it now).

@@ -175,10 +175,10 @@ final class LocalSearchTests: XCTestCase {
         store.index(chatID: "c1", teamID: "t1", messages: Self.seedMessages())
         await store.search(query: "ship")
         let before = store.hits
-        try store.save(to: url)
+        try await store.save(to: url)
         // New instance, same query → same hits (acceptance 6).
         let reopened = LocalSearchStore()
-        try reopened.load(from: url)
+        try await reopened.load(from: url)
         XCTAssertEqual(reopened.docCount, 5)
         await reopened.search(query: "ship")
         XCTAssertEqual(reopened.hits, before)
@@ -192,8 +192,11 @@ final class LocalSearchTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: url) }
         try! Data("XXXX0123456789abcdef".utf8).write(to: url)
         let store = LocalSearchStore()
-        XCTAssertThrowsError(try store.load(from: url)) { e in
-            XCTAssertEqual(e as? LocalSearchError, .badMagic)
+        do {
+            try await store.load(from: url)
+            XCTFail("expected badMagic")
+        } catch {
+            XCTAssertEqual(error as? LocalSearchError, .badMagic)
         }
     }
 
@@ -339,5 +342,72 @@ final class LocalSearchTests: XCTestCase {
         await run.wait()
         XCTAssertEqual(run.outcome, .cancelled)
         XCTAssertEqual(live.docCount, 3, "control: live index untouched")
+    }
+
+    // MARK: misc3 P2-6: window-preserving reruns, own-terms unlink, dirty flush
+
+    func testRerunPreservesLoadedWindow() async {
+        // Indexing into an active query must not yank page 3 back to
+        // page 1: the loaded window is restored after the re-run.
+        let store = LocalSearchStore()
+        var msgs: [ChatMessage] = []
+        for i in 0 ..< 60 {
+            msgs.append(Self.msg(
+                "\(4000 + i)", "James Mercer",
+                String(format: "2026-09-%02dT08:00:00Z", 1 + (i % 22)),
+                "weekly sync notes number \(i) for the team"))
+        }
+        store.index(chatID: "c1", messages: msgs)
+        await store.search(query: "sync")
+        XCTAssertEqual(store.total, 60)
+        await store.loadMore()
+        XCTAssertEqual(store.hits.count, 50)
+        store.index(chatID: "c1", messages: [
+            Self.msg("9999", "James Mercer", "2026-09-30T08:00:00Z", "one more sync note")])
+        XCTAssertEqual(store.total, 61)
+        XCTAssertEqual(store.hits.count, 50, "a delta re-run preserves the loaded window")
+        XCTAssertTrue(store.more)
+        await store.loadMore()
+        XCTAssertEqual(store.hits.count, 61)
+        XCTAssertFalse(store.more)
+        XCTAssertEqual(Set(store.hits.map(\.id)).count, 61)
+    }
+
+    func testRemoveUnlinksOnlyItsTerms() async {
+        // Single-doc delete unlinks the doc's own terms (never a full
+        // postings walk): emptied postings prune and prefix search
+        // drops the removed token while keeping shared ones.
+        let store = LocalSearchStore()
+        store.index(chatID: "c1", messages: [
+            Self.msg("1", "Ann", "2026-01-01T00:00:00Z", "alpha bravo"),
+            Self.msg("2", "Bob", "2026-01-02T00:00:00Z", "alpha charlie"),
+        ])
+        XCTAssertEqual(store.snapshotPostingCount(for: "bravo"), 1)
+        store.remove(chatID: "c1", messageID: "1")
+        XCTAssertEqual(store.docCount, 1)
+        XCTAssertEqual(store.snapshotPostingCount(for: "bravo"), 0)
+        XCTAssertEqual(store.snapshotPostingCount(for: "alpha"), 1)
+        await store.search(query: "br")
+        XCTAssertTrue(store.hits.isEmpty)
+        await store.search(query: "alpha")
+        XCTAssertEqual(store.hits.count, 1)
+    }
+
+    func testDirtyBitAndFlush() async throws {
+        // Mutations mark the snapshot dirty; the exit flush persists
+        // and clears it (clean snapshots never pay for an encode).
+        let url = tmpURL("flush")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let store = LocalSearchStore()
+        XCTAssertFalse(store.hasUnsavedChanges)
+        store.index(chatID: "c1", messages: [
+            Self.msg("1", "Ann", "2026-01-01T00:00:00Z", "hello")])
+        XCTAssertTrue(store.hasUnsavedChanges)
+        try store.flush(to: url)
+        XCTAssertFalse(store.hasUnsavedChanges)
+        let reopened = LocalSearchStore()
+        try await reopened.load(from: url)
+        XCTAssertEqual(reopened.docCount, 1)
+        XCTAssertFalse(reopened.hasUnsavedChanges)
     }
 }

@@ -84,28 +84,32 @@ final class ArchiveLimitsConfigTests: XCTestCase {
         let url = tmpURL("idxfile", ext: "idx")
         defer { try? FileManager.default.removeItem(at: url) }
         let store = LocalSearchStore()
-        try store.save(to: url)
-        XCTAssertThrowsError(
-            try LocalSearchStore().load(from: url, limits: SearchIndexLimits(maxFileBytes: 10))) { e in
-                guard case LocalSearchError.corrupt = e else {
-                    return XCTFail("expected .corrupt, got \(e)")
-                }
+        try await store.save(to: url)
+        do {
+            try await LocalSearchStore().load(from: url, limits: SearchIndexLimits(maxFileBytes: 10))
+            XCTFail("expected .corrupt")
+        } catch {
+            guard case LocalSearchError.corrupt = error else {
+                return XCTFail("expected .corrupt, got \(error)")
             }
+        }
     }
 
     func testSearchIndexSnapshotLimitEnforced() async throws {
         let url = tmpURL("idxsnap", ext: "idx")
         defer { try? FileManager.default.removeItem(at: url) }
         let store = LocalSearchStore()
-        try store.save(to: url)
-        XCTAssertThrowsError(
-            try LocalSearchStore().load(from: url, limits: SearchIndexLimits(maxSnapshotBytes: 10))) { e in
-                guard case LocalSearchError.corrupt = e else {
-                    return XCTFail("expected .corrupt, got \(e)")
-                }
+        try await store.save(to: url)
+        do {
+            try await LocalSearchStore().load(from: url, limits: SearchIndexLimits(maxSnapshotBytes: 10))
+            XCTFail("expected .corrupt")
+        } catch {
+            guard case LocalSearchError.corrupt = error else {
+                return XCTFail("expected .corrupt, got \(error)")
             }
+        }
         let reopened = LocalSearchStore()
-        try reopened.load(from: url)
+        try await reopened.load(from: url)
         XCTAssertEqual(reopened.docCount, store.docCount)
     }
 }

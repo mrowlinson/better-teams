@@ -97,12 +97,16 @@ public extension AccountProfileGate {
     @discardableResult
     func sendVerified(
         chatID: String, text: String, accountID: String?,
-        flip: @escaping @Sendable (String) throws -> ProfileResponse
+        flip: @escaping @Sendable (String) throws -> ProfileResponse,
+        onClaimed: (() -> Void)? = nil,
+        afterRestore: (() -> Void)? = nil
     ) throws -> SendPipeline.PostReceipt {
         try run(
             under: accountID,
             { try SendPipeline.postVerified(chatID: chatID, text: text) },
-            flip: flip)
+            flip: flip,
+            onClaimed: onClaimed,
+            afterRestore: afterRestore)
     }
 }
 
@@ -165,13 +169,20 @@ public final class AccountProfileGate: @unchecked Sendable {
     private var lastFlipErrorValue: String?
     private var claimThread: Thread?
     private var claimTarget: String?
+    /// Explicit claim phases (msg-b02 B03): reentrant work during
+    /// restoration must not inherit the flip-to target.
+    private enum ClaimPhase: Sendable { case idle, flippingTo, running, restoring, afterRestore }
+    private var claimPhase: ClaimPhase = .idle
 
     public init() {}
 
     /// Seed the recorded active profile (App init, from the restored
     /// AccountStore — the one truth the gate can't read itself).
+    /// Initialization-only (msg-b02 B03): later calls are ignored so a
+    /// stray re-seed can never mask a desynchronized record.
     public func seed(_ accountID: String) {
         cond.lock(); defer { cond.unlock() }
+        guard active == nil else { return }
         active = accountID
     }
 
@@ -213,6 +224,7 @@ public final class AccountProfileGate: @unchecked Sendable {
     private func releaseLocked() {
         claimThread = nil
         claimTarget = nil
+        claimPhase = .idle
         cond.signal()
     }
 
@@ -265,8 +277,14 @@ public final class AccountProfileGate: @unchecked Sendable {
     ///
     /// Refusals (nothing ran on the core): desynchronized gate,
     /// explicit target while unseeded, same-thread reentry under a
-    /// different target. A failed flip-TO aborts before the op (the
-    /// record stands). When the op SUCCEEDS but the flip-back fails
+    /// different target. A failed flip-TO restores and verifies the
+    /// previous profile when the core may have moved, else marks the
+    /// gate desynchronized (msg-b02 B03). `onClaimed` runs inside the
+    /// claim after acquisition but before the flip-TO (msg-b02 B04:
+    /// the feed pause belongs there, never before the acquire).
+    /// `afterRestore` runs inside the claim after every verified
+    /// restoration — success and op-failure alike — never after a
+    /// desynchronization. When the op SUCCEEDS but the flip-back fails
     /// twice, the op's result is discarded and a desynchronized error
     /// throws instead — the caller must surface it, never silently
     /// retry the op (retrying an already successful write is not
@@ -276,6 +294,7 @@ public final class AccountProfileGate: @unchecked Sendable {
     public func run<T>(
         under accountID: String?, _ op: () throws -> T,
         flip: (String) throws -> ProfileResponse,
+        onClaimed: (() -> Void)? = nil,
         afterRestore: (() -> Void)? = nil
     ) throws -> T {
         let target = norm(accountID ?? "")
@@ -298,32 +317,71 @@ public final class AccountProfileGate: @unchecked Sendable {
         }
         while claimThread != nil { cond.wait() }
         if let d = desyncMessage {
+            // Refusal without acquiring: wake the next waiter, else a
+            // queued recovery switch sleeps forever (msg-b02 B03).
+            cond.broadcast()
             cond.unlock()
             throw AccountGateError.desynchronized(d)
         }
         if !target.isEmpty, active == nil {
+            cond.broadcast()
             cond.unlock()
             throw AccountGateError.unknownProfile
         }
         claimThread = Thread.current
         claimTarget = target.isEmpty ? nil : target
+        claimPhase = .flippingTo
         let back = active
         cond.unlock()
+        // Feed pause and any other claim-scoped setup belong here:
+        // inside the claim (serialized vs every other gated op),
+        // before the first flip (msg-b02 B04).
+        onClaimed?()
         if let back, !target.isEmpty, target != back {
             do {
                 let out = try flip(target)
                 try validate(out, expected: target)
-            } catch {
+            } catch let flipError {
                 cond.lock()
-                lastFlipErrorValue = String(describing: error)
+                lastFlipErrorValue = String(describing: flipError)
+                cond.unlock()
+                // The core may have moved: restore and verify the
+                // previous profile; an unverified core marks the gate
+                // unusable instead of releasing it as healthy (B03).
+                do {
+                    try flipBack(to: back, flip: flip)
+                } catch {
+                    // flipBack already desynchronized the gate.
+                    cond.lock()
+                    claimPhase = .afterRestore
+                    claimTarget = back
+                    cond.unlock()
+                    // No afterRestore: restoration unverified, the feed
+                    // stays stopped until a setActive recovers (B04).
+                    cond.lock()
+                    releaseLocked()
+                    cond.unlock()
+                    throw AccountGateError.desynchronized(
+                        String(describing: error))
+                }
+                cond.lock()
+                claimPhase = .afterRestore
+                claimTarget = back
+                cond.unlock()
+                let restore = afterRestore
+                restore?()
+                cond.lock()
                 releaseLocked()
                 cond.unlock()
-                throw error
+                throw flipError
             }
         }
         // The op runs in its own phase so a flip-back failure below
         // can never be re-caught here (a restoration throw must not
         // trigger a second flip-back).
+        cond.lock()
+        claimPhase = .running
+        cond.unlock()
         let out: T
         do {
             out = try op()
@@ -332,6 +390,9 @@ public final class AccountProfileGate: @unchecked Sendable {
                 // Best effort: the op already failed, so ITS error is
                 // the one that throws — but a failed flip-back still
                 // desynchronizes the gate (the core may be anywhere).
+                cond.lock()
+                claimPhase = .restoring
+                cond.unlock()
                 do {
                     try flipBack(to: back, flip: flip)
                 } catch {
@@ -342,6 +403,14 @@ public final class AccountProfileGate: @unchecked Sendable {
                     cond.unlock()
                     throw opError
                 }
+                // Verified restoration even though the op failed: the
+                // feed pause still needs its restart (msg-b02 B04).
+                cond.lock()
+                claimPhase = .afterRestore
+                claimTarget = back
+                cond.unlock()
+                let restore = afterRestore
+                restore?()
             }
             cond.lock()
             releaseLocked()
@@ -353,6 +422,9 @@ public final class AccountProfileGate: @unchecked Sendable {
         // it, never silently retry the op (retrying an already
         // successful write is not recovery).
         if let back, !target.isEmpty, target != back {
+            cond.lock()
+            claimPhase = .restoring
+            cond.unlock()
             do {
                 try flipBack(to: back, flip: flip)
             } catch {
@@ -363,7 +435,14 @@ public final class AccountProfileGate: @unchecked Sendable {
                     String(describing: error))
             }
         }
-        afterRestore?()
+        cond.lock()
+        claimPhase = .afterRestore
+        // The flip-TO target is stale now: the core is back home, so a
+        // reentrant op during restoration must bind to `back` (B03).
+        claimTarget = back
+        cond.unlock()
+        let restore = afterRestore
+        restore?()
         cond.lock()
         releaseLocked()
         cond.unlock()

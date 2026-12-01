@@ -40,9 +40,13 @@ public final class SearchIndexRebuild: ObservableObject {
 
     /// Start a pass over `threads` (supersedes a running one). `finish`
     /// gets the rebuilt store and returns the outcome to publish.
+    /// Tokenizing runs off the MainActor (one immutable snapshot per
+    /// thread on the blocking pool); the supervisor stays main for
+    /// progress, cancellation, and the atomic commit. `Task.yield`
+    /// alone never left the main thread for a large thread — this does.
     public func start(
         threads: [LocalSearchStore.CachedThread],
-        finish: @escaping @MainActor (LocalSearchStore) -> Outcome
+        finish: @escaping @MainActor (LocalSearchStore) async -> Outcome
     ) {
         cancel()
         let store = LocalSearchStore()
@@ -52,12 +56,19 @@ public final class SearchIndexRebuild: ObservableObject {
         progress = Progress(done: 0, total: threads.count)
         task = Task { @MainActor [weak self] in
             for (i, t) in threads.enumerated() {
-                await Task.yield()
                 guard !Task.isCancelled, let self else { return }
+                // Exclusion stays main-side (no race with noteIndexed);
+                // the immutable `keep` list tokenizes off-main.
                 let keep = t.messages.filter {
                     !self.settled.contains(LocalSearchStore.docKey(chatID: t.chatID, messageID: $0.id))
                 }
-                store.index(chatID: t.chatID, teamID: t.teamID, channelID: t.channelID, messages: keep)
+                let partial = await Task.blocking {
+                    var snap = SearchSnapshot()
+                    snap.index(chatID: t.chatID, teamID: t.teamID, channelID: t.channelID, messages: keep)
+                    return snap
+                }.value
+                guard !Task.isCancelled, let scratch = self.scratch else { return }
+                scratch.mergeSnapshot(partial)
                 self.progress = Progress(done: i + 1, total: threads.count)
             }
             guard !Task.isCancelled, let self else { return }
@@ -65,7 +76,7 @@ public final class SearchIndexRebuild: ObservableObject {
             self.scratch = nil
             self.settled = []
             self.progress = nil
-            self.outcome = finish(store)
+            self.outcome = await finish(store)
         }
     }
 

@@ -218,7 +218,12 @@ final class GapG3G5Tests: XCTestCase {
     /// Probe failure records the Diagnostics error even with sync off
     /// (never hidden behind the toggle) and still fails open.
     @MainActor
-    func testFailureRecordsErrorEvenWhenSyncOff() {
+    func testDisabledSyncSkipsProbeAndError() {
+        // Disabled sync never probes (misc3 P2-5): no file read for a
+        // feature the owner turned off, no error recorded while off —
+        // the error surfaces once sync is back on. This replaces the
+        // old always-probe contract (a probe per tick for a disabled
+        // feature).
         struct Boom: Error {}
         let store = FocusSyncStore(
             defaults: isolatedDefaults(), reader: { throw Boom() })
@@ -226,6 +231,10 @@ final class GapG3G5Tests: XCTestCase {
         store.refresh()
         XCTAssertFalse(store.focusActive)
         XCTAssertFalse(store.quietNow)
+        XCTAssertNil(store.error)
+        XCTAssertEqual(store.probeCount, 0)
+        store.syncEnabled = true
+        store.refresh()
         XCTAssertNotNil(store.error)
     }
 }

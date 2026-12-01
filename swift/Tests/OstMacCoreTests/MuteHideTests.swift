@@ -257,4 +257,29 @@ final class MuteHideTests: XCTestCase {
         let back = try JSONDecoder().decode(RulesConfig.self, from: data)
         XCTAssertEqual(back.hiddenChatIDs, [])
     }
+
+    // MARK: misc3 P2-2: absolute per-chat mute precedes breakthrough
+
+    func testChatMuteBeatsGlobalBreakthrough() {
+        // Global mute + per-chat mute + elevated mention: the Settings
+        // silence is absolute — no breakthrough revival (one
+        // precedence: banner and unread agree on the skip). The legacy
+        // global reason still wins the label; the skip accrues as
+        // muted-unread (out of the dock), never as a notify.
+        var global = cfg(mutes: ["19:chat@thread.v2"])
+        global.muted = true
+        let d = decide(ownerMention(), rules: global)
+        XCTAssertEqual(d, .skip(reason: ChatFilter.mutedReason))
+        XCTAssertTrue(UnreadStore.isMutedSkip(d))
+    }
+
+    func testChatMuteBeatsTeamsBreakthrough() {
+        // Same for the Teams per-chat mute: absolute silence, legacy
+        // Teams reason on the label, no breakthrough.
+        let d = decide(
+            ownerMention(), rules: cfg(mutes: ["19:chat@thread.v2"]),
+            teamsMuted: ["19:chat@thread.v2"])
+        XCTAssertEqual(d, .skip(reason: ChatFilter.teamsMutedReason))
+        XCTAssertTrue(UnreadStore.isMutedSkip(d))
+    }
 }

@@ -264,12 +264,14 @@ final class ReviewAcc1Tests: XCTestCase {
         XCTAssertEqual(secondDone.wait(timeout: .now() + 5), .success)
         // The second window waited for the first claim; the first
         // restart (pre-release) strictly precedes the second flip.
-        // The second window entered while stopped and exits while
-        // live, so it performs no stop/restart of its own.
+        // msg-b02 B04: each claim pauses inside the claim before its
+        // own flip, so the second window pauses again after the first
+        // restarted — the old no-pause coalescing flipped with the
+        // feed live (B04 race). Serialization + liveness still hold.
         XCTAssertEqual(
             Array(log.all[mark...]),
             ["stop", "flip:acct-b", "flip:acct-a", "start", "resumed",
-             "flip:acct-c", "flip:acct-a"])
+             "stop", "flip:acct-c", "flip:acct-a", "start", "resumed"])
         XCTAssertEqual(feed.currentState, .live)
         feed.stop()
     }
