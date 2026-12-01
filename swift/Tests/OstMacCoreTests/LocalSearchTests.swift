@@ -305,10 +305,21 @@ final class LocalSearchTests: XCTestCase {
         XCTAssertEqual(base?.lastPathComponent, "search-index.omix")
         XCTAssertTrue(base?.path.contains(AppIdentity.name) == true)
         let acct = LocalSearchStore.defaultIndexURL(for: "acct-1")
-        XCTAssertEqual(acct?.lastPathComponent, "search-index.acct-1.omix")
-        // Unsafe ids sanitize (no separators escape the leaf).
+        // msg-b07 B13: digest-suffixed leaf (stable per id).
+        let acctLeaf = acct?.lastPathComponent ?? ""
+        XCTAssertTrue(acctLeaf.hasPrefix("search-index.acct-1-"))
+        XCTAssertTrue(acctLeaf.hasSuffix(".omix"))
+        XCTAssertFalse(acctLeaf.contains("/"))
+        // Unsafe ids sanitize (no separators escape the leaf, reserved
+        // names cannot survive).
         let evil = LocalSearchStore.defaultIndexURL(for: "../../x")
-        XCTAssertEqual(evil?.lastPathComponent, "search-index..._.._x.omix")
+        let evilLeaf = evil?.lastPathComponent ?? ""
+        XCTAssertTrue(evilLeaf.hasPrefix("search-index..._.._x-"))
+        XCTAssertTrue(evilLeaf.hasSuffix(".omix"))
+        XCTAssertFalse(evilLeaf.contains("/"))
+        XCTAssertNotEqual(
+            LocalSearchStore.defaultIndexURL(for: "a/b")?.lastPathComponent,
+            LocalSearchStore.defaultIndexURL(for: "a_b")?.lastPathComponent)
     }
 
     /// Rebuild Index walks every stored chat (not just the open one),

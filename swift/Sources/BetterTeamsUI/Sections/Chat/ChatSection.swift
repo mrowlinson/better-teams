@@ -139,6 +139,9 @@ final class ChatSectionState {
     private(set) var collapsed: Set<String> = []
     @ObservationIgnored private let collapseKey: String?
     static let collapseKeyPrefix = "bt.chat.collapsed."
+    static func collapseKey(for accountKey: String) -> String {
+        AccountProfile.chatCollapsedKey(for: accountKey)
+    }
     /// Bounded look through older pages for more matches (never the
     /// whole history); always ends in `.finished`.
     @ObservationIgnored let pager: ChatFilterPager
@@ -150,7 +153,7 @@ final class ChatSectionState {
 
     init(pager: ChatFilterPager? = nil, accountKey: String = "", persist: Bool = false) {
         self.pager = pager ?? ChatFilterPager()
-        let key = persist ? Self.collapseKeyPrefix + accountKey : nil
+        let key = persist ? Self.collapseKey(for: accountKey) : nil
         collapseKey = key
         collapsed = Set(key.flatMap { UserDefaults.standard.stringArray(forKey: $0) } ?? [])
     }

@@ -7,6 +7,7 @@
 // reaches `.finished`: after `maxPages` pages, on enough matches, on a
 // failed or superseded page, at the end of the list, or when `timeout`
 // runs out on `clock` even if a page never returns.
+import Combine
 import Foundation
 
 @MainActor

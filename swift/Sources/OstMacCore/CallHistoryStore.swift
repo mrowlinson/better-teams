@@ -24,6 +24,11 @@ public final class CallHistoryStore: ObservableObject {
     nonisolated public static func key(for accountID: String) -> String {
         AccountProfile.key(defaultsKey, for: accountID)
     }
+    /// Companion key (msg-b07 B13: the removal manifest must delete this
+    /// alongside the records — it previously survived removal).
+    nonisolated public static func hiddenKey(for accountID: String) -> String {
+        key(for: accountID) + hiddenSuffix
+    }
     public static let maxRecords = 100
 
     private let defaults: UserDefaults

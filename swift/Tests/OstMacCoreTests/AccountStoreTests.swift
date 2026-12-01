@@ -324,25 +324,45 @@ final class AccountStoreTests: XCTestCase {
         // Every namespaced key is distinct from every other.
         let keys = AccountCaches.keys(for: other)
         XCTAssertEqual(Set(keys).count, keys.count)
-        // A7: derived per-account keys carry one extra suffix segment.
+        // A7: derived per-account keys carry one extra suffix segment —
+        // plus the call-history `.hiddenFeed` companion, which hangs off
+        // its own record key (msg-b07 B13: it must be removed with it).
         XCTAssertTrue(keys.allSatisfy {
             $0.hasSuffix(".\(other)") || $0.hasSuffix(".\(other).dismissed")
                 || $0.hasSuffix(".\(other).badgeSeen")
+                || $0 == CallHistoryStore.key(for: other) + ".hiddenFeed"
         })
+        // The hidden-feed companion is actually in the manifest (it used
+        // to survive removal).
+        XCTAssertTrue(keys.contains(CallHistoryStore.hiddenKey(for: other)))
     }
 
     func testSanitizedIDsStayFlat() {
-        XCTAssertEqual(AccountProfile.sanitized("../../etc"), ".._.._etc")
-        XCTAssertFalse(AccountProfile.sanitized("a/b").contains("/"))
-        XCTAssertEqual(AccountProfile.sanitized(""), "_")
+        // msg-b07 B13: digest-suffixed mapping — distinct inputs separate
+        // (periods no longer pass through), outputs stay flat, reserved
+        // names can no longer reach the filesystem. Legacy outputs move
+        // to `legacySanitized` (migration only, never written).
+        XCTAssertEqual(AccountProfile.legacySanitized("../../etc"), ".._.._etc")
+        XCTAssertEqual(AccountProfile.legacySanitized(""), "_")
+        let s = AccountProfile.sanitized("../../etc")
+        XCTAssertFalse(s.contains("/"))
+        XCTAssertTrue(s.hasPrefix(".._.._etc-"))
+        XCTAssertNotEqual(AccountProfile.sanitized("a/b"), AccountProfile.sanitized("a_b"))
+        XCTAssertFalse(AccountProfile.sanitized("").contains("/"))
+        XCTAssertNotEqual(AccountProfile.sanitized("."), ".")
+        XCTAssertNotEqual(AccountProfile.sanitized(".."), "..")
     }
 
     func testDirNestingKeepsDefaultFlat() {
         let base = URL(fileURLWithPath: "/tmp/base", isDirectory: true)
         XCTAssertEqual(AccountProfile.dir(base, for: "default"), base)
-        XCTAssertEqual(
-            AccountProfile.dir(base, for: "acct-helen"),
-            base.appendingPathComponent("acct-helen", isDirectory: true))
+        // msg-b07 B13: non-default dirs carry the digest suffix (stable
+        // per id, distinct across colliding legacy inputs).
+        let helen = AccountProfile.dir(base, for: "acct-helen")
+        XCTAssertNotEqual(helen, base)
+        XCTAssertTrue(helen.path.hasPrefix(base.path + "/"))
+        XCTAssertEqual(helen, AccountProfile.dir(base, for: "acct-helen"))
+        XCTAssertNotEqual(helen, AccountProfile.dir(base, for: "acct_helen"))
     }
 
     // MARK: - Store isolation per account

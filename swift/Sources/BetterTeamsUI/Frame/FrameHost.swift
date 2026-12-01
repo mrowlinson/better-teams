@@ -523,7 +523,7 @@ public final class FrameHost {
 
     /// Stable per-account store identifier (created once, persisted).
     static func storeUUID(_ account: String) -> UUID {
-        let key = "bt.webStore.\(account)"
+        let key = AccountProfile.webStoreKey(for: account)
         if let raw = UserDefaults.standard.string(forKey: key), let id = UUID(uuidString: raw) { return id }
         let id = UUID()
         UserDefaults.standard.set(id.uuidString, forKey: key)
@@ -1578,7 +1578,7 @@ public final class FrameHost {
 
     // MARK: SSO migration (one time)
 
-    private var ssoKey: String { "bt.webStore.ssoMigrated.\(accountKey)" }
+    private var ssoKey: String { AccountProfile.webStoreSSOMigratedKey(for: accountKey) }
 
     /// Copies the old default jar's Microsoft cookies into the account
     /// store once (5 s gate), then loads everything that waited.

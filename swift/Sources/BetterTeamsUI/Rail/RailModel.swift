@@ -7,6 +7,7 @@
 import Combine
 import Foundation
 import Observation
+import OstMacCore
 
 /// A pinned rail entry (§7.1): a native app or a web app.
 public enum RailEntry: Hashable, Codable, Sendable {
@@ -85,7 +86,7 @@ public final class RailModel {
         if pinned != list { save() }
     }
 
-    private static func key(_ account: String) -> String { "bt.rail.\(account)" }
+    private static func key(_ account: String) -> String { AccountProfile.railKey(for: account) }
 
     /// Evidence (`pins=<n>`, demo only): native apps first, then demo
     /// web apps.
@@ -109,7 +110,7 @@ public final class RailModel {
 
     /// Customize Tab Bar sheet (`List.onMove`, §5.2).
     public func move(fromOffsets source: IndexSet, toOffset destination: Int) {
-        pinned.move(fromOffsets: source, toOffset: destination)
+        pinned.bt_move(fromOffsets: source, toOffset: destination)
         save()
     }
 

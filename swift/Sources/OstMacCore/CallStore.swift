@@ -431,24 +431,70 @@ public final class CallStore: ObservableObject {
 
     /// Mute/unmute the live-call mic (stored when idle and applied to the
     /// next call; core clears it when an active call ends — per call).
+    /// Mute FFIs serialize in call order behind `muteTask`, so a rapid
+    /// off→on can never land as a stale mute after the unmute.
     public func setMuted(_ on: Bool) {
         if demo {
             muted = on
             lastAction = on ? "demo:mute" : "demo:unmute"
             return
         }
-        Task {
-            do {
-                let r = try await Task.blocking { try RustCore.callMute(muted: on) }.value
-                await MainActor.run {
-                    self.muted = r.muted
-                    self.controlsError = nil
-                }
-            } catch {
-                await MainActor.run {
-                    self.controlsError = "Mute failed: \(error)"
-                }
+        let prior = muteTask
+        muteTask = Task { [weak self, on] in
+            _ = await prior?.value
+            _ = await self?.applyMuteFFI(on: on)
+            return true
+        }
+    }
+
+    /// Injected mute FFI (default hits core; tests inject a fake).
+    public var mutePerformer: @Sendable (Bool) throws -> MuteResult = { on in
+        try RustCore.callMute(muted: on)
+    }
+
+    /// Owned mute-task chain: each mute awaits the previous mute's full
+    /// completion (FFI + published state) before running its own, so the
+    /// newest request always wins. Serialization only — never the slot.
+    private var muteTask: Task<Bool, Never>?
+
+    /// Apply one mic-mute change and confirm the core echo, serialized
+    /// against other mutes. Returns true only when the core confirms the
+    /// requested state — callers that must not send live audio (pre-join
+    /// mic-off) await this BEFORE dialing and abort on false. Never throws.
+    public func confirmMute(_ on: Bool) async -> Bool {
+        if demo {
+            muted = on
+            lastAction = on ? "demo:mute" : "demo:unmute"
+            return true
+        }
+        // Adopt the tail before awaiting: a later mute queues behind our
+        // whole FFI, not just behind this wait.
+        let prior = muteTask
+        let mine: Task<Bool, Never> = Task { [weak self, on] in
+            _ = await prior?.value
+            guard let self else { return false }
+            return await self.applyMuteFFI(on: on)
+        }
+        muteTask = mine
+        return await mine.value
+    }
+
+    /// One mute FFI plus echo verification. Only runs serialized behind
+    /// `muteTask` (via `setMuted`/`confirmMute`), never directly.
+    private func applyMuteFFI(on: Bool) async -> Bool {
+        do {
+            let performer = mutePerformer
+            let r = try await Task.blocking { try performer(on) }.value
+            guard r.muted == on else {
+                controlsError = "Mute not confirmed by core"
+                return false
             }
+            muted = on
+            controlsError = nil
+            return true
+        } catch {
+            controlsError = "Mute failed: \(error)"
+            return false
         }
     }
 

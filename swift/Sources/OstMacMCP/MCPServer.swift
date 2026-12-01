@@ -52,14 +52,24 @@ public final class MockTransport: MCPTransport {
 // MARK: - Server
 
 /// Per-connection server state, owned by `run` (one connection = one run).
-/// Tracks MCP initialization and caller-supplied send idempotency keys so
-/// retries on the same connection never post twice.
+/// Tracks MCP initialization, the account tools are bound to, and
+/// caller-supplied send idempotency keys so retries on the same connection
+/// never post twice.
 public final class MCPConnection {
     public init() {}
 
     /// Negotiated protocol version once `initialize` succeeds; nil before.
     var protocolVersion: String? = nil
+    /// Account profile tools are bound to, resolved and verified at
+    /// `initialize`. Every tool call re-checks the live active profile
+    /// against this: a switch, sign-out, or removal invalidates the
+    /// binding until the host re-initializes. Never trust the ambient
+    /// core alone — the handshake's `account_id` is a report, this is
+    /// the enforcement.
+    var accountID: String? = nil
     /// send-message result texts by caller idempotency key (capped).
+    /// Scoped to one binding: `initialize` clears it, so a cached send
+    /// can never replay across an identity change.
     var sentByKey: [String: String] = [:]
 }
 
@@ -188,9 +198,24 @@ public struct MCPServer {
                 "jsonrpc": "2.0", "id": id, "result": ["tools": toolDescriptors],
             ])
         case "tools/call":
-            if let c = connection, c.protocolVersion == nil {
-                return finish(error(
-                    code: -32002, message: "Server not initialized: send 'initialize' first", id: id))
+            if let c = connection {
+                guard c.protocolVersion != nil else {
+                    return finish(error(
+                        code: -32002, message: "Server not initialized: send 'initialize' first", id: id))
+                }
+                // Bound-account gate: run every tool through the account
+                // verified at `initialize`, or reject when the binding is
+                // stale (switch/sign-out/removal) until the host
+                // re-initializes. Stateless unit calls (nil connection)
+                // keep the old ungated behavior for tests.
+                guard let bound = c.accountID, !bound.isEmpty,
+                      bound == CoreLocal.activeProfileID()
+                else {
+                    return finish(error(
+                        code: -32002,
+                        message: "Account binding changed: send 'initialize' again to bind the current account",
+                        id: id))
+                }
             }
             return finish(call(params: params, id: id, client: client, connection: connection))
         default:
@@ -208,17 +233,33 @@ public struct MCPServer {
         let chosen = want.flatMap { supportedProtocolVersions.contains($0) ? $0 : nil }
             ?? defaultProtocolVersion
         connection?.protocolVersion = chosen
+        // Resolve + bind ONE account for this connection: every later
+        // tool call runs through this binding or is rejected (see the
+        // tools/call gate). A re-initialize starts a new binding, so the
+        // send-idempotency scope resets with it — a cached send can never
+        // replay for a different account.
+        let profile = CoreLocal.activeProfileID()
+        if let c = connection {
+            c.accountID = profile
+            c.sentByKey.removeAll()
+        }
         var result: [String: Any] = [
             "protocolVersion": chosen,
+            // Writes (send/react) and secret export (preauthenticated
+            // download URLs) are distinct capabilities of the bound
+            // account: every call re-checks the live binding (initialize
+            // alone never suffices), and the send-idempotency scope resets
+            // with each re-bind so cached results never cross identities.
             "capabilities": ["tools": [String: Any]()],
             "serverInfo": ["name": serverName, "version": AppIdentity.version],
             "instructions": "Better Teams (Teams) chats over MCP. "
                 + "Sign-in lives in the Better Teams app; when tools report "
                 + "unsigned, tell the user to sign in there first. "
                 + "Tools act as the signed-in account (see account_id); "
-                + "calling this local server grants access to that account.",
+                + "calling this local server grants access to that account. "
+                + "If a tool reports the account binding changed, send "
+                + "'initialize' again before retrying.",
         ]
-        let profile = CoreLocal.activeProfileID()
         if !profile.isEmpty { result["account_id"] = profile }
         return ["jsonrpc": "2.0", "id": id, "result": result]
     }
@@ -474,7 +515,9 @@ public struct MCPServer {
         let query = try optStringArg(args, "query")
         let chatID = try optStringArg(args, "chat_id")
         // download_url is a preauthenticated secret: omitted unless the
-        // caller explicitly opts in with include_download_url.
+        // caller explicitly opts in with include_download_url. The opt-in
+        // rides the same per-call binding gate as every tool (a stale
+        // binding rejects before any secret is minted).
         let includeSecret = try boolArg(args, "include_download_url", default: false)
         let rows = try client.files(query: query, chatID: chatID, limit: limit)
         return try encodeText(["files": rows.map { f -> [String: Any] in

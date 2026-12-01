@@ -6,6 +6,7 @@ import AppKit
 import Combine
 import Foundation
 import UserNotifications
+import WebKit
 
 public extension Notification.Name {
     /// Posted by `AppState.resetStoresForAccount` after the per-account
@@ -1040,7 +1041,22 @@ public final class AppState: ObservableObject {
                     }
                     self.conv.historyCache?.flush()
                     self.chats.snapshots?.flush()
+                    // msg-b07 B13: drop closes the live side window first
+                    // (registry hook installed by AccountWindowController).
                     self.accountWindows.drop(accountID: record.id)
+                }
+                // msg-b07 B13: the per-account WKWebView data store is
+                // identifier-persistent — deleting the UUID key alone
+                // orphans cookies/site data on disk. Nuke the store's
+                // data while the identifier is still known (best
+                // effort; removal has no failure callback to report).
+                if let idString = UserDefaults.standard.string(
+                    forKey: AccountProfile.webStoreKey(for: record.id)),
+                    let storeID = UUID(uuidString: idString)
+                {
+                    WKWebsiteDataStore(forIdentifier: storeID).removeData(
+                        ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(),
+                        modifiedSince: .distantPast) {}
                 }
                 let failures = AccountCaches.remove(accountID: record.id)
                 if !failures.isEmpty {

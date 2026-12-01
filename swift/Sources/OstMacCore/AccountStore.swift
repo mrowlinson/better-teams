@@ -26,9 +26,34 @@ public enum AccountProfile {
     }
 
     /// Flat filename-safe path segment (never empty, no separators).
-    /// Same rule as the core's profile sanitize: alphanumerics +
-    /// `._-` kept, the rest `_`, capped at 64 chars.
+    /// Collision-resistant (msg-b07 B13): the old punctuation-strip
+    /// scheme was many-to-one (periods kept, 64-char truncation, and
+    /// reserved `.`/`..` passed through), so distinct profiles shared
+    /// one dir and recursively removing one deleted the other's caches.
+    /// The mapping is now `<base44>-<12-hex-sha256-of-full-id>`: stable,
+    /// injective in practice (48-bit digest over the full id, so case
+    /// and truncation collisions separate too), and reserved-safe (the
+    /// digest suffix is always present). `legacySanitized` preserves the
+    /// old output for the one-time migration of surviving installs.
     public static func sanitized(_ id: String) -> String {
+        let clean = id.unicodeScalars.map { scalar -> String in
+            if CharacterSet.alphanumerics.contains(scalar) { return String(scalar) }
+            if scalar == UnicodeScalar(".") || scalar == UnicodeScalar("_")
+                || scalar == UnicodeScalar("-")
+            {
+                return String(scalar)
+            }
+            return "_"
+        }.joined()
+        let digest = String(ImageDecode.bytesHex(Data(id.utf8)).prefix(12))
+        let base = String(clean.prefix(44))
+        if base.isEmpty { return "acct-" + digest }
+        return base + "-" + digest
+    }
+
+    /// Pre-B13 mapping (punctuation-strip, 64-cap). Read-only: resolves
+    /// the legacy dir for the one-time migration; never written.
+    static func legacySanitized(_ id: String) -> String {
         let clean = id.unicodeScalars.map { scalar -> String in
             if CharacterSet.alphanumerics.contains(scalar) { return String(scalar) }
             if scalar == UnicodeScalar(".") || scalar == UnicodeScalar("_")
@@ -40,6 +65,72 @@ public enum AccountProfile {
         }.joined()
         let trimmed = String(clean.prefix(64))
         return trimmed.isEmpty ? "_" : trimmed
+    }
+
+    /// `dir` plus the one-time legacy-mapping migration (msg-b07 B13):
+    /// moves the legacy dir onto the new mapping when the new dir is
+    /// absent and the legacy one exists. Never deletes; no-op for the
+    /// default account (both mappings are the base) and when there is
+    /// nothing to move. Call at every account-dir choke point instead
+    /// of `dir` (same shape, injectable manager for tests).
+    public static func resolvedDir(
+        _ base: URL, for accountID: String, fileManager: FileManager = .default
+    ) -> URL {
+        if accountID != defaultID {
+            migrateDirMapping(base: base, for: accountID, fileManager: fileManager)
+        }
+        return dir(base, for: accountID)
+    }
+
+    /// Move the legacy-mapping dir onto the new mapping when the new
+    /// dir is absent (see `resolvedDir`). Never deletes.
+    @discardableResult
+    static func migrateDirMapping(
+        base: URL, for accountID: String, fileManager: FileManager = .default
+    ) -> Bool {
+        let legacy = base.appendingPathComponent(legacySanitized(accountID), isDirectory: true)
+        let fresh = dir(base, for: accountID)
+        // Containment (B13): a hostile legacy leaf (e.g. `..`) must never
+        // redirect the move at the base itself or outside it.
+        let root = base.standardizedFileURL
+        let legacyStd = legacy.standardizedFileURL
+        guard legacyStd.path != root.path,
+              legacyStd.path.hasPrefix(root.path + "/"),
+              legacyStd != fresh.standardizedFileURL,
+              fileManager.fileExists(atPath: legacy.path),
+              !fileManager.fileExists(atPath: fresh.path)
+        else { return false }
+        do {
+            try fileManager.moveItem(at: legacy, to: fresh)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    // MARK: - Single per-account UserDefaults manifest (msg-b07 B13)
+
+    /// Every per-account UserDefaults key, including UI-owned families.
+    /// UI call sites delegate to these builders so the strings cannot
+    /// drift from removal (`AccountCaches.keys`).
+    public static func navKey(for accountID: String) -> String { "bt.nav.\(accountID)" }
+    public static func webLinksKey(for accountID: String) -> String { "bt.webLinks.\(accountID)" }
+    public static func railKey(for accountID: String) -> String { "bt.rail.\(accountID)" }
+    public static func railCatalogSeededKey(for accountID: String) -> String {
+        "bt.rail.catalogSeeded.\(accountID)"
+    }
+    public static func railChannelTabPinsKey(for accountID: String) -> String {
+        "bt.rail.channelTabPins.\(accountID)"
+    }
+    public static func webStoreKey(for accountID: String) -> String { "bt.webStore.\(accountID)" }
+    public static func webStoreSSOMigratedKey(for accountID: String) -> String {
+        "bt.webStore.ssoMigrated.\(accountID)"
+    }
+    public static func teamsCollapsedKey(for accountID: String) -> String {
+        "bt.teams.collapsed.\(accountID)"
+    }
+    public static func chatCollapsedKey(for accountID: String) -> String {
+        "bt.chat.collapsed.\(accountID)"
     }
 
     /// Fresh profile id for add-account (stable afterwards; the token

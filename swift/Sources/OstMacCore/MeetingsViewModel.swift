@@ -324,14 +324,17 @@ public final class MeetingsViewModel: ObservableObject {
 
     /// Confirm the pre-join sheet: dial the thread leg with live media and
     /// drive the lobby machine. `micOn`/`cameraOn` record the pre-join
-    /// toggles (applied by the call slot). `video`: Join with Video
-    /// (MEETVIDEO) dials the Audio + Video leg (`joinLeg(video:)`).
+    /// toggles: they travel on the join request (so the dial carries the
+    /// user's privacy choice) and the caller applies them to capture before
+    /// media flows. `video`: Join with Video (MEETVIDEO) dials the Audio +
+    /// Video leg (`joinLeg(video:)`).
     public func confirmJoin(micOn: Bool, cameraOn: Bool, video: Bool = false) {
         guard let target = pendingJoin, target.threadID != nil else { return }
-        let request = MeetingJoinRequest(target: target)
+        var request = MeetingJoinRequest(target: target)
+        request.micOn = micOn
+        request.cameraOn = cameraOn
         showPreJoin = false
         pendingJoin = nil
-        _ = (micOn, cameraOn)
         joinCount += 1
         lobby = LobbyMachine.next(.idle, .start)
         lobbyDetail = nil
@@ -393,17 +396,26 @@ public struct MeetingJoinRequest: Sendable, Equatable, Encodable {
     public let organizerOID: String?
     public let tenantID: String?
     public var video = false
+    /// Pre-join privacy choice: mic/camera as the user left the toggles.
+    /// Carried on the dial (the Rust join endpoint ignores unknown fields,
+    /// so this stays wire-compatible) and applied to capture before media
+    /// flows. Defaults preserve the old behavior (mic/camera live).
+    public var micOn = true
+    public var cameraOn = true
 
     enum CodingKeys: String, CodingKey {
         case threadID = "thread_id", messageID = "message_id"
         case organizerOID = "organizer_oid", tenantID = "tenant_id", video
+        case micOn = "mic_on", cameraOn = "camera_on"
     }
 
-    public init(threadID: String, messageID: String? = nil, organizerOID: String? = nil, tenantID: String? = nil) {
+    public init(threadID: String, messageID: String? = nil, organizerOID: String? = nil, tenantID: String? = nil, micOn: Bool = true, cameraOn: Bool = true) {
         self.threadID = threadID
         self.messageID = messageID
         self.organizerOID = organizerOID
         self.tenantID = tenantID
+        self.micOn = micOn
+        self.cameraOn = cameraOn
     }
 
     /// Thread from the parsed target; coordinates from its link.

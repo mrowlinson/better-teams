@@ -225,7 +225,7 @@ final class TeamsSectionState {
     @ObservationIgnored private let key: String?
 
     init(accountKey: String, persist: Bool) {
-        key = persist ? "bt.teams.collapsed.\(accountKey)" : nil
+        key = persist ? AccountProfile.teamsCollapsedKey(for: accountKey) : nil
         collapsed = Set(key.flatMap { UserDefaults.standard.stringArray(forKey: $0) } ?? [])
     }
 

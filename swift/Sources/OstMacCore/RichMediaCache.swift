@@ -133,7 +133,7 @@ public actor RichMediaCache {
     /// base dir; every other account nests `<accountId>/` under it.
     public static func diskDir(for accountID: String) -> URL? {
         guard let base = defaultDiskDir() else { return nil }
-        let dir = AccountProfile.dir(base, for: accountID)
+        let dir = AccountProfile.resolvedDir(base, for: accountID)
         if dir != base {
             try? FileManager.default.createDirectory(
                 at: dir, withIntermediateDirectories: true)

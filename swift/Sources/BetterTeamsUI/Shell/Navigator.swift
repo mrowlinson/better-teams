@@ -436,7 +436,7 @@ public final class Navigator {
         UserDefaults.standard.set(data, forKey: Self.defaultsKey(model.accountKey))
     }
 
-    static func defaultsKey(_ account: String) -> String { "bt.nav.\(account)" }
+    static func defaultsKey(_ account: String) -> String { AccountProfile.navKey(for: account) }
 
     static func loadPersisted(_ account: String) -> NavigationState? {
         guard let data = UserDefaults.standard.data(forKey: defaultsKey(account)) else { return nil }

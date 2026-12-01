@@ -349,7 +349,7 @@ public final class MeetingChatStore: ObservableObject {
             for: .applicationSupportDirectory, in: .userDomainMask
         ).first else { return nil }
         migrateLegacyDirectory(under: appSupport)
-        return AccountProfile.dir(meetingsBaseURL(under: appSupport), for: accountID)
+        return AccountProfile.resolvedDir(meetingsBaseURL(under: appSupport), for: accountID)
     }
 
     /// `<appSupport>/<AppIdentity.name>/meetings` (current dir).

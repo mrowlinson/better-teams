@@ -96,12 +96,18 @@ public final class SectionCache: @unchecked Sendable {
         SectionCache(directory: directory(for: accountID))
     }
 
-    public static func directory(for accountID: String) -> URL? {
+    /// Base dir for per-account section caches. Exposed for removal
+    /// containment (msg-b07 B13): the recursive delete must stay under it.
+    public static func baseDirectory() -> URL? {
         guard let appSupport = FileManager.default.urls(
             for: .applicationSupportDirectory, in: .userDomainMask
         ).first else { return nil }
-        let base = appSupport.appendingPathComponent("\(AppIdentity.name)/sections", isDirectory: true)
-        return AccountProfile.dir(base, for: accountID)
+        return appSupport.appendingPathComponent("\(AppIdentity.name)/sections", isDirectory: true)
+    }
+
+    public static func directory(for accountID: String) -> URL? {
+        guard let base = baseDirectory() else { return nil }
+        return AccountProfile.resolvedDir(base, for: accountID)
     }
 
     /// Snapshot key → file name (keys may carry ids: `shifts.<team>.<week>`).

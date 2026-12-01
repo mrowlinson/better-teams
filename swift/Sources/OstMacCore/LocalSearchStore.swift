@@ -479,11 +479,31 @@ public final class LocalSearchStore: ObservableObject {
         guard let base = FileManager.default.urls(
             for: .applicationSupportDirectory, in: .userDomainMask
         ).first else { return nil }
-        let leaf = accountID == AccountProfile.defaultID
-            ? "search-index.omix"
-            : "search-index.\(AccountProfile.sanitized(accountID)).omix"
-        return base.appendingPathComponent(
-            "\(AppIdentity.name)/\(leaf)", isDirectory: false)
+        return indexURL(base: base, for: accountID)
+    }
+
+    /// `defaultIndexURL` over an explicit base (msg-b07 B13: the search
+    /// index leaf moved to the digest mapping with the dirs; moves the
+    /// legacy leaf onto the new one when the new file is absent).
+    /// The caller supplies the base so tests stay on scratch.
+    nonisolated static func indexURL(
+        base: URL, for accountID: String, fileManager: FileManager = .default
+    ) -> URL {
+        let container = base.appendingPathComponent(AppIdentity.name, isDirectory: true)
+        if accountID == AccountProfile.defaultID {
+            return container.appendingPathComponent("search-index.omix", isDirectory: false)
+        }
+        let fresh = container.appendingPathComponent(
+            "search-index.\(AccountProfile.sanitized(accountID)).omix", isDirectory: false)
+        let legacy = container.appendingPathComponent(
+            "search-index.\(AccountProfile.legacySanitized(accountID)).omix", isDirectory: false)
+        if legacy.standardizedFileURL != fresh.standardizedFileURL,
+           !fileManager.fileExists(atPath: fresh.path),
+           fileManager.fileExists(atPath: legacy.path)
+        {
+            try? fileManager.moveItem(at: legacy, to: fresh)
+        }
+        return fresh
     }
 
     /// Load the default index when present; missing file = empty index

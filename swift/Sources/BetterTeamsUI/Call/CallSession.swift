@@ -364,9 +364,39 @@ public final class CallSession {
         } else if live, meetingVideo == nil {
             meetingVideo = MeetingVideoModel(demo: false)
         }
-        model?.app?.meetings.confirmJoin(micOn: preMicOn, cameraOn: preCameraOn, video: preCameraOn)
-        if store?.muted != !preMicOn { store?.setMuted(!preMicOn) }
+        // Camera applies synchronously before connect (the store flag gates
+        // live send in syncVideo). Mic-off needs core confirmation BEFORE
+        // the dial attaches live audio, so the live path awaits it first.
         if store?.cameraOn != preCameraOn { store?.setCameraOn(preCameraOn) }
+        if live {
+            Task { @MainActor [weak self] in await self?.joinLiveWithConfirmedMute() }
+        } else {
+            model?.app?.meetings.confirmJoin(micOn: preMicOn, cameraOn: preCameraOn, video: preCameraOn)
+            if store?.muted != !preMicOn { store?.setMuted(!preMicOn) }
+        }
+        pushControls()
+        pushTick()
+    }
+
+    /// Live join: confirm the pre-join mic choice with the core before
+    /// dialing, so no live audio flows ahead of the requested mute.
+    /// Fail-closed: a mute failure with mic-off requested undoes the join
+    /// and surfaces the error instead of dialing live.
+    private func joinLiveWithConfirmedMute() async {
+        guard joined, !ended else { return }
+        let wantMuted = !preMicOn
+        if store?.muted != wantMuted {
+            // No store: mic-on needs no action (proceed); mic-off cannot be
+            // guaranteed (abort rather than dial live).
+            let ok = await store?.confirmMute(wantMuted) ?? !wantMuted
+            guard ok else {
+                joined = false
+                pushControls()
+                pushTick()
+                return
+            }
+        }
+        model?.app?.meetings.confirmJoin(micOn: preMicOn, cameraOn: preCameraOn, video: preCameraOn)
         pushControls()
         pushTick()
     }
@@ -525,8 +555,14 @@ public final class CallSession {
             log.append(text)
             captions = log
         }
+        // A refused/failed engine must not present a live captions toggle:
+        // drop the engine and flip the flag back off.
+        engine.onError = { [weak self] _ in
+            guard let self else { return }
+            captionsEnabled = false
+        }
         captionsEngine = engine
-        engine.start()
+        if !engine.start() { captionsEngine = nil }
     }
 
     private func stopCaptionsEngine() {

@@ -282,10 +282,18 @@ public final class AccountWindowRegistry: ObservableObject {
         evictIfNeeded()
     }
 
+    /// remove-account: the UI installs a window closer here (msg-b07
+    /// B13). Invoked synchronously before the graph evicts so the live
+    /// side window goes away first — a dropped graph stays alive in a
+    /// live `AccountWindowView` (strong `@ObservedObject`) and would
+    /// otherwise keep serving the removed account.
+    public var onWillDropAccount: ((String) -> Void)?
+
     /// Remove-account: evict the cached graph (visible + cached gone;
     /// a live window renders the removed placeholder).
     public func drop(accountID: String) {
         let id = Self.canonical(accountID)
+        onWillDropAccount?(id)
         openIDs.remove(id)
         graphs.removeValue(forKey: id)
         closedOrder.removeAll { $0 == id }

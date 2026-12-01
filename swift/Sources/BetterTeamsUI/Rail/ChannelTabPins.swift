@@ -16,7 +16,7 @@ enum ChannelTabPins {
     /// never written.
     static let legacyCacheKey = "teamsFrameLibraryCache"
 
-    static func key(_ account: String) -> String { "bt.rail.channelTabPins.\(account)" }
+    static func key(_ account: String) -> String { AccountProfile.railChannelTabPinsKey(for: account) }
 
     /// A migrated pin: where it goes and what the rail calls it.
     struct Pin: Codable, Equatable {

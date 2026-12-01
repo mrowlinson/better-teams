@@ -187,7 +187,7 @@ public final class ChatListViewModel: ObservableObject, ChatSelection {
     public func movePinned(from source: IndexSet, to destination: Int) {
         var visible = PinnedChats.sorted(chats, pins: pins.orderedIDs)
             .filter { pins.isPinned($0.id) }.map(\.id)
-        visible.move(fromOffsets: source, toOffset: destination)
+        visible.bt_move(fromOffsets: source, toOffset: destination)
         pins.reorder(visible)
     }
 

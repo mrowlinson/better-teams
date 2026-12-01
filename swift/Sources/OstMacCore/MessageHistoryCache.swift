@@ -105,12 +105,18 @@ public final class MessageHistoryCache: @unchecked Sendable {
         MessageHistoryCache(directory: directory(for: accountID))
     }
 
-    public static func directory(for accountID: String) -> URL? {
+    /// Base dir for per-account history caches. Exposed for removal
+    /// containment (msg-b07 B13): the recursive delete must stay under it.
+    public static func baseDirectory() -> URL? {
         guard let appSupport = FileManager.default.urls(
             for: .applicationSupportDirectory, in: .userDomainMask
         ).first else { return nil }
-        let base = appSupport.appendingPathComponent("\(AppIdentity.name)/history", isDirectory: true)
-        return AccountProfile.dir(base, for: accountID)
+        return appSupport.appendingPathComponent("\(AppIdentity.name)/history", isDirectory: true)
+    }
+
+    public static func directory(for accountID: String) -> URL? {
+        guard let base = baseDirectory() else { return nil }
+        return AccountProfile.resolvedDir(base, for: accountID)
     }
 
     /// Chat id → stable, collision-safe file name (readable prefix +

@@ -6,6 +6,7 @@
 // in-memory fake, which is the only place add / enable / run act. The
 // store owns the list state the sheet shows; a real source drops in
 // behind `ChannelWorkflowsAPI` without touching the UI.
+import Combine
 import Foundation
 
 public struct ChannelWorkflow: Identifiable, Equatable, Sendable {

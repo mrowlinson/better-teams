@@ -8,7 +8,7 @@ final class AppIdentityTests: XCTestCase {
         XCTAssertEqual(AppIdentity.name, "Better Teams")
         XCTAssertEqual(AppIdentity.bundleID, "dev.ostmac.OstMac")
         XCTAssertEqual(AppIdentity.version, "1.0.0")
-        XCTAssertEqual(AppIdentity.minimumOS, "14.0")
+        XCTAssertEqual(AppIdentity.minimumOS, "26.0")
     }
 
     nonisolated static func status(signedIn: Bool, slots: [Bool]) -> StatusResponse {

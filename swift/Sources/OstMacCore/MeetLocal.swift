@@ -306,6 +306,75 @@ public enum BackgroundEffect: Equatable, Sendable {
 
 // MARK: - live engine (mic only, never in tests/demo)
 
+/// Mic tap + audio start/stop behind a seam so tests drive the tap
+/// lifecycle (leak on failed start, double-tap on restart) without
+/// hardware. The live pipe wraps `AVAudioEngine`.
+public protocol CaptionsAudioPipe: AnyObject {
+    /// True when the input format can carry speech (nonzero sample rate
+    /// and channel count). Checked before any tap is installed.
+    var inputFormatUsable: Bool { get }
+    func installTap(_ handler: @escaping (AVAudioPCMBuffer) -> Void)
+    func removeTap()
+    func startAudio() throws
+    func stopAudio()
+}
+
+/// Speech authorization + recognition task behind a seam so tests drive
+/// terminal errors without the recognizer. The live pipe wraps
+/// `SFSpeechRecognizer` (on-device only).
+public protocol CaptionsRecognitionPipe: AnyObject {
+    /// Speech + mic authorization, verified WITHOUT prompting (status
+    /// reads never prompt). False refuses `start` with an actionable
+    /// error instead of opening the mic.
+    var authorizationGranted: Bool { get }
+    func startTask(
+        request: SFSpeechAudioBufferRecognitionRequest,
+        onResult: @escaping (SFSpeechRecognitionResult?, Error?) -> Void
+    ) -> (any CaptionsRecognitionTask)?
+}
+
+/// One recognition task (cancel on stop). The live task wraps
+/// `SFSpeechRecognitionTask`.
+public protocol CaptionsRecognitionTask: AnyObject {
+    func cancel()
+}
+
+extension SFSpeechRecognitionTask: CaptionsRecognitionTask {}
+
+/// Live audio pipe: the engine's own `AVAudioEngine`.
+final class LiveCaptionsAudioPipe: CaptionsAudioPipe {
+    private let audio = AVAudioEngine()
+    var inputFormatUsable: Bool {
+        let f = audio.inputNode.outputFormat(forBus: 0)
+        return f.sampleRate > 0 && f.channelCount > 0
+    }
+    func installTap(_ handler: @escaping (AVAudioPCMBuffer) -> Void) {
+        let input = audio.inputNode
+        input.installTap(onBus: 0, bufferSize: 1024, format: input.outputFormat(forBus: 0)) { buffer, _ in
+            handler(buffer)
+        }
+    }
+    func removeTap() { audio.inputNode.removeTap(onBus: 0) }
+    func startAudio() throws { audio.prepare(); try audio.start() }
+    func stopAudio() { audio.stop() }
+}
+
+/// Live recognition pipe: on-device `SFSpeechRecognizer` (nothing leaves
+/// the machine), authorized-or-refused without prompting.
+final class LiveCaptionsRecognitionPipe: CaptionsRecognitionPipe {
+    var authorizationGranted: Bool {
+        guard SFSpeechRecognizer.authorizationStatus() == .authorized else { return false }
+        return !MicAccess.denied
+    }
+    func startTask(
+        request: SFSpeechAudioBufferRecognitionRequest,
+        onResult: @escaping (SFSpeechRecognitionResult?, Error?) -> Void
+    ) -> (any CaptionsRecognitionTask)? {
+        SFSpeechRecognizer(locale: Locale(identifier: "en-US"))?
+            .recognitionTask(with: request, resultHandler: onResult)
+    }
+}
+
 /// On-device live captions: mic audio through `SFSpeechRecognizer`
 /// with `requiresOnDeviceRecognition` (nothing leaves the machine).
 /// Partial results arrive as non-final lines; each final result
@@ -314,11 +383,26 @@ public enum BackgroundEffect: Equatable, Sendable {
 public final class LiveCaptionsEngine: NSObject {
     /// (text, isFinal).
     public var onLine: ((String, Bool) -> Void)?
+    /// Terminal failure / refused start (authorization, format, task).
+    public var onError: ((String) -> Void)?
     public private(set) var running = false
+    /// A mic tap is installed. Tracked separately from `running` so a
+    /// failed start always removes the tap it installed — a leaked tap
+    /// keeps the mic open and a restart would stack a second tap.
+    public private(set) var tapInstalled = false
 
     private var request: SFSpeechAudioBufferRecognitionRequest?
-    private var task: SFSpeechRecognitionTask?
-    private let audio = AVAudioEngine()
+    private var task: (any CaptionsRecognitionTask)?
+    private let audioPipe: any CaptionsAudioPipe
+    private let recognitionPipe: any CaptionsRecognitionPipe
+
+    public init(
+        audioPipe: (any CaptionsAudioPipe)? = nil,
+        recognitionPipe: (any CaptionsRecognitionPipe)? = nil
+    ) {
+        self.audioPipe = audioPipe ?? LiveCaptionsAudioPipe()
+        self.recognitionPipe = recognitionPipe ?? LiveCaptionsRecognitionPipe()
+    }
 
     /// True when the recognizer can run fully on-device.
     public static func available() -> Bool {
@@ -326,44 +410,91 @@ public final class LiveCaptionsEngine: NSObject {
         return r?.supportsOnDeviceRecognition == true
     }
 
-    /// Starts recognition (mic). No-op while already running or when
-    /// on-device recognition is unavailable.
-    public func start() {
-        guard !running, Self.available() else { return }
-        let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
+    /// Starts recognition (mic). Idempotent while running — never a
+    /// second tap. Verifies speech/mic authorization and a usable input
+    /// format BEFORE installing the tap; a failed start removes the tap
+    /// it installed. Returns false (plus `onError`) on refusal/failure.
+    @discardableResult
+    public func start() -> Bool {
+        if running { return true }
+        if tapInstalled {
+            // Defensive: never stack taps — drop a stale one first.
+            audioPipe.removeTap()
+            tapInstalled = false
+        }
+        guard recognitionPipe.authorizationGranted else {
+            fail("Live captions needs Speech Recognition and Microphone access (System Settings → Privacy & Security)")
+            return false
+        }
+        guard audioPipe.inputFormatUsable else {
+            fail("Live captions needs a working microphone (no usable input format)")
+            return false
+        }
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.requiresOnDeviceRecognition = true
         request.shouldReportPartialResults = true
         self.request = request
-        let input = audio.inputNode
-        input.installTap(onBus: 0, bufferSize: 1024, format: input.outputFormat(forBus: 0)) { [weak request] buffer, _ in
-            request?.append(buffer)
-        }
-        audio.prepare()
+        audioPipe.installTap { [weak request] buffer in request?.append(buffer) }
+        tapInstalled = true
         do {
-            try audio.start()
+            try audioPipe.startAudio()
         } catch {
-            stop()
-            return
+            fail("Live captions could not start the microphone: \(error.localizedDescription)")
+            removeTapAndRequest()
+            return false
         }
+        guard let task = recognitionPipe.startTask(request: request, onResult: { [weak self] result, error in
+            Task { @MainActor [weak self] in self?.handleResult(result, error: error) }
+        }) else {
+            fail("Live captions could not start speech recognition")
+            removeTapAndRequest()
+            return false
+        }
+        self.task = task
         running = true
-        task = recognizer?.recognitionTask(with: request) { [weak self] result, _ in
-            guard let self, let result else { return }
-            Task { @MainActor [weak self] in
-                self?.onLine?(result.bestTranscription.formattedString, result.isFinal)
-            }
-        }
+        return true
     }
 
-    /// Stops recognition and releases the mic tap.
+    /// Stops recognition and releases the mic tap. Always removes an
+    /// installed tap, even when start never reached `running`.
     public func stop() {
-        guard running || task != nil else { return }
+        let hadTask = task != nil
+        if tapInstalled {
+            audioPipe.removeTap()
+            tapInstalled = false
+        }
+        guard running || hadTask else { return }
         running = false
-        audio.inputNode.removeTap(onBus: 0)
-        audio.stop()
+        audioPipe.stopAudio()
         request?.endAudio()
         task?.cancel()
         task = nil
+        request = nil
+    }
+
+    private func handleResult(_ result: SFSpeechRecognitionResult?, error: Error?) {
+        if let error {
+            // Terminal recognition error: stop the mic, don't spin.
+            fail("Live captions stopped: \(error.localizedDescription)")
+            stop()
+            return
+        }
+        guard let result else { return }
+        onLine?(result.bestTranscription.formattedString, result.isFinal)
+    }
+
+    private func fail(_ message: String) {
+        onError?(message)
+    }
+
+    /// Remove the installed tap and drop the pending request (failed
+    /// start). Never touches `running`: a failed start was never live.
+    private func removeTapAndRequest() {
+        if tapInstalled {
+            audioPipe.removeTap()
+            tapInstalled = false
+        }
+        request?.endAudio()
         request = nil
     }
 }

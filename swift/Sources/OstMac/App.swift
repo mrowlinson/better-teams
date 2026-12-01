@@ -16,6 +16,11 @@ enum OstMacAppMain {
         let delegate = AppDelegate(args: CommandLine.arguments)
         app.delegate = delegate
         app.setActivationPolicy(.regular)
-        app.run()
+        // NSApplication.delegate is weak: keep the owner alive across
+        // run() (an optimized build may otherwise end the local's last
+        // use at the assignment above). msg-b07 build check 5.
+        withExtendedLifetime(delegate) {
+            app.run()
+        }
     }
 }

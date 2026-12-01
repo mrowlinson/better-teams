@@ -255,7 +255,7 @@ final class AppsLibrary {
 
     // MARK: web links (per account; demo in memory)
 
-    private static func linksKey(_ account: String) -> String { "bt.webLinks.\(account)" }
+    private static func linksKey(_ account: String) -> String { AccountProfile.webLinksKey(for: account) }
 
     private static func loadLinks(_ account: String) -> [WebLink] {
         guard let data = UserDefaults.standard.data(forKey: linksKey(account)),

@@ -31,4 +31,11 @@ guard RustCore.initialize() == 0 else {
     fputs("ostmac-mcp: core init failed\n", stderr)
     exit(1)
 }
+// The tools' account binding resolves here (MCPServer.initialize verifies
+// the active profile per connection and rejects stale bindings); surface
+// the starting profile for the operator log. Stdout stays JSON-RPC only.
+let startingProfile = CoreLocal.activeProfileID()
+if !startingProfile.isEmpty {
+    fputs("ostmac-mcp: starting profile \(startingProfile)\n", stderr)
+}
 MCPServer().run(transport: StdioTransport(), client: LiveTeamsClient())

@@ -23,6 +23,12 @@ final class AccountWindowController: NSWindowController, NSWindowDelegate {
     /// Open (or bring forward) the account's window.
     static func show(_ m: WindowModel, accountID: String) {
         guard let app = m.app, !m.options.demo else { return }
+        // msg-b07 B13: account removal closes the live side window
+        // BEFORE the graph evicts (registry hook) — a dropped graph
+        // stays alive in this view otherwise.
+        app.accountWindows.onWillDropAccount = { id in
+            Self.open[id]?.window?.close()
+        }
         if let c = open[accountID] { PopOutPresenter.present(c); return }
         guard let id = app.openAccountWindow(accountID: accountID),
               let graph = app.accountWindows.graph(for: id) else { return }

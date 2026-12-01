@@ -1,6 +1,6 @@
 // ArchiveCodec.swift — d2-archive lane: codec abstraction for local archives.
 //
-// Baseline COMPRESSION_LZBITMAP (0x702, macOS 12.0+; app targets macOS 14 so
+// Baseline COMPRESSION_LZBITMAP (0x702, macOS 12.0+; app targets macOS 26 so
 // always available). LZRAVEN (0xD05) is macOS 27+-gated with LZBITMAP fallback.
 // LZMESH is a reserved slot only (cleanroom unfinished): the enum case exists
 // but encode/decode always throw `.unimplemented`, never touching the SDK
@@ -75,7 +75,7 @@ public enum ArchiveCodec {
     public static func isAvailable(_ codec: ArchiveCodecID) -> Bool {
         switch codec {
         case .lzbitmap:
-            return true // macOS 12.0+; target is macOS 14.
+            return true // macOS 12.0+; target is macOS 26.
         case .lzraven:
             if #available(macOS 27, *) { return true }
             return false

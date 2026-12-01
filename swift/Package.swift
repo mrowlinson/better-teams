@@ -54,6 +54,23 @@ let package = Package(
             swiftSettings: v5,
             linkerSettings: rustLink
         ),
+        // msg-b07 build check 4: link-test executable. References every
+        // ostmac_core.h export (linktest.c, generated list) so the static
+        // link proves the declared ABI resolves; linktest.cpp proves the
+        // same header compiles as C++. AudioToolbox/CoreAudio are the
+        // staticlib's own system dependencies (its call pipeline).
+        .executableTarget(
+            name: "COstMacLinkTest",
+            dependencies: ["COstMac"],
+            linkerSettings: [
+                .unsafeFlags(["-L\(rustLibDir)", "-lostmac_core"]),
+                .linkedFramework("Security"),
+                .linkedFramework("CoreFoundation"),
+                .linkedFramework("SystemConfiguration"),
+                .linkedFramework("AudioToolbox"),
+                .linkedFramework("CoreAudio"),
+            ]
+        ),
         .testTarget(
             name: "OstMacCoreTests",
             dependencies: ["OstMacCore", "COstMac"],

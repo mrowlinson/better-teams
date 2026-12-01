@@ -8,7 +8,10 @@ public enum AppIdentity {
     public static let name = "Better Teams"
     public static let bundleID = "dev.ostmac.OstMac"
     public static let version = "1.0.0"
-    public static let minimumOS = "14.0"
+    /// Mirrors the real floor: Package.swift `.macOS(.v26)`,
+    /// OstMac-Info.plist LSMinimumSystemVersion 26.0, and
+    /// scripts/build-rust.sh MACOSX_DEPLOYMENT_TARGET=26.0 (msg-b07 B14).
+    public static let minimumOS = "26.0"
     public static let aboutWindowID = "about"
     public static let authWindowID = "auth"
     public static let avWindowID = "av"
