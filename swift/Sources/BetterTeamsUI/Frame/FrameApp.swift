@@ -179,14 +179,18 @@ public enum FramePolicy {
     public static let nativeTabNames: Set<String> = ["Posts", "Files", "Notes"]
 
     /// Launch resolution, first match wins (§7.1). Nil = not an app
-    /// (native tab or unparseable URL).
+    /// (native tab, unparseable URL, or a scheme with no external-action
+    /// allowlist entry: arbitrary schemes never become launches).
     public static func launch(url raw: String, label: String = "") -> FrameLaunch? {
         if nativeTabNames.contains(label) { return nil }
         guard let url = URL(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)) else { return nil }
         let scheme = url.scheme?.lowercased() ?? ""
-        guard scheme == "https" || scheme == "http" else { return .external(url) }
+        guard scheme == "https" || scheme == "http" else { return nil }
         guard let host = url.host?.lowercased() else { return nil }
-        if hostMatches(host, standaloneHosts) { return .direct(url) }
+        // A standalone page loads in the pane only over https; plain http
+        // is an ordinary external action (the browser shows its own
+        // warning), never live in-pane content.
+        if scheme == "https", hostMatches(host, standaloneHosts) { return .direct(url) }
         if TeamsWebGuard.isTeamsWeb(url) { return .teamsLink(url) }
         return .external(url)
     }

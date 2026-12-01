@@ -150,10 +150,10 @@ extension FramePage: WKNavigationDelegate {
     public func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
                         decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void) {
         guard let url = action.request.url, let host else { return decisionHandler(.allow) }
-        if action.shouldPerformDownload { return decisionHandler(.download) }
         let scheme = url.scheme?.lowercased() ?? ""
         if host.isDemo {
-            // Demo: no network, ever.
+            // Demo: no network, ever (and never a download into a real
+            // user folder because a page requested one).
             return decisionHandler(scheme == "about" || scheme == "data" ? .allow : .cancel)
         }
         let main = action.targetFrame?.isMainFrame ?? true
@@ -166,6 +166,9 @@ extension FramePage: WKNavigationDelegate {
             host.refuseTeamsWeb(url, userInitiated: action.navigationType == .linkActivated)
             return
         }
+        // A download is still the page's request: mode, provenance and
+        // the navigation/Teams gates above apply before the grant.
+        if action.shouldPerformDownload { return decisionHandler(.download) }
         if let view = host.documentViewRedirect(self, url, mainFrame: main) {
             // A document page opens read-only (R9): its edit address
             // becomes the view address.
@@ -194,6 +197,9 @@ extension FramePage: WKNavigationDelegate {
 
     public func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse,
                         decisionHandler: @escaping @MainActor @Sendable (WKNavigationResponsePolicy) -> Void) {
+        // Demo: no network, ever; a response-initiated download must not
+        // reach a real user folder either (the page is local either way).
+        if host?.isDemo == true, !response.canShowMIMEType { return decisionHandler(.cancel) }
         decisionHandler(FrameHost.responsePolicy(response.response, mainFrame: response.isForMainFrame,
                                                  canShow: response.canShowMIMEType))
     }
@@ -308,6 +314,9 @@ extension FramePage: WKDownloadDelegate {
     public func download(_ download: WKDownload, decideDestinationUsing response: URLResponse,
                          suggestedFilename: String,
                          completionHandler: @escaping @MainActor @Sendable (URL?) -> Void) {
+        // Demo pages never take a download destination: nil cancels the
+        // transfer before anything is written.
+        guard host?.isDemo != true else { completionHandler(nil); return }
         let dir = host?.downloadsFolder ?? FrameHost.defaultDownloads()
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let name = TeamsFrameDownloads.sanitizedFilename(suggestedFilename)
@@ -438,9 +447,16 @@ public final class FrameHost {
         // Demo keeps the defaults (both on), never the owner's saved choice.
         unloadIdleApps = demo ? true : FramePolicy.unloadIdleApps()
         pauseInBackground = demo ? true : FramePolicy.pauseInBackground()
-        let saved = demo ? nil : UserDefaults.standard.string(forKey: Self.downloadsFolderKey)
-        downloadsFolder = (Self.isTestProcess ? nil : saved).map { URL(fileURLWithPath: $0, isDirectory: true) }
-            ?? Self.defaultDownloads()
+        // Demo never resolves the user's real folders: even if a grant
+        // slipped through, a page-triggered download could not land in
+        // ~/Downloads.
+        if demo {
+            downloadsFolder = Self.demoDownloads()
+        } else {
+            let saved = UserDefaults.standard.string(forKey: Self.downloadsFolderKey)
+            downloadsFolder = (Self.isTestProcess ? nil : saved).map { URL(fileURLWithPath: $0, isDirectory: true) }
+                ?? Self.defaultDownloads()
+        }
         // Ready before the first pane opens (APPEFF R5).
         if !demo { PaneContentRules.prepare() }
         Self.liveHosts.add(self)
@@ -534,8 +550,11 @@ public final class FrameHost {
 
     // MARK: registration
 
-    /// Declares a channel web tab's page; idempotent.
+    /// Declares a channel web tab's page; idempotent. A plain tab over a
+    /// hosted key leaves the native host (stale token authority must not
+    /// survive the transition).
     public func registerTab(_ key: FrameKey, url: URL, title: String) {
+        leaveNativeHost(key)
         register(key, url: url, title: title)
     }
 
@@ -545,12 +564,10 @@ public final class FrameHost {
         if case .teamsApp(let l) = app.launch {
             registerTeamsApp(key, launch: l, title: app.label)
         } else if app.id.hasPrefix(AppsLibrary.documentPrefix) {
-            launches[key.raw] = nil
-            hosted[key.raw] = nil
+            leaveNativeHost(key)
             registerDocument(key, url: app.launch.url, title: app.label)
         } else {
-            launches[key.raw] = nil
-            hosted[key.raw] = nil
+            leaveNativeHost(key)
             register(key, url: app.launch.url, title: app.label)
         }
     }
@@ -567,7 +584,10 @@ public final class FrameHost {
     /// page is the top document of the pane, over the TeamsJS bridge. It
     /// never loads the Teams web app (APPNATIVE4). Idempotent: an
     /// unchanged launch never re-registers (session placeholders would
-    /// change the URL and reload).
+    /// change the URL and reload). A privilege/context change (resource,
+    /// domains, entity, site, transport, title) is a new launch: the old
+    /// bridge and saved state go, pending callbacks die with the detach,
+    /// and the normalized launch rebuilds from scratch.
     private func registerTeamsApp(_ key: FrameKey, launch: TeamsAppLaunch, title: String) {
         launches[key.raw] = launch
         if pages[key.raw]?.web != nil, hosted[key.raw] == nil {
@@ -581,12 +601,39 @@ public final class FrameHost {
             return
         }
         let l = nativeLaunch(launch)
-        if pages[key.raw] != nil, let cur = hosted[key.raw], cur.appID == l.appID,
-           cur.contentTemplate == l.contentTemplate, cur.channel == l.channel {
+        if let cur = hosted[key.raw], pages[key.raw] != nil, cur == l {
+            // Unchanged launch: keep the resident bridge, still refresh
+            // the title.
+            if let p = pages[key.raw] { _ = p.update(url: p.url, title: title) }
             return
+        }
+        if hosted[key.raw] != nil, let p = pages[key.raw], p.web != nil {
+            evict(p, keepState: false)
         }
         hosted[key.raw] = l
         register(key, url: hostedURL(l), title: title)
+    }
+
+    /// A page leaving TeamsJS hosting (a plain tab or document replacing
+    /// a hosted app, or vice versa): the bridge comes out with the view,
+    /// saved state goes with it, and pending callbacks die with the
+    /// detach. A page that was never hosted is untouched.
+    private func leaveNativeHost(_ key: FrameKey) {
+        guard hosted[key.raw] != nil else { return }
+        hosted[key.raw] = nil
+        launches[key.raw] = nil
+        if let p = pages[key.raw] {
+            if p.web != nil {
+                evict(p, keepState: false)
+            } else {
+                p.savedInteraction = nil
+                p.savedURL = nil
+                p.snapshot = nil
+                if let js = jsHosts.removeValue(forKey: key.raw) { js.detach() }
+            }
+        } else if let js = jsHosts.removeValue(forKey: key.raw) {
+            js.detach()
+        }
     }
 
     /// `launch` on the transport its host mode resolves to.
@@ -1161,6 +1208,18 @@ public final class FrameHost {
         UserFolders.downloads(test: test)
     }
 
+    /// Demo downloads: never the user's real ~/Downloads (a demo page
+    /// must not write to real user folders) and never the saved
+    /// preference — the shared temporary folder in a test process (so a
+    /// test run still resolves nothing real), a private one otherwise.
+    nonisolated static func demoDownloads(test: Bool = isTestProcess) -> URL {
+        guard !test else { return defaultDownloads(test: true) }
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("BetterTeamsDemo/Downloads", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
     /// Only a real file downloads (APPNATIVE4): a response the view can
     /// show loads; one it cannot downloads only when it is the page's own
     /// navigation (or a declared attachment), succeeded, has a body, and
@@ -1172,7 +1231,9 @@ public final class FrameHost {
         let attachment = (http?.value(forHTTPHeaderField: "Content-Disposition") ?? "")
             .trimmingCharacters(in: .whitespaces).lowercased().hasPrefix("attachment")
         guard (200..<300).contains(status), r.expectedContentLength != 0,
-              let url = r.url, !isAuthHost(url), mainFrame || attachment else { return .cancel }
+              let url = r.url, let scheme = url.scheme?.lowercased(),
+              scheme == "https" || scheme == "http",
+              !isAuthHost(url), mainFrame || attachment else { return .cancel }
         return .download
     }
 
@@ -1698,14 +1759,19 @@ public final class FrameHost {
     }
 
     /// Allowed in a frame: Teams + Microsoft auth/content hosts, the
-    /// standalone app hosts, and the page's own host.
+    /// standalone app hosts, and the page's own host. Plain pages match
+    /// hosts only on the web schemes (a non-web URL never inherits page
+    /// trust from a host string); hosted apps use the navigation
+    /// allowlist, which admits `about:blank` only as an exceptional type.
     func isAllowed(_ url: URL, for p: FramePage) -> Bool {
         // Natively hosted apps: their manifest's validDomains (APPHOST).
         if let l = hosted[p.key.raw] { return TeamsJSPolicy.allowsNavigation(url, launch: l, signInHosts: signInHosts) }
         if TeamsWebGuard.isTeamsWeb(url) { return false }
-        if Self.isAuthHost(url) { return true }
+        let scheme = url.scheme?.lowercased() ?? ""
+        guard scheme == "https" || scheme == "http" else { return false }
+        if Self.isAuthHost(url) { return scheme == "https" }
         guard let h = url.host?.lowercased() else { return false }
-        if FramePolicy.hostMatches(h, FramePolicy.standaloneHosts) { return true }
+        if scheme == "https", FramePolicy.hostMatches(h, FramePolicy.standaloneHosts) { return true }
         return h == p.url.host?.lowercased()
     }
 
@@ -1928,14 +1994,20 @@ public final class FrameHost {
 
     func webSessionSignInURL() -> URL? {
         let id = identity()
+        // The tenant names a path segment: anything that could break out
+        // of it falls back to the common endpoint.
+        let rawTenant = (id?.tenantId).flatMap { $0.isEmpty ? nil : $0 } ?? "organizations"
+        let tenant = rawTenant.contains(where: { "/?#\\".contains($0) }) ? "organizations" : rawTenant
         var c = URLComponents(string: "https://login.microsoftonline.com/")
-        c?.path = "/\((id?.tenantId).flatMap { $0.isEmpty ? nil : $0 } ?? "organizations")/oauth2/v2.0/authorize"
+        c?.path = "/\(tenant)/oauth2/v2.0/authorize"
         c?.queryItems = [
             URLQueryItem(name: "client_id", value: TeamsJSPolicy.teamsClientID),
             URLQueryItem(name: "response_type", value: "code"),
             URLQueryItem(name: "redirect_uri", value: TeamsJSPolicy.nativeRedirect),
             URLQueryItem(name: "scope", value: "openid profile"),
         ] + ((id?.upn).flatMap { $0.isEmpty ? nil : [URLQueryItem(name: "login_hint", value: $0)] } ?? [])
-        return c?.url
+        // The sign-in starts only on the canonical auth origin (https).
+        guard let url = c?.url, url.scheme?.lowercased() == "https", Self.isAuthHost(url) else { return nil }
+        return url
     }
 }

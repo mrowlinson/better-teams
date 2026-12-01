@@ -320,24 +320,29 @@ public enum TeamsJSPolicy {
     }
 
     /// Main-frame navigation stays in the app frame only for the app's
-    /// own content host, its manifest validDomains, Microsoft sign-in,
-    /// Microsoft 365 pages, and (iframe transport) the host page origin.
-    /// Everything else opens in the default browser.
+    /// own content host (https), its manifest validDomains (https),
+    /// Microsoft sign-in (https), Microsoft 365 pages (https), the
+    /// tenant's federated sign-in host (exact, https), and (iframe
+    /// transport) the host page origin (https). `about:blank` (the
+    /// WebKit initial document) stays; other exceptional types (`data:`,
+    /// `blob:`, non-blank `about:`) belong to subframes, never the app
+    /// frame. Everything else opens in the default browser.
     public static func allowsNavigation(_ url: URL, launch: TeamsAppLaunch, signInHosts: [String] = []) -> Bool {
         let scheme = url.scheme?.lowercased() ?? ""
-        if ["about", "data", "blob"].contains(scheme) { return true }
+        if scheme == "about" { return url.absoluteString == "about:blank" }
+        if scheme == "data" || scheme == "blob" { return false }
         guard scheme == "https" || scheme == "http", let host = url.host?.lowercased() else { return false }
-        if FramePolicy.hostMatches(host, authHosts) { return true }
-        if scheme == "https", FramePolicy.hostMatches(host, microsoft365Hosts) { return true }
+        let live = scheme == "https"
+        if FramePolicy.hostMatches(host, authHosts) { return live }
+        if live, FramePolicy.hostMatches(host, microsoft365Hosts) { return true }
         // The tenant's own federated sign-in host (exact, https only).
-        if scheme == "https", signInHosts.contains(host) { return true }
-        if launch.transport == .iframe, host == "teams.microsoft.com" {
+        if live, signInHosts.contains(host) { return true }
+        if live, launch.transport == .iframe, host == "teams.microsoft.com" {
             // msg-b04 B07: relay origin only on its default port.
-            if let port = effectivePort(of: url), port != 443, scheme == "https" { return false }
-            if scheme == "http" { return false }
+            if let port = effectivePort(of: url), port != 443 { return false }
             return true
         }
-        if let content = contentHost(launch), host == content {
+        if live, let content = contentHost(launch), host == content {
             // msg-b04 B08: content host match also requires port agreement.
             if let (ch, cp) = contentHostAndPort(launch) {
                 let originPort = effectivePort(of: url)
@@ -347,9 +352,10 @@ public enum TeamsJSPolicy {
                 if ch == host { return false }
             } else { return true }
         }
-        return launch.validDomains.contains {
+        if live { return launch.validDomains.contains {
             domainMatches(host: host, pattern: $0) && portsMatch(origin: url, pattern: $0)
-        }
+        } }
+        return false
     }
 
     /// The app's own web page (manifest / tab websiteUrl) as a stand-in

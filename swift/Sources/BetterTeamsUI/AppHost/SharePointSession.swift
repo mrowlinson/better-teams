@@ -42,17 +42,23 @@ public enum SharePointSession {
         return r
     }
 
-    /// The session cookies SharePoint set for `host` (https only, and
-    /// only for that host or a parent SharePoint domain of it).
+    /// The session cookies SharePoint set for `host`: only when the
+    /// answer actually came from that exact HTTPS origin (a redirect or a
+    /// mismatched URL yields nothing), only cookies scoped to that host
+    /// (never a parent domain shared with other tenants), and only secure
+    /// cookies.
     static func cookies(from response: HTTPURLResponse, host: String) -> [HTTPCookie] {
-        guard let url = URL(string: "https://\(host)/") else { return [] }
+        let h = host.lowercased()
+        guard let answer = response.url, answer.scheme?.lowercased() == "https",
+              answer.host?.lowercased() == h,
+              let url = URL(string: "https://\(h)/") else { return [] }
         var fields: [String: String] = [:]
         for (k, v) in response.allHeaderFields {
             if let k = k as? String, let v = v as? String { fields[k] = v }
         }
         return HTTPCookie.cookies(withResponseHeaderFields: fields, for: url).filter { c in
             let d = c.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
-            return (host == d || host.hasSuffix("." + d)) && isSharePointHost(d)
+            return d == h && isSharePointHost(d) && c.isSecure
         }
     }
 
@@ -68,12 +74,32 @@ public enum SharePointSession {
     }
 }
 
-/// Per-account SharePoint sign-ins, each host at most once per
-/// `lifetime` (a failed try also waits, so a page never loops).
+/// Redirects stay on the sign-in's own host (the bearer token must not
+/// follow a redirect elsewhere); anything else stops the exchange.
+private final class SharePointRedirectGuard: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        let from = task.currentRequest?.url?.host?.lowercased()
+        if request.url?.scheme?.lowercased() == "https",
+           let host = request.url?.host?.lowercased(), host == from {
+            completionHandler(request)
+        } else {
+            completionHandler(nil)
+        }
+    }
+}
+
+/// Per-account SharePoint sign-ins: a successful sign-in lasts
+/// `lifetime`; a failed try backs off for `failureBackoff` (a failed try
+/// still waits, so a page never loops, but a refusal does not park the
+/// host for the whole session lifetime).
 @MainActor
 final class SharePointSessions {
     static let lifetime: TimeInterval = 30 * 60
+    static let failureBackoff: TimeInterval = 2 * 60
     private var tried: [String: Date] = [:]
+    private var failedAt: [String: Date] = [:]
     private(set) var outcomes: [String: SharePointSession.Outcome] = [:]
     private let session: URLSession
 
@@ -82,7 +108,8 @@ final class SharePointSessions {
         config.httpCookieAcceptPolicy = .never
         config.httpShouldSetCookies = false
         config.timeoutIntervalForRequest = 10
-        session = URLSession(configuration: config)
+        session = URLSession(configuration: config, delegate: SharePointRedirectGuard(),
+                             delegateQueue: nil)
     }
 
     /// B01 account switch: drop the old account's per-host sign-in state
@@ -92,12 +119,18 @@ final class SharePointSessions {
         for t in inFlight.values { t.cancel() }
         inFlight = [:]
         tried = [:]
+        failedAt = [:]
         outcomes = [:]
     }
 
-    /// Hosts not tried within `lifetime`.
+    /// Hosts without a live sign-in: neither signed in within `lifetime`
+    /// nor failed within `failureBackoff`.
     func stale(_ hosts: [String], now: Date = Date()) -> [String] {
-        hosts.filter { h in tried[h].map { now.timeIntervalSince($0) >= Self.lifetime } ?? true }
+        hosts.filter { h in
+            if let ok = tried[h], now.timeIntervalSince(ok) < Self.lifetime { return false }
+            if let bad = failedAt[h], now.timeIntervalSince(bad) < Self.failureBackoff { return false }
+            return true
+        }
     }
 
     /// Sign-ins still running, by host.
@@ -114,11 +147,17 @@ final class SharePointSessions {
     /// Signs `store` in to every stale host (in parallel), and waits for
     /// those and any sign-in to `hosts` another page already started.
     func prepare(_ hosts: [String], broker: TeamsJSTokenBroker, store: WKWebsiteDataStore) async {
-        let now = Date()
-        for h in stale(hosts, now: now) {
-            tried[h] = now
+        for h in stale(hosts) where inFlight[h] == nil {
             inFlight[h] = Task { @MainActor in
-                self.outcomes[h] = await self.signIn(h, broker: broker, store: store)
+                let outcome = await self.signIn(h, broker: broker, store: store)
+                self.outcomes[h] = outcome
+                switch outcome {
+                case .signedIn:
+                    self.tried[h] = Date()
+                    self.failedAt[h] = nil
+                default:
+                    self.failedAt[h] = Date()
+                }
                 self.inFlight[h] = nil
             }
         }
