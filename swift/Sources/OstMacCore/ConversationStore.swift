@@ -325,7 +325,7 @@ public final class ConversationStore: ObservableObject {
             }
             do {
                 let resp = try await Task.blocking(priority: .userInitiated) {
-                    try hop.run { try RustCore.messages(chatID: chatID, limit: limit) }
+                    try hop.run { try RustCore.messages(chatID: chatID, limit: limit, profile: hop.accountID) }
                 }.value
                 guard gen == self.openGeneration else { return }
                 let stamped = Self.stampOwnership(resp.messages, ownName: self.ownDisplayName)
@@ -382,7 +382,7 @@ public final class ConversationStore: ObservableObject {
                     guard let tok = self.pageToken else { break }
                     do {
                         let next = try await Task.blocking(priority: .userInitiated) {
-                            try hop.run { try RustCore.messagesPage(chatID: chatID, pageToken: tok, limit: limit) }
+                            try hop.run { try RustCore.messagesPage(chatID: chatID, pageToken: tok, limit: limit, profile: hop.accountID) }
                         }.value
                         guard gen == self.openGeneration else { return }
                         let stamped = Self.stampOwnership(next.messages, ownName: self.ownDisplayName)
@@ -413,7 +413,7 @@ public final class ConversationStore: ObservableObject {
                         guard let tok = self.pageToken else { break }
                         do {
                             let next = try await Task.blocking(priority: .userInitiated) {
-                                try hop.run { try RustCore.messagesPage(chatID: chatID, pageToken: tok, limit: limit) }
+                                try hop.run { try RustCore.messagesPage(chatID: chatID, pageToken: tok, limit: limit, profile: hop.accountID) }
                             }.value
                             guard gen == self.openGeneration else { return }
                             let stamped = Self.stampOwnership(next.messages, ownName: self.ownDisplayName)
@@ -630,7 +630,7 @@ public final class ConversationStore: ObservableObject {
             }
             do {
                 let resp = try await Task.blocking(priority: .userInitiated) {
-                    try hop.run { try RustCore.messages(chatID: id, limit: limit) }
+                    try hop.run { try RustCore.messages(chatID: id, limit: limit, profile: hop.accountID) }
                 }.value
                 guard gen == self.openGeneration, rgen == self.refreshGeneration else { return }
                 let stamped = Self.stampOwnership(resp.messages, ownName: self.ownDisplayName)
@@ -762,7 +762,7 @@ public final class ConversationStore: ObservableObject {
                 guard let tok = self.pageToken else { break }
                 do {
                     let resp = try await Task.blocking(priority: .userInitiated) {
-                        try hop.run { try RustCore.messagesPage(chatID: chat, pageToken: tok, limit: limit) }
+                        try hop.run { try RustCore.messagesPage(chatID: chat, pageToken: tok, limit: limit, profile: hop.accountID) }
                     }.value
                     guard current else { return } // superseded
                     let stamped = Self.stampOwnership(resp.messages, ownName: self.ownDisplayName)
@@ -908,7 +908,7 @@ public final class ConversationStore: ObservableObject {
             while pages < Self.dayLoadMaxPages, let tok = self.pageToken {
                 do {
                     let resp = try await Task.blocking(priority: .userInitiated) {
-                        try hop.run { try RustCore.messagesPage(chatID: id, pageToken: tok, limit: limit) }
+                        try hop.run { try RustCore.messagesPage(chatID: id, pageToken: tok, limit: limit, profile: hop.accountID) }
                     }.value
                     guard current else { return } // superseded
                     let stamped = Self.stampOwnership(resp.messages, ownName: self.ownDisplayName)

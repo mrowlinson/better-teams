@@ -128,17 +128,28 @@ public enum CoreReads {
     /// the window's account; never ambient). Cache and coalescer keys
     /// include the profile so two accounts never share a slot.
     public static func teams(profile: String) throws -> TeamsResponse {
+        let name = TomlConfig.normalize(profile)
+        return try teams(profile: name, fetch: { try teams(profile: name, ctx: production()) })
+    }
+
+    /// P2-B05: profile-scoped coalescer slot + generation-guarded
+    /// insert. `fetch` is the profile-bound read (production Graph, or
+    /// an injected fake in tests). A `teamsCacheClear()` (sign-out,
+    /// new sign-in, fresh token landing) that lands mid-fetch bumps
+    /// the generation, so the late completion still returns to its
+    /// own waiter but never repopulates the cache — a TTL is not an
+    /// isolation boundary.
+    static func teams(profile: String, fetch: () throws -> TeamsResponse) throws -> TeamsResponse {
         // Launch-r2: the launch fan-out (TeamsViewModel.load, planner
         // teams, TeamsSync kicks) fires teams() back-to-back — one
         // fetch, shared result, plus a short TTL for sequential
         // repeats. TTL (10s) stays under the TeamsSync tick (15s), so
         // every scheduled refresh still fetches fresh.
         let name = TomlConfig.normalize(profile)
+        let gen = teamsCacheGenerationLocked()
         if let hit = freshTeamsCache(profile: name) { return hit }
-        let resp = try teamsCoalescer.run(key: "teams:" + name) {
-            try teams(profile: name, ctx: production())
-        }
-        storeTeamsCache(resp, profile: name)
+        let resp = try teamsCoalescer.run(key: "teams:" + name, work: fetch)
+        storeTeamsCacheIfCurrent(resp, profile: name, generation: gen)
         return resp
     }
 
@@ -156,15 +167,34 @@ public enum CoreReads {
         return c.value
     }
 
-    private static func storeTeamsCache(_ value: TeamsResponse, profile: String) {
+    /// P2-B05: guarded insert — a late completion from before the
+    /// latest invalidation must not repopulate the cache. Returns
+    /// whether the value was stored.
+    @discardableResult
+    static func storeTeamsCacheIfCurrent(
+        _ value: TeamsResponse, profile: String, generation: Int
+    ) -> Bool {
         teamsCacheLock.lock(); defer { teamsCacheLock.unlock() }
+        guard generation == teamsCacheGeneration else { return false }
         teamsCache[profile] = (Date(), value)
+        return true
+    }
+
+    /// Invalidation generation (P2-B05): every `teamsCacheClear()`
+    /// bumps it; `storeTeamsCacheIfCurrent` only writes when the
+    /// fetch started under the current generation.
+    private static var teamsCacheGeneration = 0
+
+    private static func teamsCacheGenerationLocked() -> Int {
+        teamsCacheLock.lock(); defer { teamsCacheLock.unlock() }
+        return teamsCacheGeneration
     }
 
     /// Test seam: clear the production teams cache (test isolation).
     static func teamsCacheClear() {
         teamsCacheLock.lock(); defer { teamsCacheLock.unlock() }
         teamsCache = [:]
+        teamsCacheGeneration += 1
     }
 
     public static func meetings(limit: Int32 = 20) throws -> MeetingsResponse {

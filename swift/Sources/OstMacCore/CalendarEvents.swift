@@ -948,6 +948,7 @@ struct GraphEventWire: Decodable {
     }
     struct Location: Decodable { let displayName: String? }
     struct Online: Decodable {
+        let id: String?
         let joinUrl: String?
         let conferenceId: String?
         let tollNumber: String?
@@ -1094,7 +1095,8 @@ public enum CalendarEvents {
             isOrganizer: e.isOrganizer ?? false,
             isOnline: e.isOnlineMeeting ?? false,
             categories: e.categories ?? [],
-            isAllDay: allDay, utcStart: utcStart, utcEnd: utcEnd, info: info)
+            isAllDay: allDay, utcStart: utcStart, utcEnd: utcEnd, info: info,
+            onlineMeetingID: nonEmpty(online?.id))
         return CalendarTime.localize(row, to: tz)
     }
 

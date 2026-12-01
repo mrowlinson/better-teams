@@ -146,13 +146,29 @@ struct MeetingCaptureBlock: View {
 }
 
 /// In-meeting recording control: the meetrecord legs (`CallStore`) in
-/// the meeting context. Enabled only with a connected call — the core
-/// refutes anything earlier, and the refusal reads back below.
+/// the meeting context. Enabled only with a connected call **on this
+/// meeting's chat thread** — opening B's details during A's call never
+/// arms buttons that would drive A's legs. The tapped call id is
+/// rechecked at dispatch (`forCallID:`); the core refutes anything
+/// earlier, and the refusal reads back below.
 struct MeetingRecordBlock: View {
     @ObservedObject var call: CallStore
+    let meeting: MeetingItem
     @Environment(\.contentTextScale) private var scale
 
-    private var connected: Bool { call.call?.isActive == true }
+    /// The connected live call this meeting's buttons may drive: the
+    /// slot must be `connected` AND on the displayed meeting's chat
+    /// thread. A 1:1 call, another meeting's call, or a ringing leg
+    /// never matches. Pure so guard tests pin it.
+    nonisolated static func controlledCallID(call: CallInfo?, meeting: MeetingItem) -> String? {
+        guard let call, call.isActive, call.state == "connected" else { return nil }
+        guard let thread = meeting.chatThreadID, !thread.isEmpty, call.thread == thread else { return nil }
+        return call.id
+    }
+
+    private var targetCallID: String? { Self.controlledCallID(call: call.call, meeting: meeting) }
+    private var connected: Bool { targetCallID != nil }
+    private var otherCallConnected: Bool { call.call?.state == "connected" }
 
     var body: some View {
         CalendarFactRow(symbol: "record.circle") {
@@ -160,18 +176,20 @@ struct MeetingRecordBlock: View {
                 Text("Meeting recording")
                     .font(AppFont.bodyEmphasized(scale))
                 if !connected {
-                    Text("Join the meeting to control recording.")
+                    Text(otherCallConnected
+                         ? "Connected to a different call — these controls stay off."
+                         : "Join the meeting to control recording.")
                         .foregroundStyle(.secondary)
                 }
                 HStack(spacing: 8) {
                     Button(call.recording ? "Stop Recording" : "Record") {
-                        call.setRecording(!call.recording)
+                        call.setRecording(!call.recording, forCallID: targetCallID)
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
                     .disabled(!connected)
                     Button(call.transcribing && !call.recording ? "Stop Transcription" : "Transcribe") {
-                        call.setTranscribing(!(call.transcribing && !call.recording))
+                        call.setTranscribing(!(call.transcribing && !call.recording), forCallID: targetCallID)
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
@@ -209,14 +227,38 @@ struct MeetingExtrasBlock: View {
         m.joinURL?.isEmpty == false || m.isOnline
     }
 
+    /// Server-detail blocks (toggles, attendance) need the service's
+    /// online-meeting id — the calendar event id never names an
+    /// `/onlineMeetings/{id}` resource. Without one the blocks stay
+    /// hidden instead of querying (or writing) the wrong meeting.
+    /// Pure so guard tests pin it.
+    static func showsServerDetails(for m: MeetingItem) -> Bool {
+        m.onlineMeetingID?.isEmpty == false
+    }
+
+    /// View identity for the per-meeting stores: SwiftUI must rebuild
+    /// the capture/attendance stores when the meeting (or account)
+    /// changes — a reused `@StateObject` would keep serving the prior
+    /// meeting. Pure so guard tests pin it.
+    nonisolated static func storeIdentity(accountID: String?, meetingID: String) -> String {
+        "\(accountID ?? ""):\(meetingID)"
+    }
+
     let meeting: MeetingItem
     let isDemo: Bool
+    /// Owning account (scopes the per-meeting store identity).
+    let accountID: String?
     @ObservedObject var call: CallStore
 
     var body: some View {
         Divider()
-        MeetingRecordBlock(call: call)
-        MeetingCaptureBlock(meetingID: meeting.id, isDemo: isDemo)
-        MeetingAttendanceBlock(meetingID: meeting.id, isDemo: isDemo)
+        MeetingRecordBlock(call: call, meeting: meeting)
+        if Self.showsServerDetails(for: meeting) {
+            let serverID = meeting.onlineMeetingID ?? meeting.id
+            MeetingCaptureBlock(meetingID: serverID, isDemo: isDemo)
+                .id(Self.storeIdentity(accountID: accountID, meetingID: serverID))
+            MeetingAttendanceBlock(meetingID: serverID, isDemo: isDemo)
+                .id(Self.storeIdentity(accountID: accountID, meetingID: serverID))
+        }
     }
 }

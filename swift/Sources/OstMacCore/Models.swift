@@ -1033,6 +1033,13 @@ public struct MeetingItem: Codable, Sendable, Identifiable, Equatable {
     /// Graph event fields past the join basics (location, RSVP,
     /// attendees, recurrence kind, time zone); nil for old rows.
     public internal(set) var info: CalendarEventInfo?
+    /// The service's online-meeting id (Graph `onlineMeeting.id`), NOT
+    /// the calendar event id: attendance and capture options address
+    /// `/onlineMeetings/{id}`, which the event id never names. Nil
+    /// when the service supplied none (plain events, old rows) — the
+    /// server-detail blocks stay hidden instead of querying the wrong
+    /// meeting.
+    public internal(set) var onlineMeetingID: String?
 
     enum CodingKeys: String, CodingKey {
         case meetingId = "id"
@@ -1044,6 +1051,7 @@ public struct MeetingItem: Codable, Sendable, Identifiable, Equatable {
         case isOrganizer = "is_organizer"
         case joinURL = "join_url"
         case isOnline = "is_online"
+        case onlineMeetingID = "online_meeting_id"
     }
 
     public init(from decoder: Decoder) throws {
@@ -1062,6 +1070,7 @@ public struct MeetingItem: Codable, Sendable, Identifiable, Equatable {
         utcStart = try c.decodeIfPresent(String.self, forKey: .utcStart)
         utcEnd = try c.decodeIfPresent(String.self, forKey: .utcEnd)
         info = try c.decodeIfPresent(CalendarEventInfo.self, forKey: .info)
+        onlineMeetingID = try c.decodeIfPresent(String.self, forKey: .onlineMeetingID)
     }
 
     /// Host-side construction (demo data, previews).
@@ -1072,13 +1081,15 @@ public struct MeetingItem: Codable, Sendable, Identifiable, Equatable {
         isOrganizer: Bool = false, isOnline: Bool = false,
         categories: [String] = [], isAllDay: Bool = false,
         utcStart: String? = nil, utcEnd: String? = nil,
-        info: CalendarEventInfo? = nil
+        info: CalendarEventInfo? = nil,
+        onlineMeetingID: String? = nil
     ) {
         self.categories = categories
         self.isAllDay = isAllDay
         self.utcStart = utcStart
         self.utcEnd = utcEnd
         self.info = info
+        self.onlineMeetingID = onlineMeetingID
         self.meetingId = meetingId
         self.subject = subject
         self.start = start

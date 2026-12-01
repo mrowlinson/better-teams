@@ -48,6 +48,9 @@ public final class ApprovalStore: ObservableObject {
     private let cancelSender: CancelSender?
     private let localEdits: Bool
     private var loadFlight: Task<Void, Never>?
+    /// Account session: bumped by `resetForAccount` so a completion
+    /// that lands after a switch is dropped, never published.
+    private var accountEpoch = 0
 
     public init(
         listFetcher: @escaping ListFetcher = { try ApprovalGraph.production().execute(.list) },
@@ -110,17 +113,36 @@ public final class ApprovalStore: ObservableObject {
         loadFlight = nil
     }
 
+    /// End this account's session and start clean: drop every row,
+    /// selection, response cache and error; invalidate every in-flight
+    /// read and write so a pre-switch completion can never publish
+    /// under the new account. A retained store is a reset, not a
+    /// refresh.
+    public func resetForAccount() {
+        accountEpoch &+= 1
+        loadFlight = nil
+        items = []
+        responsesByItem = [:]
+        selectedID = nil
+        actionError = nil
+        acting = false
+        state = .loading
+    }
+
     private func runLoad() async {
         state = .loading
         let fetcher = listFetcher
+        let epoch = accountEpoch
         do {
             let data = try await Task.blocking { try fetcher() }.value
             let items = try Self.decodeList(data)
+            guard epoch == accountEpoch else { return }
             self.items = items
             state = items.isEmpty ? .empty : .loaded
             if selectedID == nil { selectedID = items.first?.id }
             if let id = selectedID, responsesByItem[id] == nil { loadResponses(for: id) }
         } catch {
+            guard epoch == accountEpoch else { return }
             state = .error(Self.message(for: error))
         }
     }
@@ -133,11 +155,15 @@ public final class ApprovalStore: ObservableObject {
     /// Load one item's responses (detail flow status).
     public func loadResponses(for id: String) {
         guard let fetcher = responsesFetcher else { return }
+        let epoch = accountEpoch
         Task {
             do {
                 let data = try await Task.blocking { try fetcher(id) }.value
-                responsesByItem[id] = try Self.decodeResponses(data)
+                let decoded = try Self.decodeResponses(data)
+                guard epoch == accountEpoch else { return }
+                responsesByItem[id] = decoded
             } catch {
+                guard epoch == accountEpoch else { return }
                 actionError = Self.message(for: error)
             }
         }
@@ -150,13 +176,16 @@ public final class ApprovalStore: ObservableObject {
               !items[index].isDecided else { return }
         acting = true
         actionError = nil
+        let epoch = accountEpoch
         Task {
             defer { acting = false }
             do {
                 if localEdits {
+                    guard epoch == accountEpoch else { return }
                     applyLocalResponse(id: id, response: response, comments: comments)
                 } else {
                     guard let sender = respondSender else {
+                        guard epoch == accountEpoch else { return }
                         actionError = "approvals: responding is unavailable (no transport)."
                         return
                     }
@@ -164,9 +193,11 @@ public final class ApprovalStore: ObservableObject {
                     _ = try await Task.blocking {
                         try sender(captured.0, captured.1, captured.2)
                     }.value
+                    guard epoch == accountEpoch else { return }
                     applyLocalResponse(id: id, response: response, comments: comments)
                 }
             } catch {
+                guard epoch == accountEpoch else { return }
                 actionError = Self.message(for: error)
             }
         }
@@ -178,20 +209,24 @@ public final class ApprovalStore: ObservableObject {
               items[index].canCancel else { return }
         acting = true
         actionError = nil
+        let epoch = accountEpoch
         Task {
             defer { acting = false }
             do {
                 if !localEdits {
                     guard let sender = cancelSender else {
+                        guard epoch == accountEpoch else { return }
                         actionError = "approvals: cancel is unavailable (no transport)."
                         return
                     }
                     _ = try await Task.blocking { try sender(id) }.value
                 }
+                guard epoch == accountEpoch else { return }
                 if let i = items.firstIndex(where: { $0.id == id }) {
                     items[i].state = .canceled
                 }
             } catch {
+                guard epoch == accountEpoch else { return }
                 actionError = Self.message(for: error)
             }
         }

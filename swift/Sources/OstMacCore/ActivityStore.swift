@@ -828,10 +828,13 @@ public final class ActivityStore: ObservableObject {
 
     /// Fetch the feed and merge it in. A failure keeps every row and
     /// only sets `lastError` — never blanks the list, never demo.
-    /// A malformed page throws out of the parser (never a silent
-    /// `[]`), so the error surfaces here instead of clearing rows.
-    /// Overlapping refreshes coalesce: a request arriving mid-read
-    /// runs one trailing read after (never dropped, never stacked).
+    /// A completion that lands after an account switch is dropped:
+    /// another mailbox's rows and errors never merge into (or persist
+    /// under) this account. A malformed page throws out of the parser
+    /// (never a silent `[]`), so the error surfaces here instead of
+    /// clearing rows. Overlapping refreshes coalesce: a request
+    /// arriving mid-read runs one trailing read after (never dropped,
+    /// never stacked).
     public func refresh() async {
         guard feedReader != nil else { return }
         if refreshing {
@@ -842,12 +845,15 @@ public final class ActivityStore: ObservableObject {
         defer { refreshing = false }
         repeat {
             refreshAgain = false
+            let accountKey = key
             let reader = feedReader
             do {
                 let fetched = try await ChatListViewModel.offPool { try reader!() }
+                guard accountKey == key else { return }
                 adoptFeed(fetched)
                 if lastError != nil { lastError = nil }
             } catch {
+                guard accountKey == key else { return }
                 let text = "\(error)"
                 if lastError != text { lastError = text }
             }
@@ -900,13 +906,18 @@ public final class ActivityStore: ObservableObject {
     /// the new account's namespace (default keeps the legacy key, so
     /// same-account calls are a no-op and per-account merges keep rows).
     /// Without this, `adoptFeed` merges across accounts: A's rows stay
-    /// on screen (and on disk) after switching to B.
+    /// on screen (and on disk) after switching to B. The in-flight flag
+    /// is released so the new account's read can start (its completion
+    /// re-checks the key and drops when stale), and the old account's
+    /// error is cleared — it never explains the new account's feed.
     public func resetForAccount(key newKey: String) {
         guard newKey != key else { return }
         key = newKey
         items = []
         reactionTotals = [:]
         badgeSeen = []
+        lastError = nil
+        refreshing = false
         eventCallRowIDs = []
         items = Self.load(defaults: defaults, key: newKey)
         badgeSeen = Set(defaults.stringArray(forKey: Self.badgeSeenKey(for: newKey)) ?? [])

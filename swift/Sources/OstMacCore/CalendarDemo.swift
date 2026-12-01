@@ -61,7 +61,7 @@ public enum CalendarDemo {
                 meetingId: id, subject: subject, start: at(d, h, m), end: at(d, endMinute / 60, endMinute % 60),
                 joinURL: online ? join(id) : nil, organizer: organizer.name, organizerEmail: organizer.email,
                 isOrganizer: organizer.email == ownerEmail, isOnline: online, categories: [category],
-                info: info)
+                info: info, onlineMeetingID: online ? "online-\(id)" : nil)
         }
         let utc = TimeZone(identifier: "UTC")!
         func info(_ attendees: [EventAttendee], mine: RSVPResponse = .accepted, location: String? = nil,
@@ -123,7 +123,8 @@ public enum CalendarDemo {
                     info: info([attendee(me, .organizer), attendee(megan, .accepted), attendee(tom, .accepted),
                                 attendee(ava, .declined), attendee(luis, .notResponded), attendee(grace, .notResponded, optional: true),
                                 room("Board Room")], mine: .organizer, location: "Board Room",
-                               preview: "Walk through the next two quarters.")),
+                               preview: "Walk through the next two quarters."),
+                    onlineMeetingID: "online-demo-cal-roadmap"),
                 meeting("demo-cal-vendor", "Vendor demo", day: 2, 13, 0, minutes: 60, organizer: tom,
                         category: "Orange category",
                         info: info([attendee(tom, .organizer), attendee(me, .notResponded), attendee(paula, .accepted)],
@@ -255,7 +256,8 @@ public enum CalendarDemo {
         m = MeetingItem(
             meetingId: id, subject: m.subject, start: m.start, end: m.end, joinURL: m.joinURL,
             organizer: m.organizer, organizerEmail: m.organizerEmail, isOrganizer: m.isOrganizer,
-            isOnline: m.isOnline, categories: m.categories, isAllDay: m.isAllDay, info: m.info)
+            isOnline: m.isOnline, categories: m.categories, isAllDay: m.isAllDay, info: m.info,
+            onlineMeetingID: m.onlineMeetingID)
         m.info?.kind = .seriesMaster
         m.info?.seriesMasterID = nil
         return m

@@ -455,21 +455,39 @@ public final class CallStore: ObservableObject {
     /// Start/stop the server-side recording leg (meetrecord): the full
     /// flow (recorder bot + transcription + recording). Stopping ends
     /// both legs. The core is the authority — success re-reads the slot.
-    public func setRecording(_ on: Bool) {
-        setCaptureLeg(recording: on, transcribing: on ? true : nil)
+    /// `forCallID` binds the tap to the exact call the button rendered
+    /// for: a different (or ended) call at dispatch refuses instead of
+    /// driving the wrong call's legs.
+    public func setRecording(_ on: Bool, forCallID expectedID: String? = nil) {
+        setCaptureLeg(recording: on, transcribing: on ? true : nil, forCallID: expectedID)
     }
 
     /// Start/stop the server-side transcription leg only (meetrecord).
     /// Starting while recording runs adds transcription to the live
     /// session; stopping leaves a running recording untouched.
-    public func setTranscribing(_ on: Bool) {
-        setCaptureLeg(recording: nil, transcribing: on)
+    /// `forCallID` binds the tap like `setRecording(_:forCallID:)`.
+    public func setTranscribing(_ on: Bool, forCallID expectedID: String? = nil) {
+        setCaptureLeg(recording: nil, transcribing: on, forCallID: expectedID)
+    }
+
+    /// The capture refusal for `call` against the expected call id.
+    /// Nil = the legs may run. Pure so guard tests pin it.
+    nonisolated static func captureRefusal(
+        call: CallInfo?, expectedID: String?
+    ) -> String? {
+        guard let call, call.isActive, call.state == "connected" else {
+            return "Recording needs a connected call"
+        }
+        guard expectedID.map({ $0 == call.id }) ?? true else {
+            return "That call already ended — rejoin to control recording"
+        }
+        return nil
     }
 
     /// One capture-leg change through the core. A nil leg is untouched
     /// (record-stop passes recording:false + transcribing:false; the bare
     /// transcription toggle passes transcribing only).
-    private func setCaptureLeg(recording rec: Bool?, transcribing trx: Bool?) {
+    private func setCaptureLeg(recording rec: Bool?, transcribing trx: Bool?, forCallID expectedID: String? = nil) {
         if demo {
             if let rec { recording = rec }
             if let trx { transcribing = trx }
@@ -479,8 +497,8 @@ public final class CallStore: ObservableObject {
             lastAction = "demo:capture"
             return
         }
-        guard call?.isActive == true, call?.state == "connected" else {
-            controlsError = "Recording needs a connected call"
+        guard Self.captureRefusal(call: call, expectedID: expectedID) == nil else {
+            controlsError = Self.captureRefusal(call: call, expectedID: expectedID)
             return
         }
         Task {

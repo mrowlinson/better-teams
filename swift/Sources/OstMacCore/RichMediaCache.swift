@@ -39,7 +39,21 @@ public actor RichMediaCache {
     public static let defaultDiskCapFiles = 2000
 
     private let memory: MediaMemoryStore<NSData>
-    private var inFlight: [String: Task<Data, Error>] = [:]
+    /// P2-B06: every in-flight fetch carries its account generation
+    /// + flight ID (the LinkPreviewCache precedent). A late
+    /// completion from a superseded generation/flight delivers to
+    /// its own waiter only — it never publishes, writes, or removes
+    /// newer state.
+    private struct Flight {
+        let id: UUID
+        let task: Task<Data, Error>
+    }
+    private var inFlight: [String: Flight] = [:]
+    /// Account/session generation: every `resetForAccount` bumps it.
+    /// (Deliberately NOT bumped by `removeAll`: Reset Caches lets
+    /// in-flight fetches finish and populate, per the reset-caches
+    /// contract — rows on screen are waiting for them.)
+    private var accountGeneration = 0
     private var diskDir: URL?
     private let diskCapBytes: Int
     private let diskCapFiles: Int
@@ -131,7 +145,8 @@ public actor RichMediaCache {
     /// URL+message-id, meaningless across accounts) and re-point disk
     /// at the new account's subdir.
     public func resetForAccount(_ accountID: String) {
-        for task in inFlight.values { task.cancel() }
+        accountGeneration += 1
+        for flight in inFlight.values { flight.task.cancel() }
         inFlight = [:]
         memory.removeAllObjects()
         diskDir = Self.diskDir(for: accountID)
@@ -179,18 +194,23 @@ public actor RichMediaCache {
         fetcher: @escaping Fetcher = { try await RichMediaCache.defaultFetch(url: $0) }
     ) async throws -> Data {
         let k = Self.key(url: url, messageID: messageID)
+        let gen = accountGeneration
         if let hit = cached(key: k) { return hit }
-        if let t = inFlight[k] { return try await t.value }
+        if let f = inFlight[k] { return try await f.task.value }
+        let id = UUID()
         let task: Task<Data, Error> = Task { try await fetcher(url) }
-        inFlight[k] = task
+        inFlight[k] = Flight(id: id, task: task)
         do {
             let d = try await task.value
+            guard gen == accountGeneration, inFlight[k]?.id == id else {
+                return d // stale generation/flight: deliver, never repopulate
+            }
             memory.setObject(d as NSData, forKey: k as NSString, cost: d.count)
             writeDisk(key: k, data: d)
             inFlight[k] = nil
             return d
         } catch {
-            inFlight[k] = nil
+            if inFlight[k]?.id == id { inFlight[k] = nil }
             throw error
         }
     }
@@ -205,7 +225,7 @@ public actor RichMediaCache {
 
     /// Cancel an in-flight fetch by cache key (see above).
     public func cancel(key: String) {
-        inFlight[key]?.cancel()
+        inFlight[key]?.task.cancel()
         inFlight[key] = nil
     }
 

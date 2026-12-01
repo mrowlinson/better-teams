@@ -150,7 +150,12 @@ public final class CalendarWeekStore: ObservableObject {
     public var overlayLoading: Bool { calendarsLoading || overlayWeekLoading || overlayMonthLoading }
     public var overlayError: String? { overlayWeekError ?? overlayMonthError ?? calendarsError }
     /// Account whose mailbox is on screen (host-set; nil = unknown). A
-    /// change invalidates every in-flight overlay/free-busy read (C9).
+    /// change ends the old mailbox's session: every in-flight read is
+    /// invalidated (C9 + the per-operation account captures), and every
+    /// account-owned row is dropped so the new account never paints —
+    /// or persists — the old one's weeks, details, attachments,
+    /// options, registrants, instances, categories, or free/busy grid.
+    /// The host refreshes behind.
     public var accountID: String? {
         didSet {
             if accountID != oldValue {
@@ -158,17 +163,74 @@ public final class CalendarWeekStore: ObservableObject {
                 overlayWeekGeneration &+= 1
                 overlayMonthGeneration &+= 1
                 freeBusyGeneration &+= 1
+                // Invalidate the week/month pipelines too: `fetch` and
+                // `showMonth` drop stale completions on these.
+                loadGeneration &+= 1
+                monthGeneration &+= 1
                 // Dropped completions return before touching state, so
-                // reset the in-flight indicators + stale errors here;
-                // the host refreshes behind.
+                // reset the in-flight indicators + stale errors here.
                 calendarsLoading = false
                 overlayWeekLoading = false
                 overlayMonthLoading = false
                 freeBusyLoading = false
+                isLoadingWeek = false
+                isLoadingMonth = false
                 calendarsError = nil
                 overlayWeekError = nil
                 overlayMonthError = nil
                 freeBusyError = nil
+                scheduleError = nil
+                cancelError = nil
+                rsvpError = nil
+                updateError = nil
+                personalError = nil
+                forwardError = nil
+                removeError = nil
+                meetNowError = nil
+                createError = nil
+                webinarSaveError = nil
+                optionsError = nil
+                // Account-owned rows: weeks, month grid, details,
+                // attachments, options, registrants, instances,
+                // categories, free/busy, overlays. The grids repaint
+                // from the host's refresh (no stale rows meanwhile).
+                meetings = []
+                state = .loading
+                monthMeetings = []
+                monthLoaded = false
+                weekCache = [:]
+                prefetching.removeAll()
+                pendingWeekStart = nil
+                details = [:]
+                detailLoading.removeAll()
+                detailErrors = [:]
+                optionsSelections = [:]
+                optionsLoading.removeAll()
+                savingOptionsID = nil
+                overlayCalendars = []
+                overlayMeetings = [:]
+                overlayMonthMeetings = [:]
+                freeBusy = []
+                categoryList = []
+                categoriesLoaded = false
+                savedAttachments = [:]
+                attachmentErrors = [:]
+                downloading.removeAll()
+                forwarding = false
+                scheduling = false
+                cancelingID = nil
+                respondingID = nil
+                updating = false
+                meetingNow = false
+                creating = false
+                webinarSaving = false
+                webinarRegs = [:]
+                webinarRegsLoading.removeAll()
+                webinarRegsError = [:]
+                seriesInstances = [:]
+                instancesLoading.removeAll()
+                instancesError = [:]
+                lastAnnouncedChannel = nil
             }
         }
     }
@@ -324,15 +386,19 @@ public final class CalendarWeekStore: ObservableObject {
     }
 
     /// Prefetch one week into the cache (launch / idle pass; no UI
-    /// change). Weeks already fresh are skipped.
+    /// change). Weeks already fresh are skipped. A completion that
+    /// lands after an account switch is dropped, never cached under
+    /// the new account.
     public func prefetchWeek(offset: Int) async {
         guard let s = calendar.date(byAdding: .day, value: 7 * offset, to: weekStart) else { return }
         let k = key(s)
         if let hit = weekCache[k], Date().timeIntervalSince(hit.at) < Self.weekFreshness { return }
         guard prefetching.insert(k).inserted else { return }
         let fetcher = weekFetcher
+        let account = accountID
         let resp = try? await Task.blocking(priority: .utility) { try fetcher(k) }.value
         prefetching.remove(k)
+        guard account == accountID else { return }
         if let resp {
             weekCache[k] = (resp, Date())
             saveSnapshot()
@@ -358,6 +424,7 @@ public final class CalendarWeekStore: ObservableObject {
     func fetch(_ target: Date, behind: Bool) async {
         loadGeneration &+= 1
         let generation = loadGeneration
+        let account = accountID
         if behind { isLoadingWeek = true } else { state = .loading }
         let fetcher = weekFetcher
         let start = key(target)
@@ -367,14 +434,15 @@ public final class CalendarWeekStore: ObservableObject {
         } catch {
             result = .failure(error)
         }
+        guard Self.isCurrent(
+            generation: generation, latest: loadGeneration,
+            start: start, weekStart: key(pendingWeekStart ?? weekStart)),
+            account == accountID
+        else { return }
         if case .success(let response) = result {
             weekCache[start] = (response, Date())
             saveSnapshot()
         }
-        guard Self.isCurrent(
-            generation: generation, latest: loadGeneration,
-            start: start, weekStart: key(pendingWeekStart ?? weekStart))
-        else { return }
         pendingWeekStart = nil
         isLoadingWeek = false
         switch result {
@@ -418,9 +486,12 @@ public final class CalendarWeekStore: ObservableObject {
     }
 
     /// Fetch the weeks before and after `start` into the cache (quietly;
-    /// a failure just leaves the week uncached).
+    /// a failure just leaves the week uncached). A completion that lands
+    /// after an account switch is dropped, never cached under the new
+    /// account.
     private func prefetch(around start: Date) {
         guard prefetchesAdjacentWeeks else { return }
+        let account = accountID
         for days in [-7, 7] {
             guard let s = calendar.date(byAdding: .day, value: days, to: start) else { continue }
             let k = key(s)
@@ -429,6 +500,7 @@ public final class CalendarWeekStore: ObservableObject {
             Task {
                 let resp = try? await Task.blocking { try fetcher(k) }.value
                 prefetching.remove(k)
+                guard account == accountID else { return }
                 if let resp, weekCache[k] == nil {
                     weekCache[k] = (resp, Date())
                     saveSnapshot()
@@ -513,6 +585,7 @@ public final class CalendarWeekStore: ObservableObject {
         scheduleError = nil
         lastAnnouncedChannel = nil
         scheduling = true
+        let account = accountID
         Task.blocking { [weak self] in
             do {
                 let created = try runner(trimmed, start, end, timeZone, online)
@@ -532,18 +605,24 @@ public final class CalendarWeekStore: ObservableObject {
                 }()
                 await MainActor.run { [weak self] in
                     guard let self else { return }
-                    self.meetings.append(created.event)
-                    self.invalidateShownWeek()
+                    // A creation that lands after an account switch
+                    // belongs to the old mailbox: never append its row
+                    // here, only release the sheet state.
                     self.scheduling = false
                     self.showSchedule = false
+                    guard account == self.accountID else { return }
+                    self.meetings.append(created.event)
+                    self.invalidateShownWeek()
                     self.lastAnnouncedChannel = outcome.announced
                     self.scheduleError = outcome.error
                     if self.state == .empty { self.state = .loaded }
                 }
             } catch {
                 await MainActor.run { [weak self] in
-                    self?.scheduling = false
-                    self?.scheduleError = Self.message(for: error)
+                    guard let self else { return }
+                    self.scheduling = false
+                    guard account == self.accountID else { return }
+                    self.scheduleError = Self.message(for: error)
                 }
             }
         }
@@ -574,20 +653,26 @@ public final class CalendarWeekStore: ObservableObject {
         let runner = cancelRunner
         cancelError = nil
         cancelingID = eventID
+        let account = accountID
         Task.blocking { [weak self] in
             do {
                 _ = try runner(eventID)
                 await MainActor.run { [weak self] in
                     guard let self else { return }
+                    self.cancelingID = nil
+                    // A cancel that lands after an account switch must
+                    // not mutate the new account's grid.
+                    guard account == self.accountID else { return }
                     self.meetings.removeAll { $0.id == eventID }
                     self.invalidateShownWeek()
-                    self.cancelingID = nil
                     if self.meetings.isEmpty { self.state = .empty }
                 }
             } catch {
                 await MainActor.run { [weak self] in
-                    self?.cancelingID = nil
-                    self?.cancelError = Self.message(for: error)
+                    guard let self else { return }
+                    self.cancelingID = nil
+                    guard account == self.accountID else { return }
+                    self.cancelError = Self.message(for: error)
                 }
             }
         }

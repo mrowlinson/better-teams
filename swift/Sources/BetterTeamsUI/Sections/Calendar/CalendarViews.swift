@@ -509,7 +509,8 @@ struct MeetingInspector: View {
                     }
                 }
                 if MeetingExtrasBlock.shows(for: meeting), let call = model?.app?.call {
-                    MeetingExtrasBlock(meeting: meeting, isDemo: model?.app?.isDemo ?? true, call: call)
+                    MeetingExtrasBlock(meeting: meeting, isDemo: model?.app?.isDemo ?? true,
+                                       accountID: model?.app?.accounts.activeID, call: call)
                 }
                 if let info = meeting.info, let line = CalendarDetailsText.statusLine(info) {
                     CalendarFactRow(symbol: "bell") { Text(line).foregroundStyle(.secondary) }

@@ -243,7 +243,8 @@ struct EventDetailsView: View {
                 teamsBlock(m)
             }
             if MeetingExtrasBlock.shows(for: m), let call = model?.app?.call {
-                MeetingExtrasBlock(meeting: m, isDemo: model?.app?.isDemo ?? true, call: call)
+                MeetingExtrasBlock(meeting: m, isDemo: model?.app?.isDemo ?? true,
+                                   accountID: model?.app?.accounts.activeID, call: call)
             }
             if let files = detail?.attachments, !files.isEmpty {
                 CalendarFactRow(symbol: "paperclip") {

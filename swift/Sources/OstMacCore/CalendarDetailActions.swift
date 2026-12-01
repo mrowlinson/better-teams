@@ -26,9 +26,11 @@ extension CalendarWeekStore {
         personalError = nil
         if localEdits { return true }
         let runner = runners.update
+        let account = accountID
         do {
             var updated = try await Task.blocking { try runner(id, patch) }.value
-            if let r = patch.reminderMinutes, r < 0, updated.info?.reminderMinutes != nil {
+            if let r = patch.reminderMinutes, r < 0, updated.info?.reminderMinutes != nil,
+               account == accountID {
                 // Reminder off: confirm with a fresh read (the PATCH reply
                 // can still carry the old reminder).
                 let detail = runners.detail
@@ -38,10 +40,14 @@ extension CalendarWeekStore {
                     personalError = "Outlook kept the reminder on for this event"
                 }
             }
+            // A write that lands after an account switch still landed,
+            // but its rows belong to the old mailbox.
+            guard account == accountID else { return true }
             let final = updated
             mutateRows({ $0.id == id }, { _ in final })
             return true
         } catch {
+            guard account == accountID else { return false }
             // Per-entity restore: only this row's copies roll back, and
             // only where no concurrent edit has since touched them.
             let stateAfterMutation = restoreEntity(snap, id: id, change: change)
@@ -66,10 +72,11 @@ extension CalendarWeekStore {
         guard !categoriesLoaded, !categoriesLoading, !localEdits else { return }
         categoriesLoading = true
         let runner = runners.categories
+        let account = accountID
         Task {
             defer { categoriesLoading = false }
             let master = try? await Task.blocking { try runner() }.value
-            guard let master else { return }
+            guard let master, account == accountID else { return }
             categoryList = CalendarCategory.merged(master, seen: meetings + monthMeetings)
             categoriesLoaded = true
         }
@@ -100,10 +107,12 @@ extension CalendarWeekStore {
         defer { forwarding = false }
         let runner = runners.forward
         let id = row.id
+        let account = accountID
         do {
             try await Task.blocking { try runner(id, to, comment) }.value
             return true
         } catch {
+            guard account == accountID else { return false }
             forwardError = Self.message(for: error)
             return false
         }
@@ -155,10 +164,14 @@ extension CalendarWeekStore {
         removeError = nil
         if localEdits { return }
         let runner = runners.remove
+        let account = accountID
         Task {
             do {
                 try await Task.blocking { try runner(target) }.value
             } catch {
+                // A failure that lands after an account switch must not
+                // restore the old mailbox's rows over the new account.
+                guard account == accountID else { return }
                 for (id, snap) in zip(ids, snaps) {
                     _ = restoreEntity(snap, id: id, change: removeChange)
                 }
@@ -179,6 +192,7 @@ extension CalendarWeekStore {
         downloading.insert(file.id)
         attachmentErrors[file.id] = nil
         defer { downloading.remove(file.id) }
+        let account = accountID
         let bytes: Data
         if localEdits {
             bytes = Data("Demo attachment: \(file.name)\n".utf8)
@@ -187,9 +201,13 @@ extension CalendarWeekStore {
             do {
                 bytes = try await Task.blocking { try runner(eventID, file.id) }.value
             } catch {
+                guard account == accountID else { return nil }
                 attachmentErrors[file.id] = Self.message(for: error)
                 return nil
             }
+            // Bytes fetched for the old mailbox are not filed under the
+            // new account's attachment map.
+            guard account == accountID else { return nil }
         }
         let dir = downloadsFolder()
         // D13: sanitize the remote leaf, prove containment, and write
@@ -282,12 +300,17 @@ extension CalendarWeekStore {
             var d = draft
             d.subject = name
             let sent = d
+            let account = accountID
             do {
                 row = try await Task.blocking { try runner(sent) }.value
             } catch {
+                guard account == accountID else { return nil }
                 createError = Self.message(for: error)
                 return nil
             }
+            // A creation that lands after an account switch belongs to
+            // the old mailbox: report it, never insert it here.
+            guard account == accountID else { return row }
         }
         insert(row)
         return row
@@ -311,9 +334,11 @@ extension CalendarWeekStore {
         let runner = runners.webinar
         let draft = WebinarDraft(title: name, start: start, end: end,
                                  description: CalendarEvents.nonEmpty(description), audience: audience)
+        let account = accountID
         do {
             return try await Task.blocking { try runner(draft) }.value
         } catch {
+            guard account == accountID else { return nil }
             createError = Self.message(for: error)
             return nil
         }
@@ -341,10 +366,12 @@ extension CalendarWeekStore {
         webinarSaving = true
         defer { webinarSaving = false }
         let runner = runners.updateWebinar
+        let account = accountID
         do {
             try await Task.blocking { try runner(id, patch) }.value
             return true
         } catch {
+            guard account == accountID else { return false }
             webinarSaveError = Self.message(for: error)
             return false
         }
@@ -364,10 +391,14 @@ extension CalendarWeekStore {
         webinarRegsLoading.insert(id)
         webinarRegsError[id] = nil
         let runner = runners.webinarRegistrations
+        let account = accountID
         Task {
             do {
-                webinarRegs[id] = try await Task.blocking { try runner(id) }.value
+                let regs = try await Task.blocking { try runner(id) }.value
+                guard account == accountID else { webinarRegsLoading.remove(id); return }
+                webinarRegs[id] = regs
             } catch {
+                guard account == accountID else { webinarRegsLoading.remove(id); return }
                 webinarRegsError[id] = Self.message(for: error)
             }
             webinarRegsLoading.remove(id)
@@ -395,11 +426,14 @@ extension CalendarWeekStore {
         }
         instancesLoading.insert(id)
         let runner = runners.instances
+        let account = accountID
         Task {
             do {
                 let rows = try await Task.blocking { try runner(id, from, to) }.value
+                guard account == accountID else { instancesLoading.remove(id); return }
                 seriesInstances[id] = rows.sorted { ($0.start ?? "") < ($1.start ?? "") }
             } catch {
+                guard account == accountID else { instancesLoading.remove(id); return }
                 instancesError[id] = Self.message(for: error)
             }
             instancesLoading.remove(id)

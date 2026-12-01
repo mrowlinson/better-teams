@@ -138,6 +138,14 @@ public enum DeviceAuth {
             }
         }
 
+        /// Current logout/login generation for one profile (P2-B05 read
+        /// isolation: core read-coalescer keys carry it so a logout→login
+        /// rotation never shares a slot with a pre-logout flight).
+        static func epoch(for profile: String) -> UInt64 {
+            lock.lock(); defer { lock.unlock() }
+            return epoch[TomlConfig.normalize(profile)] ?? 0
+        }
+
         /// Sign-out path (was the `retain` in `sign_out_json_for`).
         /// Normalizes like the Rust `target` compare. Bumps the profile
         /// epoch so in-flight copies abort at commit time.

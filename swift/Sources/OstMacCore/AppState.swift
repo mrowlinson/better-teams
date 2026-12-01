@@ -1168,9 +1168,10 @@ public final class AppState: ObservableObject {
     /// CHATSYNC2b R3: read / marked-unread changes made elsewhere reach
     /// the list rows at once (the 20 s re-read stays as the fallback for
     /// missed frames).
-    func subscribeReadState(_ feed: RealtimeFeed) {
+    func subscribeReadState(_ feed: RealtimeFeed, gate: AccountProfileGate? = nil) {
         feed.onReadState { [weak self] evs in
-            Task { @MainActor [weak self] in self?.adoptPushedReadState(evs) }
+            let arrival = gate?.activeID
+            Task { @MainActor [weak self] in self?.adoptPushedReadState(evs, arrivalAccount: arrival) }
         }
     }
 
@@ -1178,7 +1179,15 @@ public final class AppState: ObservableObject {
     /// R3) for listed chats: same adoption as a fetched page, ordered by
     /// the server's event time so a local change made after it stays.
     /// Only changed rows publish (UnreadStore diffs), so nothing flashes.
-    func adoptPushedReadState(_ events: [ReadStateEvent]) {
+    func adoptPushedReadState(_ events: [ReadStateEvent], arrivalAccount: String? = nil) {
+        // B06: stale read-state pushes (switch/sign-out during the hop)
+        // never touch the new account's list, horizons, or unread.
+        // Production uses the pure helper (covered by
+        // MsgB03RegressionTests) so tests and live share one predicate.
+        guard Self.shouldHandleArrival(
+            arrival: arrivalAccount, active: accounts.activeID, session: accountSessionID,
+            signedIn: signedIn == true, shutDown: shutDown,
+            desync: profileGate.isDesynchronized, isDemo: isDemo) else { return }
         let owner = resolvedOwnerMRI.flatMap(Mri.oid(from:))
         var any = false
         for ev in events where chats.chat(id: ev.chatID) != nil {
@@ -1604,9 +1613,9 @@ public final class AppState: ObservableObject {
                 let resp: MessagesResponse
                 do {
                     if page == 0 {
-                        resp = try runner.run({ try RustCore.messages(chatID: chatID, limit: 50) }, accountID: acct)
+                        resp = try runner.run({ try RustCore.messages(chatID: chatID, limit: 50, profile: acct) }, accountID: acct)
                     } else if let t = token {
-                        resp = try runner.run({ try RustCore.messagesPage(chatID: chatID, pageToken: t, limit: 50) },
+                        resp = try runner.run({ try RustCore.messagesPage(chatID: chatID, pageToken: t, limit: 50, profile: acct) },
                                               accountID: acct)
                     } else {
                         complete = true
@@ -1742,6 +1751,16 @@ public final class AppState: ObservableObject {
         // never cross accounts); notes/file-search/contacts/shared rows
         // are dropped so the new account never paints the old one's.
         activity.resetForAccount(key: ActivityStore.key(for: id))
+        // msg-b06/B12: the calendar store is retained across switches —
+        // re-point it so the transition drops every in-flight read and
+        // every account-owned row (weeks/details/attachments/options/
+        // registrants/instances/categories/free-busy), then refresh for
+        // the new mailbox. Same for approvals and action items: a
+        // retained store is a reset, not a refresh.
+        calWeek.accountID = id
+        calWeek.refresh()
+        approvals.resetForAccount()
+        actionItems.reset()
         notes.resetForAccount(accountID: id)
         filePeople.clear()
         contacts.resetForAccount(pinKey: ContactsStore.pinKey(for: id))
@@ -2198,26 +2217,36 @@ public final class AppState: ObservableObject {
                 let stamped = msg.stamped(accountID: gate.activeID)
                 Task { @MainActor [weak self] in self?.handleRealtime(stamped) }
             }
+            // B06: every other live hop carries its collection-time
+            // owner too (the structs carry no account, so the arrival
+            // id travels alongside). Handlers drop stale work before
+            // the first side effect; foreign message events route to
+            // the owning window graph instead of the active stores.
             feed.onResync { [weak self] in
-                Task { @MainActor [weak self] in self?.handleResync() }
+                let arrival = gate.activeID
+                Task { @MainActor [weak self] in self?.handleResync(arrivalAccount: arrival) }
             }
             feed.onCall { [weak self] ev in
+                let arrival = gate.activeID
                 Task { @MainActor [weak self] in
-                    self?.handleCall(ev)
-                    self?.history.noteEvent(ev)
+                    self?.handleCall(ev, arrivalAccount: arrival)
+                    self?.noteCallHistory(ev, arrivalAccount: arrival)
                 }
             }
             feed.onTyping { [weak self] ev in
-                Task { @MainActor [weak self] in self?.handleTyping(ev) }
+                let arrival = gate.activeID
+                Task { @MainActor [weak self] in self?.handleTyping(ev, arrivalAccount: arrival) }
             }
             feed.onRoster { [weak self] ev in
-                Task { @MainActor [weak self] in self?.handleRoster(ev) }
+                let arrival = gate.activeID
+                Task { @MainActor [weak self] in self?.handleRoster(ev, arrivalAccount: arrival) }
             }
             // TEAMSYNC: team/channel/thread tree changed elsewhere.
-            feed.onThreadUpdate { [weak self] _ in
-                Task { @MainActor [weak self] in self?.teamsSync.kick() }
+            feed.onThreadUpdate { [weak self] threads in
+                let arrival = gate.activeID
+                Task { @MainActor [weak self] in self?.handleThreadUpdate(threads, arrivalAccount: arrival) }
             }
-            subscribeReadState(feed)
+            subscribeReadState(feed, gate: gate)
             // Single shared response delegate (routes both banner
             // families; installed after Notifier.setup so it wins).
             notifs.attach()
@@ -3155,7 +3184,13 @@ public final class AppState: ObservableObject {
     /// One typing event: count it, refresh that sender's per-thread
     /// timeout. Never touches the chat list (no refresh — the timeline
     /// row is the only surface); own typing echoes are skipped.
-    private func handleTyping(_ ev: TypingEvent) {
+    /// B06: drops stale work collected for another account (switch /
+    /// sign-out during the hop) before the first side effect.
+    private func handleTyping(_ ev: TypingEvent, arrivalAccount: String? = nil) {
+        guard Self.shouldHandleArrival(
+            arrival: arrivalAccount, active: accounts.activeID, session: accountSessionID,
+            signedIn: signedIn == true, shutDown: shutDown,
+            desync: profileGate.isDesynchronized, isDemo: isDemo) else { return }
         feedTyping += 1
         if ev.sender != conv.ownDisplayName {
             typing.ingest(ev)
@@ -3165,7 +3200,12 @@ public final class AppState: ObservableObject {
     /// One roster snapshot: count it, upsert the row in place. Never
     /// touches the chat list (no refresh — the roster is the only
     /// surface); own rows are kept (self is a participant too).
-    private func handleRoster(_ ev: MeetingRosterEvent) {
+    /// B06: same stale guard as typing (no cross-account roster).
+    private func handleRoster(_ ev: MeetingRosterEvent, arrivalAccount: String? = nil) {
+        guard Self.shouldHandleArrival(
+            arrival: arrivalAccount, active: accounts.activeID, session: accountSessionID,
+            signedIn: signedIn == true, shutDown: shutDown,
+            desync: profileGate.isDesynchronized, isDemo: isDemo) else { return }
         feedRoster += 1
         meeting.ingest(ev)
         // gap-g8: popped meetings take their own roster frames.
@@ -3174,7 +3214,12 @@ public final class AppState: ObservableObject {
 
     /// Call events land in the call slot; a remote end also closes the
     /// meeting (the thread stays persisted, roster speaking clears).
-    private func handleCall(_ ev: CallEvent) {
+    /// B06: stale call frames never touch the new account's slot.
+    private func handleCall(_ ev: CallEvent, arrivalAccount: String? = nil) {
+        guard Self.shouldHandleArrival(
+            arrival: arrivalAccount, active: accounts.activeID, session: accountSessionID,
+            signedIn: signedIn == true, shutDown: shutDown,
+            desync: profileGate.isDesynchronized, isDemo: isDemo) else { return }
         call.ingest(ev)
         if ev.kind == "end" || ev.kind == "rejected" {
             // V2: a stale terminal for another call must not end the
@@ -3183,6 +3228,17 @@ public final class AppState: ObservableObject {
             meetingChat.endMeeting()
             meeting.noteMeetingEnded()
         }
+    }
+
+    /// Per-account call-history write for one live call frame (B06:
+    /// same stale guard as the slot — never lands in the wrong
+    /// account's history).
+    private func noteCallHistory(_ ev: CallEvent, arrivalAccount: String? = nil) {
+        guard Self.shouldHandleArrival(
+            arrival: arrivalAccount, active: accounts.activeID, session: accountSessionID,
+            signedIn: signedIn == true, shutDown: shutDown,
+            desync: profileGate.isDesynchronized, isDemo: isDemo) else { return }
+        history.noteEvent(ev)
     }
 
     // MARK: - Offline search index (gap-g6g7)
@@ -3327,6 +3383,33 @@ public final class AppState: ObservableObject {
             feedDesyncDropped += 1
             return
         }
+        // B06: enforce the collection-time stamp before the first side
+        // effect. Signed-out/shut-down never publishes; foreign events
+        // (switch during the hop) route to the owning window graph only
+        // — never the active list/index/digest/notify path. Nil stamps
+        // stay back-compat (active account). Demo keeps existing
+        // behavior (no account to guard). Production uses the pure
+        // helper (covered by MsgB03RegressionTests) so tests and live
+        // share one predicate.
+        if !isDemo {
+            let ok = Self.shouldHandleRealtimeMessage(
+                msgOwner: msg.accountID, active: accounts.activeID,
+                session: accountSessionID, signedIn: signedIn == true,
+                shutDown: shutDown, desync: false, isDemo: false)
+            if !ok {
+                if let owner = msg.accountID, !owner.isEmpty,
+                   signedIn == true, !shutDown {
+                    // Stale for the active account: owning window takes it
+                    // (list + open bubble) with no unread/banner accrual
+                    // here — the background sweep banners the inactive
+                    // account with its own rules snapshot + account naming.
+                    _ = accountWindows.ingest(
+                        msg, decision: .skip(reason: "foreign-account"),
+                        activeID: accounts.activeID)
+                }
+                return
+            }
+        }
         refreshFeedStatus()
         // System stream: the feed refresh above owns it. Return
         // before the chat path.
@@ -3403,9 +3486,13 @@ public final class AppState: ObservableObject {
                 noteSuppressedIfWarranted(msg, chatName: chatName, decision: decision)
                 posted = false
             } else {
+                // B06: bind the live banner to the stamped identity (nil
+                // stamps resolve to active inside Notifier; explicit ids
+                // survive a switch between decision and post).
                 posted = maybeNotify(
                     msg, chatName: chatName, decision: decision,
-                    mutedChatIDs: rules.config.mutedChatIDs)
+                    mutedChatIDs: rules.config.mutedChatIDs,
+                    accountID: msg.accountID ?? accounts.activeID)
             }
             // Posted-count counts posts, not decisions: a suppressed
             // or gated .notify never increments.
@@ -3798,7 +3885,13 @@ public final class AppState: ObservableObject {
     }
 
     /// Push had a gap: re-fetch the open chat plus the list.
-    private func handleResync() {
+    /// B06: stale resyncs (switch/sign-out during the hop) never
+    /// refetch the new account's stores.
+    private func handleResync(arrivalAccount: String? = nil) {
+        guard Self.shouldHandleArrival(
+            arrival: arrivalAccount, active: accounts.activeID, session: accountSessionID,
+            signedIn: signedIn == true, shutDown: shutDown,
+            desync: profileGate.isDesynchronized, isDemo: isDemo) else { return }
         feedResyncs += 1
         refreshFeedStatus()
         if openChatID != nil, !isDemo {
@@ -3806,6 +3899,17 @@ public final class AppState: ObservableObject {
             conv.refresh()
         }
         chats.refresh()
+    }
+
+    /// Team/channel/thread tree changed elsewhere (B06: same stale
+    /// guard — a stale kick must not drive the new account's sync).
+    private func handleThreadUpdate(_ threads: [String], arrivalAccount: String? = nil) {
+        guard Self.shouldHandleArrival(
+            arrival: arrivalAccount, active: accounts.activeID, session: accountSessionID,
+            signedIn: signedIn == true, shutDown: shutDown,
+            desync: profileGate.isDesynchronized, isDemo: isDemo) else { return }
+        _ = threads
+        teamsSync.kick()
     }
 
     // MARK: - Background accounts (gap-g1)
@@ -4046,11 +4150,91 @@ public final class AppState: ObservableObject {
         guard signedIn == true, let account = accounts.activeID,
               !firingScheduled else { return }
         firingScheduled = true
+        // B05: pin the fire-time owner for the whole batch. Each item
+        // carries its own immutable owner + client id; per-item work
+        // re-verifies it instead of re-reading the live active id.
+        let fireOwner = account
         let due = scheduled.claimForDelivery(now: now, accountID: account)
         Task { @MainActor [weak self] in
             defer { self?.firingScheduled = false }
             guard let self else { return }
-            for item in due { await self.deliverScheduled(item) }
+            for item in due { await self.deliverScheduled(item, owner: fireOwner) }
+        }
+    }
+
+    /// B05/B06 pure guards (testable): same predicates the live
+    /// handlers enforce before the first side effect. Demo bypasses
+    /// (no account to guard); nil/empty owners mean active
+    /// (back-compat wire without a stamp).
+    nonisolated static func shouldDeliverScheduled(
+        itemOwner: String?, owner: String, active: String?, session: String,
+        signedIn: Bool, shutDown: Bool, desync: Bool, isDemo: Bool
+    ) -> Bool {
+        if isDemo { return true }
+        guard signedIn, !shutDown, !desync else { return false }
+        guard let itemOwner, !itemOwner.isEmpty, itemOwner == owner else { return false }
+        guard let active, !active.isEmpty, active == owner, session == owner else { return false }
+        return true
+    }
+
+    nonisolated static func shouldSettleScheduled(
+        active: String?, session: String,
+        signedIn: Bool, shutDown: Bool, owner: String, isDemo: Bool
+    ) -> Bool {
+        if isDemo { return true }
+        guard signedIn, !shutDown else { return false }
+        guard let active, !active.isEmpty, active == owner, session == owner else { return false }
+        return true
+    }
+
+    /// B06: live message guard. Foreign owners (switch during the hop)
+    /// must not touch the active stores — the caller routes them to the
+    /// owning window graph instead.
+    nonisolated static func shouldHandleRealtimeMessage(
+        msgOwner: String?, active: String?, session: String,
+        signedIn: Bool, shutDown: Bool, desync: Bool, isDemo: Bool
+    ) -> Bool {
+        if isDemo { return true }
+        if desync { return false }
+        guard signedIn, !shutDown else { return false }
+        if let owner = msgOwner, !owner.isEmpty {
+            guard let active, !active.isEmpty, active == owner, session == owner else { return false }
+        }
+        return true
+    }
+
+    /// B06: unstamped live hops (typing/roster/call/resync/threads/read
+    /// state). Nil/empty arrivals use the signed-in gate only; stamped
+    /// arrivals must still match the active session.
+    nonisolated static func shouldHandleArrival(
+        arrival: String?, active: String?, session: String,
+        signedIn: Bool, shutDown: Bool, desync: Bool, isDemo: Bool
+    ) -> Bool {
+        if isDemo { return true }
+        if desync { return false }
+        guard signedIn, !shutDown else { return false }
+        if let arrival, !arrival.isEmpty {
+            guard let active, !active.isEmpty, active == arrival, session == arrival else { return false }
+        }
+        return true
+    }
+
+    /// Immediate single-item delivery for Send Now (B05): the same
+    /// claim→dispatch→ack path as the timer, not the composer. The
+    /// item's stable client id + verify-first + `.plain` route are
+    /// reused; the armed quote reply is never consumed. Future items
+    /// send early; failures park as `.needsAttention` like the timer.
+    public func deliverScheduledNow(id: String) {
+        guard !isDemo, signedIn == true, !shutDown,
+              let owner = accounts.activeID,
+              !profileGate.isDesynchronized else { return }
+        guard let item = scheduled.items.first(where: { $0.id == id }) else { return }
+        // Only the owning account's items, and only this chat's queue
+        // (the sheet lists one chat; cross-chat ids never dispatch).
+        guard item.accountID == owner else { return }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.deliverScheduled(item, owner: owner)
         }
     }
 
@@ -4061,12 +4245,21 @@ public final class AppState: ObservableObject {
     /// user (`.needsAttention`, never silently lost via `try?`).
     /// review-acc1 A1: the dispatch runs inside the gate under the
     /// fire-time account (serialized vs flips; refuses on desync).
-    /// Stored items carry no profile (D2 owns that gap).
-    private func deliverScheduled(_ item: ScheduledItem) async {
+    /// B05: the owner is the item's immutable stamp (== fire-time
+    /// claim), never a per-item re-read of the live active id. A
+    /// switch/sign-out parks remaining work (leaves `.attempting`
+    /// for the owning account's next tick) instead of dispatching
+    /// as the wrong account or acking the wrong queue file.
+    private func deliverScheduled(_ item: ScheduledItem, owner: String) async {
+        // Pre-dispatch park: signed out, shut down, desync, or no
+        // longer the owner (switch/rebind) — leave `.attempting`.
+        guard Self.shouldDeliverScheduled(
+            itemOwner: item.accountID, owner: owner, active: accounts.activeID,
+            session: accountSessionID, signedIn: signedIn == true,
+            shutDown: shutDown, desync: profileGate.isDesynchronized, isDemo: isDemo) else { return }
         // msg-b02 B04: scheduled dispatch via the ambient coordinator —
         // feed pause inside the claim, verified restoration + restart.
         let ambient = makeAmbientRunner()
-        let acct = accounts.activeID
         let request = OutgoingSend(
             chatID: item.chatID, text: item.text, route: .plain,
             clientMessageID: item.clientMessageID)
@@ -4074,23 +4267,54 @@ public final class AppState: ObservableObject {
             do {
                 return try ambient.run(
                     { SendPipeline.run(request, transport: .live, verifyFirst: true) },
-                    accountID: acct)
+                    accountID: owner)
             } catch {
                 return .failed(String(describing: error))
             }
         }.value
+        settleScheduled(item: item, owner: owner, outcome: outcome)
+    }
+
+    /// Owner-correct settle for one dispatched item (B05): when still
+    /// bound to the owner, settle the live store (memory + disk).
+    /// After a rebind (switch), settle the owner's file via an
+    /// ephemeral owner-bound store so the wrong queue is never acked
+    /// and the owner's `.attempting` never sticks. Sign-out/shutdown
+    /// parks (leaves `.attempting` for the next sign-in; verify-first
+    /// makes the retry idempotent).
+    private func settleScheduled(item: ScheduledItem, owner: String, outcome: SendOutcome) {
+        guard Self.shouldSettleScheduled(
+            active: accounts.activeID, session: accountSessionID,
+            signedIn: signedIn == true, shutDown: shutDown, owner: owner, isDemo: isDemo) else {
+            // Switched or signed out during dispatch: leave
+            // `.attempting` in the owner's file (retry verify-first).
+            // If still bound (same owner, e.g. transient signedIn
+            // flip), the next tick reclaims it — never ack the wrong
+            // queue here.
+            return
+        }
+        if scheduled.accountID == owner {
+            switch outcome {
+            case .sent:
+                scheduled.acknowledge(id: item.id)
+            case .failed(let err):
+                scheduled.noteFailure(id: item.id, message: err)
+            case .unknown(let err):
+                scheduled.noteFailure(id: item.id, message: "send status unknown: \(err)")
+            }
+            return
+        }
+        // Rebound since claim (switch): settle the owner's file
+        // directly. The live `scheduled` now serves another account
+        // and must not be touched.
+        let ownerStore = ScheduledSendStore(path: scheduled.path, accountID: owner)
         switch outcome {
         case .sent:
-            scheduled.acknowledge(id: item.id)
+            ownerStore.acknowledge(id: item.id)
         case .failed(let err):
-            scheduled.noteFailure(id: item.id, message: err)
+            ownerStore.noteFailure(id: item.id, message: err)
         case .unknown(let err):
-            // D4 convention (ConversationStore/MeetingChatStore): the
-            // verify read failed too — the send may have landed. Park
-            // like a failure (never presented as sent); the retry
-            // re-verifies first on the same client id, never re-posts
-            // blindly.
-            scheduled.noteFailure(id: item.id, message: "send status unknown: \(err)")
+            ownerStore.noteFailure(id: item.id, message: "send status unknown: \(err)")
         }
     }
 

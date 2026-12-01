@@ -215,6 +215,7 @@ extension CalendarWeekStore {
         let grid = monthGrid(containing: date)
         monthGeneration &+= 1
         let generation = monthGeneration
+        let account = accountID
         let keys = grid.weeks.map(key)
         let missing = keys.filter { k in
             guard let hit = weekCache[k] else { return true }
@@ -229,9 +230,9 @@ extension CalendarWeekStore {
         let fetcher = weekFetcher
         Task {
             let fetched = await Self.fetchWeeks(missing, fetcher: fetcher)
+            guard generation == monthGeneration, account == accountID else { return }
             for (k, resp) in fetched { weekCache[k] = (resp, Date()) }
             if !fetched.isEmpty { saveSnapshot() }
-            guard generation == monthGeneration else { return }
             isLoadingMonth = false
             if fetched.count < missing.count, !monthLoaded {
                 state = .error("Couldn't load this month")
@@ -260,6 +261,7 @@ extension CalendarWeekStore {
 
     private func prefetchNeighborMonths(of first: Date) {
         guard prefetchesAdjacentWeeks || localEdits else { return }
+        let account = accountID
         for n in [-1, 1] {
             guard let d = calendar.date(byAdding: .month, value: n, to: first) else { continue }
             let keys = monthGrid(containing: d).weeks.map(key).filter { weekCache[$0] == nil }
@@ -269,6 +271,7 @@ extension CalendarWeekStore {
             Task {
                 let fetched = await Self.fetchWeeks(fresh, fetcher: fetcher)
                 for k in fresh { prefetching.remove(k) }
+                guard account == accountID else { return }
                 for (k, resp) in fetched where weekCache[k] == nil { weekCache[k] = (resp, Date()) }
                 if !fetched.isEmpty { saveSnapshot() }
             }
@@ -497,6 +500,7 @@ extension CalendarWeekStore {
         detailLoading.insert(id)
         detailErrors[id] = nil
         let runner = runners.detail
+        let account = accountID
         Task {
             let result: Result<CalendarEventDetail, Error>
             do {
@@ -505,6 +509,10 @@ extension CalendarWeekStore {
                 result = .failure(error)
             }
             detailLoading.remove(id)
+            // A completion that lands after an account switch is
+            // dropped: neither the detail cache, the grid rows, nor the
+            // error map may absorb another mailbox's read.
+            guard account == accountID else { return }
             switch result {
             case .success(let d):
                 details[id] = d
@@ -528,8 +536,10 @@ extension CalendarWeekStore {
         if row(id: id) != nil { return true }
         if localEdits { return false }
         let runner = runners.detail
+        let account = accountID
         do {
             let d = try await Task.blocking { try runner(id) }.value
+            guard account == accountID else { return false }
             details[id] = d
             return true
         } catch {
@@ -565,10 +575,15 @@ extension CalendarWeekStore {
         if localEdits { return }
         respondingID = row.id
         let runner = runners.respond
+        let account = accountID
         Task {
             do {
                 try await Task.blocking { try runner(target, action) }.value
             } catch {
+                // A failure that lands after an account switch must not
+                // restore the old mailbox's snapshot over the new one —
+                // it only releases the in-flight marker.
+                guard account == accountID else { respondingID = nil; return }
                 (meetings, monthMeetings, weekCache, details, state) = saved
                 rsvpError = Self.message(for: error)
             }
@@ -606,8 +621,13 @@ extension CalendarWeekStore {
         let runner = runners.update
         let target = seriesWide ? master! : row.id
         let sent = patch
+        let account = accountID
         do {
             let updated = try await Task.blocking { try runner(target, sent) }.value
+            // A write that lands after an account switch still landed
+            // on the server, but its rows belong to the old mailbox:
+            // never mutate the new account's grid with them.
+            guard account == accountID else { return true }
             if seriesWide {
                 mutateRows({ $0.info?.seriesMasterID == master }) { sent.applied(to: $0) }
             } else {
@@ -615,6 +635,7 @@ extension CalendarWeekStore {
             }
             return true
         } catch {
+            guard account == accountID else { return false }
             updateError = Self.message(for: error)
             return false
         }
@@ -638,11 +659,14 @@ extension CalendarWeekStore {
         optionsLoading.insert(row.id)
         optionsError = nil
         let runner = runners.meetingOptions
+        let account = accountID
         Task {
             do {
                 let sel = try await Task.blocking { try runner(row) }.value
+                guard account == accountID else { optionsLoading.remove(row.id); return }
                 optionsSelections[row.id] = sel
             } catch {
+                guard account == accountID else { optionsLoading.remove(row.id); return }
                 optionsError = Self.message(for: error)
             }
             optionsLoading.remove(row.id)
@@ -665,11 +689,14 @@ extension CalendarWeekStore {
         savingOptionsID = row.id
         defer { savingOptionsID = nil }
         let runner = runners.setMeetingOptions
+        let account = accountID
         do {
             let sel = try await Task.blocking { try runner(row, lobby, presenters) }.value
+            guard account == accountID else { return sel }
             optionsSelections[row.id] = sel
             return sel
         } catch {
+            guard account == accountID else { return nil }
             optionsError = Self.message(for: error)
             return nil
         }
@@ -708,12 +735,18 @@ extension CalendarWeekStore {
             meetingNow = true
             defer { meetingNow = false }
             let runner = runners.meetNow
+            let account = accountID
             do {
                 created = try await Task.blocking { try runner(name) }.value
             } catch {
+                guard account == accountID else { return nil }
                 meetNowError = Self.message(for: error)
                 return nil
             }
+            // A creation that lands after an account switch created the
+            // meeting on the old mailbox: report it, but never plant
+            // its row in the new account's grid.
+            guard account == accountID else { return created }
         }
         insert(created)
         return created

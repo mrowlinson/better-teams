@@ -538,23 +538,78 @@ public enum RustCore {
     /// In-flight coalescer (launch-r2): the open/refresh/poll/catch-up
     /// paths fetch the same chat head concurrently — one fetch, shared
     /// result. Pages chain on distinct tokens, so key by token too.
+    /// P2-B05: the slot is per verified account-generation (account +
+    /// credential generation + resource + parameters), so two accounts
+    /// sharing a chat ID never share a flight.
     private static let messagesCoalescer = SyncCoalescer<MessagesResponse>()
 
-    public static func messages(chatID: String, limit: Int32 = 50) throws -> MessagesResponse {
-        try messagesCoalescer.run(key: "head:\(chatID):\(limit)") {
-            try chatID.withCString { ptr in
-                try call(ostmac_messages(ptr, limit), as: MessagesResponse.self)
-            }
+    /// P2-B05: coalescer slot for one account-generation's head read.
+    static func messagesKey(chatID: String, limit: Int32, profile: String) -> String {
+        let name = TomlConfig.normalize(profile)
+        return "head:\(name):\(DeviceAuth.Sessions.epoch(for: name)):\(chatID):\(limit)"
+    }
+
+    /// P2-B05: coalescer slot for one account-generation's page read.
+    static func messagesPageKey(
+        chatID: String, pageToken: String, limit: Int32, profile: String
+    ) -> String {
+        let name = TomlConfig.normalize(profile)
+        return "page:\(name):\(DeviceAuth.Sessions.epoch(for: name)):\(chatID):\(pageToken):\(limit)"
+    }
+
+    /// P2-B05: the ambient FFI read runs under whatever profile is
+    /// active; if the Swift-visible active account moved across the
+    /// call, the bytes may belong to another account — discard them,
+    /// never deliver. (A logout→login round trip back to the same
+    /// name is NOT caught here; that ABA needs a profile-bound FFI.
+    /// Callers running under an explicit account pass it as
+    /// `profile` so the slot is still theirs.)
+    static func verifyActiveProfileStable(before: String) throws {
+        guard TomlConfig.normalize(CoreLocal.activeProfileID())
+            == TomlConfig.normalize(before)
+        else {
+            throw CoreCallError.failed(
+                "messages: active account changed mid-read; discarding")
         }
     }
 
-    public static func messagesPage(chatID: String, pageToken: String, limit: Int32 = 50) throws -> MessagesResponse {
-        try messagesCoalescer.run(key: "page:\(chatID):\(pageToken):\(limit)") {
-            try chatID.withCString { idPtr in
+    /// Head messages for one chat. `profile` names the account whose
+    /// data is being read (nil = ambient active); callers running
+    /// under a gated account pass that account so the coalescer slot
+    /// is theirs even when the persisted active profile names
+    /// another account.
+    public static func messages(
+        chatID: String, limit: Int32 = 50, profile: String? = nil
+    ) throws -> MessagesResponse {
+        let claimed = TomlConfig.normalize(profile ?? CoreLocal.activeProfileID())
+        let key = messagesKey(chatID: chatID, limit: limit, profile: claimed)
+        let before = CoreLocal.activeProfileID()
+        return try messagesCoalescer.run(key: key) {
+            let resp: MessagesResponse = try chatID.withCString { ptr in
+                try call(ostmac_messages(ptr, limit), as: MessagesResponse.self)
+            }
+            try verifyActiveProfileStable(before: before)
+            return resp
+        }
+    }
+
+    /// One older-history page for one chat (same account rules as
+    /// `messages`).
+    public static func messagesPage(
+        chatID: String, pageToken: String, limit: Int32 = 50, profile: String? = nil
+    ) throws -> MessagesResponse {
+        let claimed = TomlConfig.normalize(profile ?? CoreLocal.activeProfileID())
+        let key = messagesPageKey(
+            chatID: chatID, pageToken: pageToken, limit: limit, profile: claimed)
+        let before = CoreLocal.activeProfileID()
+        return try messagesCoalescer.run(key: key) {
+            let resp: MessagesResponse = try chatID.withCString { idPtr in
                 try pageToken.withCString { tokPtr in
                     try call(ostmac_messages_page(idPtr, tokPtr, limit), as: MessagesResponse.self)
                 }
             }
+            try verifyActiveProfileStable(before: before)
+            return resp
         }
     }
 

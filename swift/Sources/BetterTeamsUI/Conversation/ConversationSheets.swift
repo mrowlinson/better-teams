@@ -265,8 +265,20 @@ struct ScheduledQueueSheet: View {
     }
 
     /// Sends into the open chat only (the queue lists this chat's items).
+    /// B05: live sends use the delivery path (verify-first, stable
+    /// client id, `.plain`, owner-pinned) — never the composer, whose
+    /// `send` would consume an unrelated armed quote reply and mint a
+    /// new id with no queue recovery. Demo (offline, no core/account)
+    /// keeps the local send.
     private func sendNow(_ item: ScheduledItem) {
-        guard item.chatID == conv.chatID, let taken = store.takeForEdit(id: item.id) else { return }
+        guard item.chatID == conv.chatID else { return }
+        if let app = model?.app, !app.isDemo {
+            let next = items.first { $0.id != item.id }?.id
+            app.deliverScheduledNow(id: item.id)
+            picked = next
+            return
+        }
+        guard let taken = store.takeForEdit(id: item.id) else { return }
         conv.send(text: taken.text)
         picked = items.first?.id
     }
