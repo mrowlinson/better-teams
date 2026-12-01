@@ -99,7 +99,7 @@ public enum FolderResolve {
         }
         if let d = trimmed(rule.senderDomain),
            let sender = chat.last_message_sender,
-           sender.lowercased().contains(d.lowercased())
+           senderDomainMatches(sender: sender, domain: d)
         {
             return true
         }
@@ -143,6 +143,22 @@ public enum FolderResolve {
     /// True when the optional pattern is a live matcher (non-blank).
     static func isMatcher(_ pattern: String?) -> Bool {
         trimmed(pattern) != nil
+    }
+
+    /// Email-domain match for a sender-domain rule: the sender's domain
+    /// (after the last `@`, so `"Marco <marco@contoso.com>"` works) must
+    /// equal the rule domain — never a substring (`evilcontoso.com`
+    /// does not match `contoso.com`). Display names without an address
+    /// never match.
+    public static func senderDomainMatches(sender: String, domain: String) -> Bool {
+        var d = domain.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if d.hasPrefix("@") { d.removeFirst() }
+        guard !d.isEmpty else { return false }
+        guard let at = sender.lastIndex(of: "@") else { return false }
+        var host = sender[sender.index(after: at)...].trimmingCharacters(in: .whitespacesAndNewlines)
+        if host.hasSuffix(">") { host = String(host.dropLast()).trimmingCharacters(in: .whitespacesAndNewlines) }
+        guard !host.isEmpty, !host.contains(" "), !host.contains("/"), !host.contains("@") else { return false }
+        return host.lowercased() == d
     }
 
     static func trimmed(_ s: String?) -> String? {
@@ -246,11 +262,19 @@ public final class FolderStore: ObservableObject {
 
     public func clearServerSyncError() { serverSyncError = nil }
 
+    /// Monotonic server-snapshot version. Every optimistic server-folder
+    /// mutation bumps it; `applyServer` only applies a snapshot whose
+    /// request started at-or-after the newest mutation, so a concurrent
+    /// move's answer or a stale folder read cannot clobber newer state.
+    public private(set) var serverVersion: UInt64 = 0
+
     /// Move a chat into a Teams folder (nil = out of every Teams folder).
     /// The list shows the move at once; Teams' answer replaces the
     /// folders, and a refusal puts everything back and sets
     /// `serverSyncError`. A local override for the chat is dropped (it
-    /// would hide the Teams folder) and restored on refusal.
+    /// would hide the Teams folder) and restored on refusal. The success
+    /// snapshot carries this move's version: an answer that lands after
+    /// a newer move or read started is stale and dropped.
     public func moveOnServer(chatID: String, to folderID: String?) async {
         let id = chatID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let mover = serverMover, !id.isEmpty, !movingIDs.contains(id) else { return }
@@ -272,13 +296,15 @@ public final class FolderStore: ObservableObject {
             overrides.removeValue(forKey: id)
             saveOverrides()
         }
+        serverVersion += 1
+        let base = serverVersion
         movingIDs.insert(id)
         serverSyncError = nil
         defer { movingIDs.remove(id) }
         do {
             let resp = try await ChatListViewModel.offPool { try mover(id, folderID ?? "") }
             guard resp.ok else { throw CoreCallError.failed("Teams didn't accept the move.") }
-            applyServer(resp.folders)
+            applyServer(resp.folders, base: base)
         } catch {
             // Restore this chat only, and only where no concurrent
             // change has since touched it (compare-and-swap on the
@@ -311,8 +337,14 @@ public final class FolderStore: ObservableObject {
     }
 
     /// Replace the Teams folders from a read. Unchanged input publishes
-    /// nothing (no list churn on refresh).
-    public func applyServer(_ list: [ServerChatFolder]) {
+    /// nothing (no list churn on refresh). `base` is the `serverVersion`
+    /// when the request started (nil = unversioned: always apply, for
+    /// seeds and tests): a snapshot older than a newer optimistic move
+    /// is stale and dropped, so concurrent moves and late reads cannot
+    /// clobber each other. Returns whether the snapshot applied.
+    @discardableResult
+    public func applyServer(_ list: [ServerChatFolder], base: UInt64? = nil) -> Bool {
+        if let base, base < serverVersion { return false }
         let next = list.map { ChatFolder(id: $0.id, name: $0.name) }
         var assign: [String: String] = [:]
         for f in list {
@@ -323,6 +355,7 @@ public final class FolderStore: ObservableObject {
         if next != serverFolders { serverFolders = next }
         if assign != serverAssignments { serverAssignments = assign }
         if favs != favoriteIDs { favoriteIDs = favs }
+        return true
     }
 
     /// Create a folder. Empty/blank and duplicate (case-insensitive,
@@ -355,6 +388,56 @@ public final class FolderStore: ObservableObject {
         }) else { return false }
         folders[i].name = clean
         saveFolders()
+        return true
+    }
+
+    /// Atomically replace folders + rules from validated sheet drafts:
+    /// `[(existing id or nil for a new folder, edited name)]` in draft
+    /// order plus the rules drafts in draft order. Validation first
+    /// (blank or duplicate — case-insensitive — names, or rows for
+    /// unknown folders, refuse the whole commit with no change); then
+    /// renames apply by id, so swapping two names (A↔B) works where
+    /// sequential per-folder renames fail against the intermediate
+    /// duplicate. Rules for removed folders go with the folder; the rest
+    /// replace the list in order (cleaned like `addRule`); assignments
+    /// to removed folders are pruned. Publishes once per collection and
+    /// persists once per key. Returns false (no change) on refusal.
+    @discardableResult
+    public func commit(folders drafts: [(id: String?, name: String)], rules ruleDrafts: [FolderRule]) -> Bool {
+        let known = Set(folders.map(\.id))
+        var seen = Set<String>()
+        for d in drafts {
+            let clean = d.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !clean.isEmpty else { return false }
+            if let id = d.id, !known.contains(id) { return false }
+            guard seen.insert(clean.lowercased()).inserted else { return false }
+        }
+        var next: [ChatFolder] = []
+        next.reserveCapacity(drafts.count)
+        for d in drafts {
+            let clean = d.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let id = d.id {
+                next.append(ChatFolder(id: id, name: clean))
+            } else {
+                next.append(ChatFolder(name: clean))
+            }
+        }
+        let live = Set(next.map(\.id))
+        var nextRules: [FolderRule] = []
+        nextRules.reserveCapacity(ruleDrafts.count)
+        for r in ruleDrafts where live.contains(r.folderID) {
+            var clean = r
+            clean.namePattern = FolderResolve.trimmed(r.namePattern)
+            clean.senderDomain = FolderResolve.trimmed(r.senderDomain)
+            nextRules.append(clean)
+        }
+        let pruned = overrides.filter { live.contains($0.value) }
+        if next != folders { folders = next }
+        if nextRules != rules { rules = nextRules }
+        if pruned != overrides { overrides = pruned }
+        saveFolders()
+        saveRules()
+        saveOverrides()
         return true
     }
 

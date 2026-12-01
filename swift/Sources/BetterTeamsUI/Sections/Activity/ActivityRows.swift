@@ -192,6 +192,12 @@ struct ActivityRowModel: Identifiable, Equatable {
         }()
     }
 
+    /// Base rows for a filter + query: `/saved` is a source switch, so
+    /// it searches the saved rows whatever the feed filter is.
+    static func baseFilter(_ filter: ActivityFilter, query: String) -> ActivityFilter {
+        MessageSearchQuery.parse(query).slash == .saved ? .saved : filter
+    }
+
     /// Rows for a filter, newest first (feed order is already newest
     /// first; saved rows sort by save time).
     static func rows(_ items: [ActivityItem], saved: [SavedMessage], filter: ActivityFilter,

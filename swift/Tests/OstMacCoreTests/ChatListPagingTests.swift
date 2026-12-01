@@ -217,6 +217,102 @@ final class ChatListPagingTests: XCTestCase {
             last_message_time: String(format: "2026-09-28T08:%02d:00.000Z", minute),
             last_message_sender: nil, last_message_preview: "hi")
     }
+
+    // MARK: msg-s5d Medium-13 — coalesced reads, recent-only polls, window deadline
+
+    /// Concurrent whole-window reads share one core fetch (no stacked
+    /// re-reads of every loaded page per quiet poll/retry/resync).
+    func testConcurrentLoadsShareOneWindowFetch() async {
+        let entered = PageCallCounter()
+        let gate = DispatchSemaphore(value: 0)
+        defer { gate.signal() } // never leave the parked read stuck
+        let vm = ChatListViewModel(fetcher: { _ in
+            entered.bump()
+            gate.wait()
+            return ChatsResponse(ok: true, chats: [self.chatSync("a", 30)])
+        })
+        async let one: Void = vm.load()
+        async let two: Void = vm.loadQuietly()
+        let shared = await TestWait.until { entered.value == 1 }
+        XCTAssertTrue(shared, "one shared fetch in flight")
+        // A third caller while parked joins instead of stacking.
+        async let three: Void = vm.refreshRecent()
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(entered.value, 1, "overlapping callers never start another window read")
+        gate.signal()
+        _ = await (one, two, three)
+        XCTAssertEqual(entered.value, 1)
+        XCTAssertEqual(vm.chats.map(\.id), ["a"])
+    }
+
+    /// A quiet poll reads the first page only: no older-page reads, and
+    /// pagination cursors stay put while recent changes still merge.
+    func testRefreshRecentReadsFirstPageOnly() async {
+        let pageTwos = PageCallCounter()
+        let vm = ChatListViewModel(
+            fetcher: { _ in
+                if pageTwos.value == 0 {
+                    return ChatsResponse(ok: true, chats: [self.chatSync("a", 30)], next_link: "p2")
+                }
+                return ChatsResponse(
+                    ok: true, chats: [self.chatSync("a2", 31), self.chatSync("a", 30)], next_link: "p9")
+            },
+            pageFetcher: { _ in
+                pageTwos.bump()
+                return ChatsResponse(ok: true, chats: [self.chatSync("b", 10)], next_link: "p3")
+            })
+        await vm.load()
+        await vm.loadMore()
+        XCTAssertEqual(vm.loadedPages, 2)
+        XCTAssertEqual(vm.nextPageLink, "p3")
+        await vm.refreshRecent()
+        XCTAssertEqual(pageTwos.value, 1, "the poll reads no older pages")
+        XCTAssertEqual(vm.loadedPages, 2, "pagination depth unchanged")
+        XCTAssertEqual(vm.nextPageLink, "p3", "cursor untouched by the poll")
+        XCTAssertTrue(vm.chats.contains(where: { $0.id == "a2" }), "recent change merged")
+        XCTAssertEqual(vm.state, .loaded)
+    }
+
+    /// A hung whole-window read fails at the transport deadline instead
+    /// of parking a worker forever (pre-fix: no deadline on this path).
+    func testHungWindowFetchFailsAtFetchTimeout() async {
+        let parked = DispatchSemaphore(value: 0)
+        defer { parked.signal() }
+        let vm = ChatListViewModel(fetcher: { _ in
+            parked.wait()
+            return ChatsResponse(ok: true, chats: [])
+        })
+        vm.fetchTimeout = 0.2
+        await vm.load()
+        if case .error(let msg) = vm.state {
+            XCTAssertEqual(msg, "The request timed out.")
+        } else {
+            XCTFail("error state expected, got \(vm.state)")
+        }
+    }
+
+    /// A failed background poll never clears rows or flips a populated
+    /// pane into an error; it surfaces only on an empty list.
+    func testFailedRecentPollKeepsRows() async {
+        struct Boom: Error {}
+        let calls = PageCallCounter()
+        let vm = ChatListViewModel(fetcher: { _ in
+            calls.bump()
+            if calls.value > 1 { throw Boom() }
+            return ChatsResponse(ok: true, chats: [self.chatSync("a", 30)])
+        })
+        await vm.load()
+        XCTAssertEqual(vm.state, .loaded)
+        await vm.refreshRecent()
+        XCTAssertEqual(vm.chats.map(\.id), ["a"], "a failed poll keeps its rows")
+        XCTAssertEqual(vm.state, .loaded, "a populated pane stays out of error")
+        // ... while an empty list still surfaces a failed first read.
+        let empty = ChatListViewModel(fetcher: { _ in throw Boom() })
+        await empty.refreshRecent()
+        if case .error = empty.state {} else {
+            XCTFail("an empty list surfaces a failed first read, got \(empty.state)")
+        }
+    }
 }
 
 private final class PageCallCounter: @unchecked Sendable {

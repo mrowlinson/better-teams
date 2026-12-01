@@ -34,12 +34,32 @@ public final class AvPanelModel: ObservableObject {
     /// Newest coalesced scan (generation + runner), run by the draining
     /// worker. Nil when no refresh arrived mid-scan.
     private var pendingScan: (generation: Int, runner: @Sendable () throws -> AudioDevices)?
+    /// Persisted picks live here (tests swap in an isolated suite; the
+    /// app uses standard). Every mic/speaker read and write routes
+    /// through this, so the confirmed-routes-only persistence contract
+    /// is verifiable without touching the machine-global defaults that
+    /// every concurrent test process on this host also writes.
+    static var defaults: UserDefaults = .standard
+
     @Published public var micDevice: String? {
-        didSet { UserDefaults.standard.set(micDevice, forKey: Self.micKey) }
+        didSet { Self.defaults.set(micDevice, forKey: Self.micKey) }
     }
+    /// Effective speaker route (nil = System Default). Persisted on every
+    /// assignment — so only confirmed routes are ever assigned here (scan
+    /// adoption, observed heal, confirmed reroute); requests live in
+    /// `requestedSpeaker` until the core confirms them.
     @Published public var speakerDevice: String? {
-        didSet { UserDefaults.standard.set(speakerDevice, forKey: Self.speakerKey) }
+        didSet { Self.defaults.set(speakerDevice, forKey: Self.speakerKey) }
     }
+    /// In-flight speaker request (nil when settled). The display and the
+    /// persisted default stay on `speakerDevice` until confirmation.
+    @Published public var requestedSpeaker: String?
+    /// Last speaker-reroute failure (nil when the route is healthy). A
+    /// denied or stale completion keeps the effective route and lands here.
+    @Published public var speakerError: String?
+    /// Serializes concurrent reroute requests: a superseded completion
+    /// drops instead of showing a stale route as active.
+    private var speakerRequestGen = 0
     public static let micKey = "om.av.micDevice"
     public nonisolated static let speakerKey = "om.av.speakerDevice"
 
@@ -72,12 +92,33 @@ public final class AvPanelModel: ObservableObject {
     @Published public var decodedImage: CGImage?
     @Published public var loop = "idle"
 
-    private var levelTimer: Timer?
+    /// Main-actor timer, but deinit is nonisolated: unchecked access is
+    /// safe (scheduled/invalidated on the main thread only).
+    private nonisolated(unsafe) var levelTimer: Timer?
     private var levelSampling = false
+    /// Meter demand from visible owners (the UI forwards its refcounted
+    /// leases). The scan completion starts sampling only when demand
+    /// holds and the scan succeeded — never on failure/timeout, never
+    /// with no one watching. Per-tick gates (permission, test ownership)
+    /// still apply inside `pollLevel`.
+    private var levelDemand = false
+    /// Close epoch: `invalidate()` bumps it; sample/test completions that
+    /// started before the bump drop instead of publishing to a closed
+    /// owner.
+    private var closeEpoch = 0
+
+    /// Test seam: true while the meter timer is armed.
+    var isLevelPolling: Bool { levelTimer != nil }
+
+    deinit {
+        // Owner death stops the meter: the timer is runloop-retained and
+        // would otherwise outlive the model on weak-self ticks.
+        levelTimer?.invalidate()
+    }
 
     public init() {
-        micDevice = UserDefaults.standard.string(forKey: Self.micKey)
-        speakerDevice = UserDefaults.standard.string(forKey: Self.speakerKey)
+        micDevice = Self.defaults.string(forKey: Self.micKey)
+        speakerDevice = Self.defaults.string(forKey: Self.speakerKey)
         denyPreview = CommandLine.arguments.contains("--av-mic-denied")
         if denyPreview {
             micDenied = true
@@ -179,7 +220,9 @@ public final class AvPanelModel: ObservableObject {
                     self.speakerDevices = d.outputs
                     // Adopt the system default only when the user never picked.
                     if self.micDevice == nil { self.micDevice = d.default_input }
-                    if self.speakerDevice == nil { self.speakerDevice = d.default_output }
+                    // The unset speaker stays nil ("System Default"): the
+                    // OS default is followed live instead of freezing the
+                    // current device's name into the persisted default.
                     self.devicesError = nil
                     self.drainHeal(devices: d)
                 case let .failure(e):
@@ -193,9 +236,11 @@ public final class AvPanelModel: ObservableObject {
                 // real worker completion — chained after enumeration so
                 // CoreAudio setup never contends with the device scan
                 // (concurrent probes wedge some drivers). Never from the
-                // timeout path while the worker may still be wedged.
+                // timeout path while the worker may still be wedged. The
+                // meter additionally needs live demand and a successful
+                // scan (never on failure, never unwatched).
                 self.refreshProbe()
-                self.startLevelPolling()
+                self.startLevelPollingIfReady()
             }
             self.drainScanQueue()
         }, work: { try runner() })
@@ -231,9 +276,12 @@ public final class AvPanelModel: ObservableObject {
 
     /// Close/teardown: drop every in-flight scan result (worker,
     /// pending, and timeout arms), clear queued rescans, stop the
-    /// meter. A later `refreshDevices` starts clean (reset-in-refresh).
+    /// meter, and strand in-flight sample/test completions (they drop on
+    /// the close epoch instead of publishing to a closed owner). A later
+    /// `refreshDevices` starts clean (reset-in-refresh).
     public func invalidate() {
         scanGeneration += 1
+        closeEpoch += 1
         pendingScan = nil
         stopLevelPolling()
     }
@@ -263,8 +311,10 @@ public final class AvPanelModel: ObservableObject {
             case .wedge:
                 speakerResult = AvSummary.wedgeKept(speakerDevice)
             case .unplugged:
-                speakerDevice = d?.default_output
-                speakerResult = AvSummary.healedSpeaker(d?.default_output)
+                // Heal to the live System Default (nil), never to a
+                // frozen device name — the pick keeps following the OS.
+                speakerDevice = nil
+                speakerResult = AvSummary.healedSpeaker(nil)
             }
         }
     }
@@ -277,6 +327,25 @@ public final class AvPanelModel: ObservableObject {
     }
 
     // MARK: Live level
+
+    /// Owner-side demand: the visible UI holds a lease while at least one
+    /// meter is shown and releases it when the last one hides. Arming
+    /// needs a successful scan on top of demand; releasing stops the
+    /// meter. Distinct owners hold distinct leases on their own side
+    /// (the UI refcounts them) — one owner's release never stops another
+    /// owner's meter.
+    public func setLevelDemand(_ wanted: Bool) {
+        levelDemand = wanted
+        if wanted { startLevelPollingIfReady() } else { stopLevelPolling() }
+    }
+
+    /// Arm the meter only for live demand on a successful scan. The
+    /// scan completion is the only auto-start site (never the timeout
+    /// path, never a failure landing, never with no one watching).
+    private func startLevelPollingIfReady() {
+        guard levelDemand, devicesLoaded, devicesError == nil, levelTimer == nil else { return }
+        startLevelPolling()
+    }
 
     public func startLevelPolling() {
         guard levelTimer == nil else { return }
@@ -314,9 +383,11 @@ public final class AvPanelModel: ObservableObject {
         if !denyPreview { micDenied = false }
         levelSampling = true
         let input = micDevice
+        let epoch = closeEpoch
         run({ [weak self] (r: Result<MicLevel, Error>) in
             guard let self else { return }
             self.levelSampling = false
+            guard self.closeEpoch == epoch else { return }
             switch r {
             case let .success(v):
                 self.levelLive = v.has_input
@@ -336,8 +407,10 @@ public final class AvPanelModel: ObservableObject {
         micResult = "Requesting microphone…"
         // The one mic prompt (mirrors startCamera): denial lands in the
         // panel with the Settings hint instead of a core no_input error.
+        let epoch = closeEpoch
         Task { [self] in
             guard await MicAccess.requestAccess() else {
+                guard self.closeEpoch == epoch else { return }
                 micDenied = true
                 micPhase = .failed
                 micResult = AvSummary.micDenied
@@ -349,6 +422,7 @@ public final class AvPanelModel: ObservableObject {
             let output = speakerDevice
             run({ [weak self] (r: Result<MicTestResult, Error>) in
                 guard let self else { return }
+                guard self.closeEpoch == epoch else { return }
                 switch r {
                 case let .success(v):
                     self.micPhase = .done
@@ -372,8 +446,10 @@ public final class AvPanelModel: ObservableObject {
         speakerPhase = .running
         speakerResult = "Playing 1s…"
         let output = speakerDevice
+        let epoch = closeEpoch
         run({ [weak self] (r: Result<TonePlayResult, Error>) in
             guard let self else { return }
+            guard self.closeEpoch == epoch else { return }
             switch r {
             case let .success(v):
                 self.speakerPhase = .done
@@ -389,6 +465,38 @@ public final class AvPanelModel: ObservableObject {
                 }
             }
         }, work: { try RustCore.tonePlayOn(msecs: 1000, output: output) })
+    }
+
+    // MARK: Speaker route (requested vs effective)
+
+    /// Request the speaker route without a call slot (Settings): the
+    /// display and the persisted default change only when the core
+    /// confirms the reroute. A denied reroute keeps the effective route
+    /// and lands in `speakerError`; a superseded request drops. Nil is
+    /// the live System Default — confirming nil clears a frozen name.
+    public func requestSpeaker(_ name: String?) {
+        guard name != speakerDevice else {
+            requestedSpeaker = nil
+            speakerError = nil
+            return
+        }
+        speakerRequestGen += 1
+        let gen = speakerRequestGen
+        let epoch = closeEpoch
+        requestedSpeaker = name
+        speakerError = nil
+        run({ [weak self] (r: Result<SpeakerResult, Error>) in
+            guard let self, self.closeEpoch == epoch, gen == self.speakerRequestGen else { return }
+            switch r {
+            case .success:
+                self.speakerDevice = name
+                self.requestedSpeaker = nil
+                self.speakerError = nil
+            case let .failure(e):
+                self.requestedSpeaker = nil
+                self.speakerError = AvSummary.friendlyError(e)
+            }
+        }, work: { try RustCore.callSpeaker(name: name) })
     }
 
     // MARK: Diagnostics (unchanged behavior, raw output)

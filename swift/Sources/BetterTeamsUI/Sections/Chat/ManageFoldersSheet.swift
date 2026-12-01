@@ -208,19 +208,18 @@ struct ManageFoldersSheet: View {
         return parts.isEmpty ? "New Rule" : parts.joined(separator: " or ")
     }
 
-    /// Write the edited rules through the store (after the folders are
-    /// saved, so a new folder exists). Rules of removed folders are gone
-    /// with the folder; the rest replace the store's list in order.
-    private func saveRules() { Self.commitRules(ruleDrafts, to: folders) }
+    /// Write the edited folders + rules through the store's atomic commit
+    /// (validation first, one publish + one persist per collection). A
+    /// refused commit (unreachable behind the disabled Save) stays open.
+    /// Returns whether the sheet may dismiss.
+    private func saveRules() -> Bool {
+        folders.commit(folders: rows.map { ($0.folderID, $0.name) }, rules: ruleDrafts)
+    }
 
-    /// The save step as a pure function of the drafts (tests drive edit and
-    /// reorder through it without a view).
+    /// The rules-only save step (tests drive edit and reorder through it
+    /// without a view): the atomic commit with the folders unchanged.
     static func commitRules(_ drafts: [FolderRule], to folders: FolderStore) {
-        let live = Set(folders.folders.map(\.id))
-        let drafts = drafts.filter { live.contains($0.folderID) }
-        guard drafts != folders.rules else { return }
-        for r in folders.rules { folders.removeRule(id: r.id) }
-        for r in drafts { _ = folders.addRule(r) }
+        _ = folders.commit(folders: folders.folders.map { ($0.id, $0.name) }, rules: drafts)
     }
 
     private func add() {
@@ -236,16 +235,9 @@ struct ManageFoldersSheet: View {
     }
 
     private func save() {
-        let kept = Set(rows.compactMap(\.folderID))
-        for f in folders.folders where !kept.contains(f.id) { folders.deleteFolder(id: f.id) }
-        for row in rows {
-            if let id = row.folderID {
-                if folders.name(for: id) != row.name { folders.renameFolder(id: id, name: row.name) }
-            } else {
-                folders.createFolder(name: row.name)
-            }
-        }
-        saveRules()
+        // Atomic validated commit (whole draft or nothing: a swap of two
+        // names can no longer fail halfway through sequential renames).
+        guard saveRules() else { return }
         model?.dismissSheet()
     }
 

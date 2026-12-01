@@ -58,6 +58,9 @@ public final class CallStore: ObservableObject {
     private var rungCallID: String?
     private var cancellables = Set<AnyCancellable>()
     private var generation = 0
+    /// Speaker-reroute serial: concurrent `setSpeaker` completions drop
+    /// unless they are still the newest request.
+    private var speakerGen = 0
     private var mediaPolling = false
     /// Slot id the local sets below were recorded against. All three
     /// reset when the slot id changes (track(_:)).
@@ -123,7 +126,7 @@ public final class CallStore: ObservableObject {
     public init(demo: Bool = false) {
         self.demo = demo
         // Demo never reads the real device route (core-b leak sweep).
-        self.speaker = demo ? nil : UserDefaults.standard.string(forKey: AvPanelModel.speakerKey)
+        self.speaker = demo ? nil : AvPanelModel.defaults.string(forKey: AvPanelModel.speakerKey)
         // gap-g3: every phase/call change re-decides the ring (answer,
         // decline, dismiss, timeout, recall, and the feed-beats-read
         // gap where ingest sets inviting before the slot lands — the
@@ -655,13 +658,19 @@ public final class CallStore: ObservableObject {
             speaker = name
             return // never persists the real route
         }
+        // Concurrent reroutes serialize on this generation: a superseded
+        // completion drops instead of showing a stale route as active.
+        speakerGen += 1
+        let gen = speakerGen
         Task { [name] in
             do {
                 _ = try await Task.blocking { try RustCore.callSpeaker(name: name) }.value
+                guard gen == self.speakerGen else { return }
                 self.speaker = name
-                UserDefaults.standard.set(name, forKey: AvPanelModel.speakerKey)
+                AvPanelModel.defaults.set(name, forKey: AvPanelModel.speakerKey)
                 self.controlsError = nil
             } catch {
+                guard gen == self.speakerGen else { return }
                 self.controlsError = "Speaker select failed: \(error)"
             }
         }
@@ -680,7 +689,9 @@ public final class CallStore: ObservableObject {
                 await MainActor.run {
                     self.speakerDevices = d.outputs
                     self.speakersLoaded = true
-                    if self.speaker == nil { self.speaker = d.default_output }
+                    // The unset speaker stays nil ("System Default"): the
+                    // OS default is followed live instead of freezing the
+                    // current device's name.
                     self.controlsError = nil
                 }
             } catch {

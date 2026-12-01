@@ -531,23 +531,37 @@ final class ChatSection: SectionProvider, InspectorCapable {
         }
     }
 
-    /// Mark-all-read (one section when scoped, else every chat-list row):
-    /// local counts clear at once; chats also write their read horizon
-    /// to Teams through the single-chat path. Combined channels clear
-    /// locally, like the Teams list's own mark-read.
+    /// The pane's row projection: the same filtered rows ChatListPane
+    /// shows (enablement, section scope and mutation all read this, so
+    /// "Mark this section as read" never silently clears hidden rows).
+    private func displayedRows(_ m: WindowModel) -> [ChatItem] {
+        filterRules(m).apply(state(m).filter, to: m.graph.chats.displayChats)
+    }
+
+    /// Displayed combined-channel rows (empty under a filter — the pane
+    /// hides the Channels section there too).
+    private func displayedChannelIDs(_ m: WindowModel) -> [String] {
+        guard state(m).filter == .all else { return [] }
+        return combinedChannelIDs(m)
+    }
+
+    /// Mark-all-read (one section when scoped, else every displayed
+    /// row): local counts clear at once; chats also write their read
+    /// horizon to Teams through the single-chat path. Combined channels
+    /// clear locally, like the Teams list's own mark-read.
     private func markAllRead(section: ChatListSection?, _ m: WindowModel) {
         let chats = m.graph.chats
         let pinnedIDs = Set(chats.pins.orderedIDs)
         let favoriteIDs = Set(chats.folders.favoriteIDs)
-        let rows = chats.displayChats
+        let rows = displayedRows(m)
         let chatIDs: [String]
         let channelIDs: [String]
         if let section {
             chatIDs = Self.chatIDs(in: section, rows: rows, pinnedIDs: pinnedIDs, favoriteIDs: favoriteIDs)
-            channelIDs = section == .channels ? combinedChannelIDs(m) : []
+            channelIDs = section == .channels ? displayedChannelIDs(m) : []
         } else {
             chatIDs = rows.map(\.id)
-            channelIDs = combinedChannelIDs(m)
+            channelIDs = displayedChannelIDs(m)
         }
         if let app = m.app {
             app.markAllChatsRead(chatIDs: chatIDs, channelIDs: channelIDs)
@@ -556,12 +570,13 @@ final class ChatSection: SectionProvider, InspectorCapable {
         }
     }
 
-    /// Any unread row in the chat list (chats or combined channels).
+    /// Any unread row in the chat list (mark-all-read enablement): the
+    /// same displayed projection mark-read mutates.
     private func hasUnread(_ m: WindowModel) -> Bool {
-        if m.graph.chats.displayChats.contains(where: { m.graph.unread.isUnread(chatID: $0.id) }) {
+        if displayedRows(m).contains(where: { m.graph.unread.isUnread(chatID: $0.id) }) {
             return true
         }
-        return combinedChannelIDs(m).contains { m.graph.unread.isUnread(chatID: $0) }
+        return displayedChannelIDs(m).contains { m.graph.unread.isUnread(chatID: $0) }
     }
 
     /// Visible combined-view channel rows (empty unless the switch is on).

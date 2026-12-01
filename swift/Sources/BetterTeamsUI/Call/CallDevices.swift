@@ -16,13 +16,23 @@ import SwiftUI
 @Observable
 @MainActor
 final class CallDevices: NSObject, NSPopoverDelegate {
-    enum LevelClient: Hashable { case preJoin, popover, settings }
+    /// Distinct leases: the Settings pane and the inline device-test
+    /// sheet hold different clients, so closing the sheet never releases
+    /// the pane's meter (a shared `.settings` entry collapsed both).
+    enum LevelClient: Hashable { case preJoin, popover, settings, settingsTest }
 
     private(set) var mics: [String] = []
     private(set) var speakers: [String] = []
     private(set) var cameras: [CameraDevice] = []
     private(set) var mic: String?
+    /// Effective speaker route (nil = System Default). Written only by
+    /// confirmed routes (store or panel sinks) — never by a request.
     private(set) var speaker: String?
+    /// In-flight speaker request (nil when settled); the picker keeps
+    /// showing the effective route until confirmation lands.
+    private(set) var requestedSpeaker: String?
+    /// Last speaker-reroute failure from the panel path (nil when healthy).
+    private(set) var speakerError: String?
     private(set) var camera: String?
     private(set) var loaded = false
     private(set) var error: String?
@@ -81,6 +91,14 @@ final class CallDevices: NSObject, NSPopoverDelegate {
         a.$micDevices.sink { [weak self] v in self?.mics = v }.store(in: &subs)
         a.$speakerDevices.sink { [weak self] v in self?.speakers = v }.store(in: &subs)
         a.$micDevice.sink { [weak self] v in self?.mic = v }.store(in: &subs)
+        // Speaker heal/default changes land here; requests never write
+        // `speaker` directly (the picker shows the effective route only).
+        a.$speakerDevice.sink { [weak self] v in self?.speaker = v }.store(in: &subs)
+        a.$requestedSpeaker.sink { [weak self] v in self?.requestedSpeaker = v }.store(in: &subs)
+        a.$speakerError.sink { [weak self] v in self?.speakerError = v }.store(in: &subs)
+        if let store {
+            store.$speaker.sink { [weak self] v in self?.speaker = v }.store(in: &subs)
+        }
         a.$devicesLoaded.sink { [weak self] v in self?.loaded = v }.store(in: &subs)
         a.$devicesError.sink { [weak self] v in self?.error = v }.store(in: &subs)
         a.$level.sink { [weak self] v in self?.level = v }.store(in: &subs)
@@ -101,12 +119,26 @@ final class CallDevices: NSObject, NSPopoverDelegate {
         av?.micDevice = name
     }
 
-    /// Reroutes a live call without dropping audio on failure (core).
+    /// Requests the speaker route. Confirm-first: the display and the
+    /// persisted default change only when the core confirms the reroute
+    /// (a denied reroute keeps the effective route and reports its
+    /// error); nothing here writes or persists a requested route.
     func selectSpeaker(_ name: String?) {
-        speaker = name
-        guard live else { return }
-        av?.speakerDevice = name
-        store?.setSpeaker(name)
+        guard live else {
+            speaker = name // demo fixtures stay local (no prefs, no core)
+            return
+        }
+        if let store {
+            store.setSpeaker(name) // publishes the effective route on confirm
+        } else {
+            av?.requestSpeaker(name) // Settings: same confirm-first path
+        }
+    }
+
+    /// Real rescan for the timeout/empty-list states (coalesces while a
+    /// scan is wedged; the queued rescan runs when the worker drains).
+    func rescan() {
+        av?.rescanDevices()
     }
 
     /// Plays the test tone on the picked speaker.
@@ -173,11 +205,13 @@ final class CallDevices: NSObject, NSPopoverDelegate {
     }
 
     /// Level polling runs only while someone shows the meter (pre-join
-    /// step, open popover, Settings ▸ Calls).
+    /// step, open popover, Settings ▸ Calls, device-test sheet). Each
+    /// surface holds its own lease; the panel arms the meter only on top
+    /// of a successful scan.
     func setLevelWanted(_ on: Bool, by client: LevelClient) {
         if on { levelClients.insert(client) } else { levelClients.remove(client) }
         guard let av else { return }
-        if levelClients.isEmpty { av.stopLevelPolling() } else { av.startLevelPolling() }
+        av.setLevelDemand(!levelClients.isEmpty)
     }
 
     // MARK: popover
@@ -247,6 +281,11 @@ struct CallDevicesRows: View {
                 Text("System Default").tag("")
                 ForEach(devices.speakers, id: \.description) { Text($0).tag($0) }
             }
+            if devices.requestedSpeaker != nil {
+                Text("Switching…").font(.caption).foregroundStyle(.secondary)
+            } else if let se = devices.speakerError {
+                Text(se).font(.caption).foregroundStyle(.red)
+            }
             Picker("Camera", selection: Binding(get: { devices.camera ?? "" },
                                                 set: { devices.selectCamera($0.isEmpty ? nil : $0) })) {
                 if devices.cameras.isEmpty { Text("No Camera").tag("") }
@@ -254,6 +293,7 @@ struct CallDevicesRows: View {
             }
             if let e = devices.error {
                 Text(e).font(.caption).foregroundStyle(.secondary)
+                Button("Rescan") { devices.rescan() }
             }
         }
         .disabled(!devices.loaded)

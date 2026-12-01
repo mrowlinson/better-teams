@@ -42,6 +42,23 @@ final class LiveAvTests: XCTestCase {
         XCTAssertNil(NalFraming.decode(framed.dropLast()))
     }
 
+    func testNalFramingDecodesSlicedData() throws {
+        // Polled payloads are zero-copy slices: decode must index from
+        // startIndex, not from 0 (integer indexing a nonzero-start slice
+        // traps). Pad on both sides so the slice starts off-zero.
+        let nals = [Data([0x67, 0x42]), Data([0x68]), Data([0x65, 0, 1, 2, 3])]
+        let framed = try XCTUnwrap(NalFraming.encode(nals))
+        let padded = Data([0xAA, 0xBB]) + framed + Data([0xCC])
+        let slice = padded[2 ..< 2 + framed.count]
+        XCTAssertNotEqual(slice.startIndex, 0)
+        XCTAssertEqual(NalFraming.decode(slice), nals)
+        // Malformed slices reject without trapping.
+        XCTAssertNil(NalFraming.decode(slice.dropLast()))
+        var badCount = slice
+        badCount[badCount.startIndex] = 33
+        XCTAssertNil(NalFraming.decode(badCount))
+    }
+
     func testLoopbackResultDecode() throws {
         let v = try JSONDecoder().decode(
             LoopbackResult.self,

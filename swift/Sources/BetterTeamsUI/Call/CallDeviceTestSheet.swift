@@ -26,6 +26,9 @@ struct CallDeviceTestSheet: View {
                             .disabled(!devices.loaded || callActive || devices.speakerPhase == .running)
                     }
                     result(devices.speakerPhase, devices.speakerResult)
+                    if devices.speakerPhase == .failed {
+                        Button("Rescan Devices") { devices.rescan() }
+                    }
                 } header: { Text("Speaker") }
                 Section {
                     Picker("Microphone", selection: Binding(get: { devices.mic ?? "" },
@@ -44,6 +47,9 @@ struct CallDeviceTestSheet: View {
                             .disabled(!devices.loaded || callActive || devices.micPhase == .running)
                     }
                     result(devices.micPhase, devices.micResult)
+                    if devices.micPhase == .failed {
+                        Button("Rescan Devices") { devices.rescan() }
+                    }
                 } header: { Text("Microphone") }
                 if callActive {
                     Text("Tests are unavailable during a call.")
@@ -59,8 +65,8 @@ struct CallDeviceTestSheet: View {
             .padding(12)
         }
         .frame(width: 420)
-        .onAppear { devices.setLevelWanted(true, by: .settings) }
-        .onDisappear { devices.setLevelWanted(false, by: .settings) }
+        .onAppear { devices.setLevelWanted(true, by: .settingsTest) }
+        .onDisappear { devices.setLevelWanted(false, by: .settingsTest) }
     }
 
     @ViewBuilder

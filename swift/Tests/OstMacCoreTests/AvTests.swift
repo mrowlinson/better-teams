@@ -93,6 +93,43 @@ final class AvTests: XCTestCase {
         XCTAssertNil(try RustCore.videoPollRemote().frame) // drains
     }
 
+    // MARK: - Poll contract + push validation (msg-s4c row 10)
+
+    func testAdoptPolledBytesContract() throws {
+        // 0 = valid absence; 1 + null/empty = absence shape (defensive free).
+        XCTAssertNil(try RustCore.adoptPolledBytes(out: nil, len: 0, rc: 0, what: "t"))
+        XCTAssertNil(try RustCore.adoptPolledBytes(out: nil, len: 0, rc: 1, what: "t"))
+        // Negative and unexpected positive codes are errors, never clean
+        // absence — and the handed-back buffer is freed, never leaked.
+        XCTAssertThrowsError(try RustCore.adoptPolledBytes(out: nil, len: 0, rc: -1, what: "t"))
+        XCTAssertThrowsError(try RustCore.adoptPolledBytes(out: nil, len: 0, rc: 2, what: "t"))
+    }
+
+    func testPushValidationRejectsBeforeFFI() {
+        // Zero/odd dims, unknown format, and layout byte-count mismatches
+        // throw here instead of reaching the core (pre-fix these rode the
+        // unchecked Int32 path into a counted drop or a trap).
+        XCTAssertThrowsError(try RustCore.cameraPush(
+            pixels: Data([0]), width: 0, height: 240, fmt: "bgra"))
+        XCTAssertThrowsError(try RustCore.cameraPush(
+            pixels: Data([0]), width: 320, height: 240, fmt: "bogus"))
+        XCTAssertThrowsError(try RustCore.cameraPush(
+            pixels: Data(repeating: 0, count: 3), width: 2, height: 2, fmt: "i420"))
+        XCTAssertThrowsError(try RustCore.cameraPush(
+            pixels: Data(repeating: 0, count: 6), width: 3, height: 2, fmt: "i420"))
+        XCTAssertThrowsError(try RustCore.cameraPush(
+            pixels: Data(repeating: 0, count: 320 * 240 * 4 + 1),
+            width: 320, height: 240, fmt: "bgra"))
+        XCTAssertThrowsError(try RustCore.videoPushRemote(
+            i420: Data(repeating: 0, count: 5), width: 2, height: 2))
+        XCTAssertThrowsError(try RustCore.videoPushRemote(
+            i420: Data(repeating: 0, count: 6), width: 3, height: 2))
+        // Empty has no NULL-borrow path here (unlike cameraPush): exact
+        // byte count required.
+        XCTAssertThrowsError(try RustCore.videoPushRemote(
+            i420: Data(), width: 2, height: 2))
+    }
+
     func testBlackIframeThreeNALs() throws {
         let v = try RustCore.avBlackIframe()
         XCTAssertEqual(v.width, 176)

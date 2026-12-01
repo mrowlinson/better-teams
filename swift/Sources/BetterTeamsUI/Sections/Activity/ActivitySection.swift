@@ -259,15 +259,26 @@ struct ActivityListPane: View {
     private func content(_ m: WindowModel) -> some View {
         let forced = m.forced(.activity)
         let feed = showsFeed(m)
+        // SHORTCUTS-R2: `/saved` is a source switch, not a feed filter —
+        // search the saved rows whatever the feed filter is (the old
+        // filter-first-then-`r.isSaved` pipeline over feed rows alone
+        // could never find a saved message).
         let rows = !feed ? [] : ActivityRowModel.matching(ActivityRowModel.rows(
-            activity.items, saved: saved.saves, filter: state.filter,
+            activity.items, saved: saved.saves,
+            filter: ActivityRowModel.baseFilter(state.filter, query: state.query),
             place: { m.app?.chatNameOrNil(for: $0) ?? DemoFixture.name(for: $0, demo: m.options.demo) ?? "Conversation" },
             isGroup: { id in
                 m.graph.chats.chat(id: id)?.is_group ?? DemoFixture.isGroup(id, demo: m.options.demo) ?? false
             }), query: state.query)
-        if forced == .loading {
-            LoadingPane("Loading Activity\u{2026}")
-        } else if forced == .error, !feed {
+        // The search/filter chrome lives outside the result switch: an
+        // unmatched query stays editable and clearable instead of being
+        // replaced by a bare empty state (the SearchField used to live
+        // inside the result list only).
+        VStack(spacing: 0) {
+            searchBar
+            if forced == .loading {
+                LoadingPane("Loading Activity\u{2026}")
+            } else if forced == .error, !feed {
             ErrorPane(title: "Couldn't Load Activity",
                       message: m.connection == .offline ? "You\u{2019}re offline." : "Something went wrong.") {
                 ActivitySection.retry(m)
@@ -317,6 +328,18 @@ struct ActivityListPane: View {
         } else {
             list(rows, m)
         }
+        }
+    }
+
+    /// Search chrome: always on screen (the result switch above never
+    /// owns it), so an unmatched query stays editable and clearable.
+    private var searchBar: some View {
+        HStack(spacing: 6) {
+            SearchField(text: $state.query, placeholder: "Search Activity")
+                .accessibilityLabel("Search Activity")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
     }
 
     private func list(_ rows: [ActivityRowModel], _ m: WindowModel) -> some View {
@@ -325,12 +348,6 @@ struct ActivityListPane: View {
             get: { m.nav.selection(in: .activity)?.id },
             set: { id in m.navigator?.select(id.map { SectionSelection(id: $0) }, in: .activity) })
         return VStack(spacing: 0) {
-            HStack(spacing: 6) {
-                SearchField(text: $state.query, placeholder: "Search Activity")
-                    .accessibilityLabel("Search Activity")
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
             List(selection: selection) {
             ForEach(rows) { r in
                 let reviewed = activity.item(id: r.id)?.reviewed ?? false

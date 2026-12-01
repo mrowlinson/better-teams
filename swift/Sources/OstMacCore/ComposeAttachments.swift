@@ -57,6 +57,22 @@ public enum ComposeAttachments {
     /// Simple/session routing threshold, mirrors Rust MAX_SIMPLE_UPLOAD
     /// (files.rs). Core simple-PUTs at-or-under and resumable-uploads over.
     public static let maxUploadBytes: UInt64 = 4 * 1024 * 1024
+    /// Owned-temp label for pasted-image files: each paste lands in a
+    /// fresh private `<label>-<uuid>` dir (SaveDestinations), so two
+    /// pastes never alias one path. The store removes a paste file with
+    /// its row (last-consumer cleanup); staged picker files live
+    /// elsewhere and are never touched (ownership is proven by the
+    /// private dir, never inferred from the name).
+    public static let pasteTempLabel = "BetterTeams-Paste"
+
+    /// Delete owned paste-temp files for dropped rows. No-op for staged
+    /// picker files and anything outside an owned temp dir.
+    public static func removeOwnedTempFiles(for removed: [ComposeAttachment]) {
+        for a in removed {
+            SaveDestinations.removeOwnedTempFile(
+                URL(fileURLWithPath: a.path), label: pasteTempLabel)
+        }
+    }
 
     /// True when `size` exceeds the threshold (exactly 4 MB still takes
     /// the simple path: core sessions only `len > MAX_SIMPLE_UPLOAD`).
@@ -154,28 +170,38 @@ public final class ComposeAttachmentsStore: ObservableObject {
 
     /// Remove one row (any state except in-flight .uploading). D3: a
     /// removed row's retry bookkeeping goes with it, so a later pick
-    /// reusing the slot starts clean.
+    /// reusing the slot starts clean. An owned paste-temp file goes with
+    /// its row (last consumer); staged picker files are never touched.
     public func remove(id: String) {
+        let dropped = attachments.filter { $0.id == id && $0.state != .uploading }
         attachments.removeAll { $0.id == id && $0.state != .uploading }
         if !attachments.contains(where: { $0.id == id }) {
             clientMessageIDs.removeValue(forKey: id)
             attempted.remove(id)
         }
+        ComposeAttachments.removeOwnedTempFiles(for: dropped)
     }
 
     /// Drop every row and clear the banner. D3: dropped rows' retry
-    /// bookkeeping goes with them (in-flight rows keep theirs).
+    /// bookkeeping goes with them (in-flight rows keep theirs). Owned
+    /// paste-temp files go with their rows.
     public func clear() {
+        let dropped = attachments.filter { $0.state != .uploading }
         attachments.removeAll { $0.state != .uploading }
         let live = Set(attachments.map(\.id))
         clientMessageIDs = clientMessageIDs.filter { live.contains($0.key) }
         attempted = attempted.filter { live.contains($0) }
         if attachments.isEmpty { error = nil }
+        ComposeAttachments.removeOwnedTempFiles(for: dropped)
     }
 
     /// Drop uploaded rows after a send (failed/tooLarge stay for action).
+    /// The upload consumed the staged bytes, so an owned paste-temp file
+    /// goes with its row here too.
     public func clearFinished() {
+        let dropped = attachments.filter { $0.state == .uploaded }
         attachments.removeAll { $0.state == .uploaded }
+        ComposeAttachments.removeOwnedTempFiles(for: dropped)
     }
 
     /// Dismiss the composer error banner.

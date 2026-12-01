@@ -14,6 +14,7 @@
 // status line (typing, "N Scheduled", ghost glyph). Popovers anchored
 // here, one at a time (`ComposerPopover`).
 import AppKit
+import ImageIO
 import OstMacCore
 import SwiftUI
 
@@ -776,23 +777,73 @@ private struct AttachmentChips: View {
 
 /// Pasteboard → attachment files (images become PNG files).
 enum ComposerPaste {
-    static func files(from pb: NSPasteboard) -> [URL]? {
+    /// Longest side of a pasted image. The decode is an ImageIO
+    /// thumbnail bounded by this, so the full-res bitmap is never
+    /// materialized (a hostile pasteboard can't blow up memory).
+    static let maxPixelSize = 4096
+    /// Owned-temp label: each paste gets a fresh private
+    /// `<label>-<uuid>` dir (SaveDestinations), so two pastes never
+    /// alias one path; the store removes the file with its row.
+    static let tempLabel = ComposeAttachments.pasteTempLabel
+
+    /// File URLs on the pasteboard (nil when none): staged as-is.
+    static func fileURLs(from pb: NSPasteboard) -> [URL]? {
         if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
            !urls.isEmpty
         {
             return urls
         }
-        guard pb.string(forType: .string) == nil,
-              let image = NSImage(pasteboard: pb),
-              let tiff = image.tiffRepresentation,
-              let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:])
+        return nil
+    }
+
+    /// Raw image bytes for a supported type (nil = none). Cheap: bytes
+    /// only, no decode.
+    static func imageData(from pb: NSPasteboard) -> Data? {
+        for type: NSPasteboard.PasteboardType in [.tiff, .png] {
+            if let data = pb.data(forType: type), !data.isEmpty { return data }
+        }
+        return nil
+    }
+
+    /// True when the pasteboard holds an image and no string (a text
+    /// paste stays on the synchronous plain-text path).
+    static func hasImage(in pb: NSPasteboard) -> Bool {
+        guard pb.string(forType: .string) == nil else { return false }
+        return imageData(from: pb) != nil
+    }
+
+    /// Pasteboard → staged files. File URLs return at once; image
+    /// conversion (bounded decode + PNG encode + write) runs off the
+    /// caller (the main thread in the composer) on the shared blocking
+    /// executor — never a detached pool thread (executor lint).
+    static func files(from pb: NSPasteboard) async -> [URL]? {
+        if let urls = fileURLs(from: pb) { return urls }
+        guard let data = imageData(from: pb) else { return nil }
+        return await Task.blocking(priority: .userInitiated) {
+            Self.convertAndWrite(data: data)
+        }.value
+    }
+
+    /// Bounded decode (ImageIO thumbnail: at most `maxPixelSize` on the
+    /// long side) → PNG → exclusive claim in a fresh private dir.
+    /// Pure except the temp write (tests drive it with fixture bytes).
+    static func convertAndWrite(data: Data) -> [URL]? {
+        guard let src = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        let opts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageIfAbsent: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+        ]
+        guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) else { return nil }
+        guard let png = NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:]) else {
+            return nil
+        }
+        guard let slot = SaveDestinations.privateTempFile(label: tempLabel, leaf: "Pasted Image.png") else {
+            return nil
+        }
+        guard let url = SaveDestinations.reserveAndWrite(
+            dir: slot.deletingLastPathComponent(), leaf: slot.lastPathComponent, bytes: png)
         else { return nil }
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("BetterTeams-Paste", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let f = DateFormatter()
-        f.dateFormat = "yyyy-MM-dd 'at' HH.mm.ss"
-        let url = dir.appendingPathComponent("Pasted Image \(f.string(from: Date())).png")
-        guard (try? png.write(to: url)) != nil else { return nil }
         return [url]
     }
 }
@@ -909,11 +960,24 @@ final class ComposerNSTextView: NSTextView {
     }
 
     override func paste(_ sender: Any?) {
-        if let files = ComposerPaste.files(from: .general), let onPasteFiles {
-            onPasteFiles(files)
+        let pb = NSPasteboard.general
+        // File URLs stage at once (no conversion); an image converts off
+        // the main thread (bounded decode + write) and stages on return.
+        // A nil image conversion pastes nothing (there is no string to
+        // fall back to — `hasImage` already proved it absent).
+        if let urls = ComposerPaste.fileURLs(from: pb), let onPasteFiles {
+            onPasteFiles(urls)
             return
         }
-        pasteAsPlainText(sender)
+        guard ComposerPaste.hasImage(in: pb), let onPasteFiles else {
+            pasteAsPlainText(sender)
+            return
+        }
+        Task {
+            if let files = await ComposerPaste.files(from: pb) {
+                await MainActor.run { onPasteFiles(files) }
+            }
+        }
     }
 }
 

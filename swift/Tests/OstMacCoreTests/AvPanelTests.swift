@@ -308,7 +308,9 @@ final class AvPanelTests: XCTestCase {
     }
 
     func testScanSuccessAdoptsDevicesAndClearsError() async throws {
-        let m = withCleanMicDefaults { AvPanelModel() }
+        let iso = IsolatedDefaults()
+        defer { iso.restore() }
+        let m = AvPanelModel()
         m.scanTimeout = 5
         m.deviceRunner = { try self.fakeDevices() }
         m.refreshDevices()
@@ -318,7 +320,165 @@ final class AvPanelTests: XCTestCase {
         XCTAssertEqual(m.micDevices, ["Mic A"])
         XCTAssertEqual(m.speakerDevices, ["Spk B"])
         XCTAssertEqual(m.micDevice, "Mic A")
-        XCTAssertEqual(m.speakerDevice, "Spk B")
+        // Unset speaker stays nil (System Default) instead of freezing
+        // the current device's name into the persisted default.
+        XCTAssertNil(m.speakerDevice)
+        XCTAssertNil(AvPanelModel.defaults.string(forKey: AvPanelModel.speakerKey))
+        m.stopLevelPolling()
+    }
+
+    // MARK: - Demand-gated meter + close epoch (msg-s4c row 8)
+
+    /// Isolated persisted picks: the machine-global suite is written by
+    /// every concurrent test process on this host, so persistence
+    /// assertions use a throwaway suite (removed after) instead. Lives
+    /// for the whole test (models read the static on every access), not
+    /// just init — restore in the test's defer.
+    private struct IsolatedDefaults {
+        let suite: UserDefaults
+        private let name: String
+        private let prev: UserDefaults
+        @MainActor init() {
+            let name = "msg-s4c-\(UUID().uuidString)"
+            let suite = UserDefaults(suiteName: name)!
+            self.name = name
+            self.suite = suite
+            self.prev = AvPanelModel.defaults
+            AvPanelModel.defaults = suite
+        }
+        @MainActor func restore() {
+            AvPanelModel.defaults = prev
+            suite.removePersistentDomain(forName: name)
+        }
+    }
+
+    func testScanSuccessNeverArmsMeterWithoutDemand() async throws {
+        let iso = IsolatedDefaults()
+        defer { iso.restore() }
+        let m = AvPanelModel()
+        m.scanTimeout = 5
+        m.deviceRunner = { try self.fakeDevices() }
+        m.refreshDevices()
+        let demandLoaded = await waitLoaded(m)
+        XCTAssertTrue(demandLoaded)
+        XCTAssertNil(m.devicesError)
+        XCTAssertFalse(m.isLevelPolling, "scan completion must not arm the meter unwatched")
+        m.stopLevelPolling()
+    }
+
+    func testMeterArmsOnDemandAndStopsOnRelease() async throws {
+        let iso = IsolatedDefaults()
+        defer { iso.restore() }
+        let m = AvPanelModel()
+        m.scanTimeout = 5
+        m.deviceRunner = { try self.fakeDevices() }
+        m.refreshDevices()
+        let demandLoaded = await waitLoaded(m)
+        XCTAssertTrue(demandLoaded)
+        m.setLevelDemand(true)
+        XCTAssertTrue(m.isLevelPolling)
+        m.setLevelDemand(false)
+        XCTAssertFalse(m.isLevelPolling)
+        // Re-arming on a settled successful scan works (demand + loaded).
+        m.setLevelDemand(true)
+        XCTAssertTrue(m.isLevelPolling)
+        m.stopLevelPolling()
+    }
+
+    func testScanFailureNeverArmsMeterDespiteDemand() async throws {
+        let iso = IsolatedDefaults()
+        defer { iso.restore() }
+        let m = AvPanelModel()
+        m.scanTimeout = 5
+        m.setLevelDemand(true)
+        m.deviceRunner = { throw CoreCallError.failed("no_input: gone") }
+        m.refreshDevices()
+        let demandLoaded = await waitLoaded(m)
+        XCTAssertTrue(demandLoaded)
+        XCTAssertNotNil(m.devicesError)
+        XCTAssertFalse(m.isLevelPolling, "failure landing must not arm the meter")
+        m.stopLevelPolling()
+    }
+
+    func testInvalidateStopsArmedMeter() async throws {
+        let iso = IsolatedDefaults()
+        defer { iso.restore() }
+        let m = AvPanelModel()
+        m.scanTimeout = 5
+        m.deviceRunner = { try self.fakeDevices() }
+        m.refreshDevices()
+        let demandLoaded = await waitLoaded(m)
+        XCTAssertTrue(demandLoaded)
+        m.setLevelDemand(true)
+        XCTAssertTrue(m.isLevelPolling)
+        m.invalidate()
+        XCTAssertFalse(m.isLevelPolling, "close must stop the meter")
+    }
+
+    func testStaleSpeakerHealKeepsSystemDefault() async throws {
+        // Stale pick + rescan that no longer lists it: heal to the live
+        // System Default (nil), never to the current device's name.
+        let iso = IsolatedDefaults()
+        defer { iso.restore() }
+        let m = AvPanelModel()
+        m.scanTimeout = 5
+        m.speakerDevice = "ostmac-no-such-device"
+        m.deviceRunner = { try self.fakeDevices() }
+        m.runTonePlay()
+        await TestWait.until { m.speakerDevice == nil }
+        XCTAssertNil(m.speakerDevice)
+        XCTAssertEqual(m.speakerPhase, .failed)
+        XCTAssertTrue(m.speakerResult.contains("System Default"))
+        m.stopLevelPolling()
+    }
+
+    // MARK: - Requested vs effective speaker (msg-s4c row 9)
+
+    func testRequestSpeakerConfirmsBeforePersist() async throws {
+        let iso = IsolatedDefaults()
+        defer { iso.restore() }
+        let d = iso.suite
+        let m = AvPanelModel()
+        XCTAssertNil(m.speakerDevice)
+        m.requestSpeaker("Spk X")
+        // At request time nothing is displayed or persisted yet.
+        XCTAssertEqual(m.requestedSpeaker, "Spk X")
+        XCTAssertNil(m.speakerDevice)
+        XCTAssertNil(d.string(forKey: AvPanelModel.speakerKey))
+        // The core confirms (headless store-always) and only then the
+        // route lands and persists.
+        await TestWait.until { m.requestedSpeaker == nil && m.speakerDevice != nil }
+        XCTAssertEqual(m.speakerDevice, "Spk X")
+        XCTAssertNil(m.speakerError)
+        XCTAssertEqual(d.string(forKey: AvPanelModel.speakerKey), "Spk X")
+        m.stopLevelPolling()
+    }
+
+    func testRequestSpeakerNoopsOnEffective() {
+        let iso = IsolatedDefaults()
+        defer { iso.restore() }
+        let m = AvPanelModel()
+        m.requestSpeaker(nil) // already the effective System Default
+        XCTAssertNil(m.requestedSpeaker)
+        XCTAssertNil(m.speakerError)
+        XCTAssertNil(m.speakerDevice)
+        m.stopLevelPolling()
+    }
+
+    func testRequestNilClearsFrozenName() async throws {
+        // A persisted device name from before (frozen default) returns to
+        // the live System Default once the core confirms nil.
+        let iso = IsolatedDefaults()
+        defer { iso.restore() }
+        let d = iso.suite
+        d.set("Old Spk", forKey: AvPanelModel.speakerKey)
+        let m = AvPanelModel()
+        XCTAssertEqual(m.speakerDevice, "Old Spk")
+        m.requestSpeaker(nil)
+        await TestWait.until { m.speakerDevice == nil }
+        XCTAssertNil(m.speakerDevice)
+        XCTAssertNil(m.speakerError)
+        XCTAssertNil(d.string(forKey: AvPanelModel.speakerKey))
         m.stopLevelPolling()
     }
 

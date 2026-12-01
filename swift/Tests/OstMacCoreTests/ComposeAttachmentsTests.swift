@@ -209,6 +209,44 @@ final class ComposeAttachmentsTests: XCTestCase {
         XCTAssertFalse(store.hasStaged)
     }
 
+    /// msg-s5d High-11: an owned paste-temp file goes with its row
+    /// (last consumer); a staged picker file is never touched.
+    func testRemoveDropsOwnedPasteFileAndKeepsPickerFiles() throws {
+        let owned = try XCTUnwrap(SaveDestinations.privateTempFile(
+            label: ComposeAttachments.pasteTempLabel, leaf: "Pasted Image.png"))
+        try Data("paste".utf8).write(to: owned)
+        let other = FileManager.default.temporaryDirectory
+            .appendingPathComponent("picker-\(UUID().uuidString).pdf")
+        try Data("picker".utf8).write(to: other)
+        let store = ComposeAttachmentsStore(sizeProbe: { _ in 100 })
+        store.stage(paths: [owned.path, other.path])
+        XCTAssertEqual(store.attachments.count, 2)
+        store.remove(id: store.attachments[0].id)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: owned.path), "owned paste file removed with its row")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: other.path), "picker file untouched")
+        try? FileManager.default.removeItem(at: other)
+    }
+
+    /// msg-s5d High-11: the upload consumed the staged bytes, so
+    /// `clearFinished` removes the owned paste file too.
+    func testClearFinishedDropsUploadedOwnedFiles() async throws {
+        let owned = try XCTUnwrap(SaveDestinations.privateTempFile(
+            label: ComposeAttachments.pasteTempLabel, leaf: "Pasted Image.png"))
+        try Data("paste".utf8).write(to: owned)
+        let store = ComposeAttachmentsStore(
+            upload: { _, _ in
+                SharedFileUploadResponse(
+                    ok: true, file: SharedFile(id: "f1", name: "Pasted Image.png", size: 100))
+            },
+            sizeProbe: { _ in 100 })
+        store.stage(paths: [owned.path])
+        let done = await store.uploadPending(chatID: "19:x")
+        XCTAssertEqual(done.count, 1)
+        store.clearFinished()
+        XCTAssertTrue(store.attachments.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: owned.path))
+    }
+
     func testClearErrorDismissesBanner() async {
         let store = ComposeAttachmentsStore(
             upload: { _, _ in throw CoreCallError.failed("boom") },

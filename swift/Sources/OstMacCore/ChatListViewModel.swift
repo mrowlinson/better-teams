@@ -292,8 +292,11 @@ public final class ChatListViewModel: ObservableObject, ChatSelection {
 
     private func readFolders() async {
         guard let reader = folderReader else { return }
+        // Version the snapshot: a read that started before a newer
+        // optimistic move must not clobber it when it lands late.
+        let base = folders.serverVersion
         if let resp = try? await Task.blocking(operation: { try reader() }).value, resp.ok {
-            folders.applyServer(resp.folders)
+            folders.applyServer(resp.folders, base: base)
         }
     }
 
@@ -316,19 +319,24 @@ public final class ChatListViewModel: ObservableObject, ChatSelection {
 
     /// [`offPool`] with a deadline: the read keeps running on the blocking
     /// executor (a blocking core call cannot be cancelled) but its late
-    /// answer is dropped. The timer only sleeps, so it holds no thread.
+    /// answer is dropped. The timer only sleeps, so it holds no thread,
+    /// and it is cancelled as soon as either side wins (no sleeper
+    /// lingers to the deadline after an early answer).
     nonisolated static func offPool<T: Sendable>(
         timeout: TimeInterval, _ op: @escaping @Sendable () throws -> T
     ) async throws -> T {
         try await withCheckedThrowingContinuation { cont in
             let gate = OnceGate()
-            Task.blocking(priority: .userInitiated) {
-                let r = Result { try op() }
-                if gate.claim() { cont.resume(with: r) }
-            }
-            Task(priority: .utility) {
+            let timer = Task(priority: .utility) {
                 try? await Task.sleep(nanoseconds: UInt64(max(0, timeout) * 1_000_000_000))
                 if gate.claim() { cont.resume(throwing: PageTimeout()) }
+            }
+            Task.blocking(priority: .userInitiated) {
+                let r = Result { try op() }
+                if gate.claim() {
+                    timer.cancel()
+                    cont.resume(with: r)
+                }
             }
         }
     }
@@ -342,19 +350,44 @@ public final class ChatListViewModel: ObservableObject, ChatSelection {
         try await BlockingExecutor.run(priority: .userInitiated, op)
     }
 
+    /// Whole-window read with a transport deadline (a hung core page
+    /// fails the fetch instead of parking a worker forever; the late
+    /// answer is dropped like every other timed-out page).
+    public var fetchTimeout: TimeInterval = 30
+
+    /// In-flight whole-window fetch, and the generation that started it.
+    /// Concurrent callers at the same generation join it instead of
+    /// stacking full-window reads (quiet polls, retries and resyncs all
+    /// funnel here); a newer generation starts its own fetch and the
+    /// superseded answer is dropped by its generation guard.
+    private var windowTask: Task<Void, Never>?
+    private var windowTaskGen = 0
+
     /// Re-read every page loaded so far (first page alone on the first
     /// load) and publish once, merged into the rows on screen: a reload
     /// never shrinks a scrolled-out list back to one page.
     private func fetchWindow(limit: Int32) async {
-        lastFetchStartedAt = Date()
+        if let running = windowTask, windowTaskGen == generation {
+            await running.value
+            return
+        }
         generation += 1
-        loadMoreFailed = false
         let gen = generation
+        let task = Task { await self.runFetchWindow(limit: limit, gen: gen) }
+        windowTask = task
+        windowTaskGen = gen
+        await task.value
+        if windowTaskGen == gen { windowTask = nil }
+    }
+
+    private func runFetchWindow(limit: Int32, gen: Int) async {
+        lastFetchStartedAt = Date()
+        loadMoreFailed = false
         let fetcher = fetcher
         let pageFetcher = pageFetcher
         let pages = max(1, loadedPages)
         do {
-            let result = try await Self.offPool { () -> (ChatsResponse, Int) in
+            let result = try await Self.offPool(timeout: fetchTimeout) { () -> (ChatsResponse, Int) in
                 var page = try fetcher(limit)
                 var rows = page.chats
                 var read = 1
@@ -378,6 +411,53 @@ public final class ChatListViewModel: ObservableObject, ChatSelection {
         } catch {
             guard gen == generation else { return }
             state = .error(Self.message(for: error))
+        }
+    }
+
+    /// In-flight recent-only fetch (same coalescing shape as the window:
+    /// one first-page read no matter how many polls overlap).
+    private var recentTask: Task<Void, Never>?
+    private var recentTaskGen = 0
+
+    /// Recent-changes re-read (quiet polls): the first page only, merged
+    /// into the rows on screen. Pagination depth never grows a poll, and
+    /// the cursors stay put — a poll can neither collapse nor extend the
+    /// list. A whole-window fetch already in flight covers the poll, so
+    /// it joins that instead of starting its own read.
+    public func refreshRecent(limit: Int32 = 50) async {
+        if let running = windowTask, windowTaskGen == generation {
+            await running.value
+            return
+        }
+        if let running = recentTask, recentTaskGen == generation {
+            await running.value
+            return
+        }
+        generation += 1
+        let gen = generation
+        let task = Task { await self.runRefreshRecent(limit: limit, gen: gen) }
+        recentTask = task
+        recentTaskGen = gen
+        await task.value
+        if recentTaskGen == gen { recentTask = nil }
+    }
+
+    private func runRefreshRecent(limit: Int32, gen: Int) async {
+        lastFetchStartedAt = Date()
+        let fetcher = fetcher
+        do {
+            let response = try await Self.offPool(timeout: pageTimeout) { try fetcher(limit) }
+            guard gen == generation else { return }
+            apply(response, complete: false)
+            async let folders: Void = readFolders()
+            async let mentions: Void = readMentions(generation: gen)
+            _ = await (folders, mentions)
+        } catch {
+            guard gen == generation else { return }
+            // A failed background poll never clears rows or flips a
+            // populated pane into an error: it surfaces only when there
+            // is nothing on screen yet.
+            if chats.isEmpty { state = .error(Self.message(for: error)) }
         }
     }
 
@@ -755,6 +835,7 @@ public final class ChatListViewModel: ObservableObject, ChatSelection {
     }
 
     static func message(for error: Error) -> String {
+        if error is PageTimeout { return "The request timed out." }
         if case CoreCallError.failed(let m) = error { return m }
         return String(describing: error)
     }

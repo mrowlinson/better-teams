@@ -167,6 +167,89 @@ final class ChatFoldersTests: XCTestCase {
             rules: [rule], overrides: [:]))
     }
 
+    /// msg-s5d Medium-14: the sender domain is an email domain, never a
+    /// substring (`evilcontoso.com` must not file under `contoso.com`).
+    func testSenderDomainIsEmailDomainNotSubstring() {
+        XCTAssertTrue(FolderResolve.senderDomainMatches(sender: "erin@contoso.com", domain: "contoso.com"))
+        XCTAssertTrue(FolderResolve.senderDomainMatches(sender: "Erin@Contoso.COM", domain: "contoso.com"))
+        XCTAssertTrue(FolderResolve.senderDomainMatches(
+            sender: "Erin <erin@contoso.com>", domain: "contoso.com"))
+        XCTAssertTrue(FolderResolve.senderDomainMatches(sender: "erin@contoso.com", domain: "@contoso.com"))
+        XCTAssertFalse(FolderResolve.senderDomainMatches(sender: "erin@evilcontoso.com", domain: "contoso.com"))
+        XCTAssertFalse(FolderResolve.senderDomainMatches(sender: "erin@contoso.com.evil.test", domain: "contoso.com"))
+        XCTAssertFalse(FolderResolve.senderDomainMatches(sender: "Erin", domain: "contoso.com"))
+        XCTAssertFalse(FolderResolve.senderDomainMatches(sender: "erin@contoso.com", domain: ""))
+        XCTAssertFalse(FolderResolve.senderDomainMatches(sender: "erin@contoso.com", domain: "fabrikam.com"))
+        let rule = FolderRule(folderID: "f1", senderDomain: "contoso.com")
+        XCTAssertNil(FolderResolve.folderFor(
+            chat: chat(id: "8:mallory", name: "Mallory", sender: "mallory@evilcontoso.com"),
+            rules: [rule], overrides: [:]))
+    }
+
+    /// msg-s5d Medium-14: a snapshot whose request predates a newer
+    /// optimistic move is stale and dropped (concurrent moves and late
+    /// reads can no longer clobber each other wholesale).
+    func testStaleSnapshotDroppedByVersion() async {
+        let store = makeStore()
+        XCTAssertTrue(store.applyServer(
+            [ServerChatFolder(id: "f", name: "F", item_ids: ["c1"])]))
+        store.serverMover = { _, _ in
+            ChatFoldersResponse(ok: true, folders: [
+                ServerChatFolder(id: "f", name: "F", item_ids: ["c1", "c2"])])
+        }
+        await store.moveOnServer(chatID: "c2", to: "f")
+        XCTAssertEqual(store.serverVersion, 1)
+        XCTAssertEqual(store.serverAssignments["c2"], "f")
+        // A read that started before the move lands late: dropped.
+        XCTAssertFalse(store.applyServer(
+            [ServerChatFolder(id: "f", name: "F", item_ids: ["c1"])], base: 0))
+        XCTAssertEqual(store.serverAssignments["c2"], "f", "newer optimistic state stands")
+        // A read that started after applies.
+        XCTAssertTrue(store.applyServer(
+            [ServerChatFolder(id: "f", name: "F", item_ids: ["c1", "c2"])], base: 1))
+    }
+
+    /// msg-s5d Medium-14: swapping two folder names commits atomically —
+    /// sequential per-folder renames fail against the intermediate
+    /// duplicate, so the old sheet save broke a valid swap halfway.
+    func testCommitSwapsNamesAtomically() {
+        let store = makeStore()
+        let a = store.createFolder(name: "Alpha")!
+        let b = store.createFolder(name: "Beta")!
+        XCTAssertTrue(store.commit(folders: [(a.id, "Beta"), (b.id, "Alpha")], rules: []))
+        XCTAssertEqual(store.name(for: a.id), "Beta")
+        XCTAssertEqual(store.name(for: b.id), "Alpha")
+        XCTAssertEqual(store.folders.map(\.name), ["Beta", "Alpha"], "draft order kept")
+    }
+
+    /// msg-s5d Medium-14: blank, duplicate, or unknown-folder drafts
+    /// refuse the whole commit with no partial change.
+    func testCommitRefusesBadDraftsWithNoChange() {
+        let store = makeStore()
+        let a = store.createFolder(name: "Alpha")!
+        XCTAssertFalse(store.commit(folders: [(a.id, " ")], rules: []))
+        XCTAssertFalse(store.commit(folders: [(a.id, "Alpha"), (nil, "ALPHA")], rules: []))
+        XCTAssertFalse(store.commit(folders: [("nope", "Gamma")], rules: []))
+        XCTAssertEqual(store.folders.map(\.name), ["Alpha"])
+    }
+
+    /// msg-s5d Medium-14: the commit carries rules + assignments with the
+    /// folders — rules and manual assignments of a removed folder leave
+    /// with it, the rest survive in order, published once.
+    func testCommitPrunesRulesAndAssignmentsOfRemovedFolders() {
+        let store = makeStore()
+        let keep = store.createFolder(name: "Keep")!
+        let drop = store.createFolder(name: "Drop")!
+        _ = store.addRule(FolderRule(folderID: drop.id, namePattern: "x"))!
+        let keeper = store.addRule(FolderRule(folderID: keep.id, namePattern: "y"))!
+        store.assign(chatID: "c1", folderID: drop.id)
+        store.assign(chatID: "c2", folderID: keep.id)
+        XCTAssertTrue(store.commit(folders: [(keep.id, "Keep")], rules: store.rules))
+        XCTAssertEqual(store.rules.map(\.id), [keeper.id])
+        XCTAssertNil(store.overrides["c1"])
+        XCTAssertEqual(store.overrides["c2"], keep.id)
+    }
+
     func testKindMatchesGroupOrDirect() {
         let groups = FolderRule(folderID: "fg", kind: .group)
         let directs = FolderRule(folderID: "fd", kind: .direct)

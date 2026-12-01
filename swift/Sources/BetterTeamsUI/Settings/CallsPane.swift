@@ -18,13 +18,13 @@ struct CallsSettingsPane: View {
     @State private var testing = CallsSettingsPane.evidenceOpenTest
 
     /// The pane's device model: live devices for a live account, the
-    /// demo fixtures otherwise.
+    /// demo fixtures otherwise. The hardware scan stays lazy: nothing
+    /// here touches devices — the pane loads on first appear, so opening
+    /// any other Settings tab never scans.
     @MainActor
     static func devices(_ m: WindowModel?) -> CallDevices {
         let live = m?.app != nil && m?.options.demo == false
-        let d = CallDevices(live: live, store: nil, camera: live ? CameraCapture() : nil)
-        d.load()
-        return d
+        return CallDevices(live: live, store: nil, camera: live ? CameraCapture() : nil)
     }
 
     var body: some View {
@@ -96,7 +96,10 @@ struct CallsSettingsPane: View {
         .scrollDisabled(true)
         .frame(width: SettingsWindowController.paneWidth)
         .fixedSize(horizontal: false, vertical: true)
-        .onAppear { devices.setLevelWanted(true, by: .settings) }
+        .onAppear {
+            devices.load()
+            devices.setLevelWanted(true, by: .settings)
+        }
         .onDisappear {
             devices.setLevelWanted(false, by: .settings)
             // Explicit stop on disappear (never relies on a state

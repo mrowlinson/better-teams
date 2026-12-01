@@ -41,7 +41,8 @@ struct ChatListPane: View {
             ErrorPane(title: "Couldn't Load Chats", message: errorMessage(nil, m)) {}
         } else if case .error(let msg) = chats.state, chats.chats.isEmpty {
             ErrorPane(title: "Couldn't Load Chats", message: errorMessage(msg, m)) { chats.refresh() }
-        } else if rows.isEmpty && (state.filter == .all || forced == .empty) {
+        } else if Self.showsNoChats(rowCount: rows.count, filterAll: state.filter == .all,
+                                       forcedEmpty: forced == .empty, hasMoreBelow: hasMoreBelow) {
             EmptyPane("No Chats", systemImage: "bubble.left.and.bubble.right",
                       message: "Chats you start or join appear here.") {
                 Button("New Chat…") {
@@ -68,6 +69,29 @@ struct ChatListPane: View {
     private var filterRules: ChatFilterRules {
         ChatFilterRules(unread: unread, mentions: mentions, rules: rules, snooze: snooze,
                         folders: chats.folders)
+    }
+
+    /// "No Chats" needs a truly empty pane: zero visible rows under the
+    /// full list (or a forced empty override), and nothing below them
+    /// either. Combined channels and older pages stay available when
+    /// the chat rows are empty (the old branch returned before
+    /// `combinedChannels`/`pageFooter`); a forced empty override still
+    /// shows the empty state.
+    static func showsNoChats(rowCount: Int, filterAll: Bool, forcedEmpty: Bool,
+                             hasMoreBelow: Bool) -> Bool
+    {
+        rowCount == 0 && (filterAll || forcedEmpty) && (forcedEmpty || !hasMoreBelow)
+    }
+
+    /// Anything below the chat rows worth keeping the list for: older
+    /// pages or combined-channel rows (never a filter — the pane hides
+    /// the Channels section under one).
+    private var hasMoreBelow: Bool {
+        if chats.hasMore { return true }
+        guard state.filter == .all, settings.combinedChatsChannels,
+              let teams, let prefs = chanPrefs
+        else { return false }
+        return !Self.channelRows(teams: teams, prefs: prefs).isEmpty
     }
 
     private var folderName: String? {

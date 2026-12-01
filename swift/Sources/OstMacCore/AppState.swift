@@ -1384,7 +1384,9 @@ public final class AppState: ObservableObject {
     /// Read state made elsewhere (Teams on another device) lands here by
     /// re-reading the chat list quietly: on focus and every
     /// `readPollSeconds` while a window is visible and the app is active.
-    /// Rows publish only when they change; unread seeds are diffs.
+    /// Rows publish only when they change; unread seeds are diffs. The
+    /// poll re-reads the first page only (never the whole pagination
+    /// window: depth stays with the user's scrolling).
     public static let readPollSeconds: TimeInterval = 20
     private var lastReadPoll = Date.distantPast
     private var readPollTimer: Timer?
@@ -1395,7 +1397,7 @@ public final class AppState: ObservableObject {
         guard force || now.timeIntervalSince(lastReadPoll) >= Self.readPollSeconds - 1 else { return }
         guard now.timeIntervalSince(lastReadPoll) >= 3 else { return } // focus bursts
         lastReadPoll = now
-        Task { await chats.loadQuietly() }
+        Task { await chats.refreshRecent() }
     }
 
     private func seedMentions() {

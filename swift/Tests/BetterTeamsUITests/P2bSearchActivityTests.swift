@@ -67,6 +67,33 @@ final class P2bSearchActivityTests: XCTestCase {
                        items.map(\.id))
     }
 
+    /// msg-s5d High-10: `/saved` is a source switch — it searches the
+    /// saved rows whatever the feed filter is. The old
+    /// filter-first-then-`isSaved` pipeline over feed rows alone found
+    /// nothing when the filter was not Saved.
+    func testSavedSlashSearchesSavedRowsWhateverTheFilter() {
+        let items = [item(.mention)]
+        let saved = SavedMessage(
+            chatID: "c", messageID: "m9", sender: "Marco Chen",
+            preview: "launch checklist", content: "launch checklist",
+            timestamp: "2026-11-18T10:00:00Z", savedAt: 1_794_960_000)
+        // Old pipeline: feed rows for .all contain no saved row, so
+        // `/saved` over them is empty (the reported defect).
+        let feedOnly = ActivityRowModel.rows(items, saved: [saved], filter: .all, place: { $0 })
+        XCTAssertTrue(ActivityRowModel.matching(feedOnly, query: "/saved checklist").isEmpty)
+        // New pipeline: the base switches to the saved rows.
+        for filter: ActivityFilter in [.all, .unread, .mentions, .saved] {
+            let base = ActivityRowModel.baseFilter(filter, query: "/saved checklist")
+            XCTAssertEqual(base, .saved, "filter \(filter)")
+            let rows = ActivityRowModel.rows(items, saved: [saved], filter: base, place: { $0 })
+            XCTAssertEqual(ActivityRowModel.matching(rows, query: "/saved checklist").count, 1,
+                           "filter \(filter)")
+        }
+        // Non-slash queries keep the feed filter.
+        XCTAssertEqual(ActivityRowModel.baseFilter(.mentions, query: "checklist"), .mentions)
+        XCTAssertEqual(ActivityRowModel.baseFilter(.all, query: ""), .all)
+    }
+
     func testActivityHeadlines() {
         XCTAssertEqual(ActivityRowModel.headline(item(.mention)), "Alex Kay mentioned you in Design Sync")
         XCTAssertEqual(ActivityRowModel.headline(item(.reply, chat: "Alex Kay")), "Alex Kay replied to you")

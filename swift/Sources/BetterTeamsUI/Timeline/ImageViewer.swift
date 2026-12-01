@@ -349,14 +349,29 @@ final class ImageViewerController: NSWindowController, NSWindowDelegate {
         }
     }
 
+    /// Owned-temp label for shared-image files: each share gets a fresh
+    /// private `<label>-<uuid>` dir, so re-sharing a name never aliases
+    /// another share's bytes.
+    static let shareTempLabel = "BetterTeams-Viewer"
+    /// Last share temp file (its consumer): removed when replaced or the
+    /// window closes.
+    private var lastShareURL: URL?
+
     @objc func share(_ sender: Any?) {
         guard let cur = current, let button = sender as? NSView else { return }
         let (m, data, item) = cur
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("BetterTeams-Viewer", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let name = ImageSave.filename(alt: item.alt, ext: m.originalType?.preferredFilenameExtension ?? "png")
-        let dest = dir.appendingPathComponent(name)
-        guard (try? data.write(to: dest)) != nil else { return }
+        if let prev = lastShareURL {
+            SaveDestinations.removeOwnedTempFile(prev, label: Self.shareTempLabel)
+            lastShareURL = nil
+        }
+        guard let slot = SaveDestinations.privateTempFile(label: Self.shareTempLabel, leaf: "share") else {
+            return
+        }
+        let leaf = ImageSave.filename(alt: item.alt, ext: m.originalType?.preferredFilenameExtension ?? "png")
+        guard let dest = SaveDestinations.reserveAndWrite(
+            dir: slot.deletingLastPathComponent(), leaf: leaf, bytes: data)
+        else { return }
+        lastShareURL = dest
         NSSharingServicePicker(items: [dest]).show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
     }
 
@@ -370,6 +385,10 @@ final class ImageViewerController: NSWindowController, NSWindowDelegate {
         imageView.image = nil
         docSize = .zero
         openID += 1
+        if let prev = lastShareURL {
+            SaveDestinations.removeOwnedTempFile(prev, label: Self.shareTempLabel)
+            lastShareURL = nil
+        }
     }
 
     func windowDidResize(_ notification: Notification) { refit() }

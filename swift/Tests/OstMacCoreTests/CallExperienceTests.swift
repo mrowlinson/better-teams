@@ -322,6 +322,40 @@ final class CallExperienceTests: XCTestCase {
         XCTAssertEqual(s.speakerDevices, ["Demo Speaker"])
     }
 
+    /// Isolated persisted picks (same rationale as AvPanelTests): the
+    /// machine-global suite is written by every concurrent test process
+    /// on this host.
+    private struct IsolatedDefaults {
+        let suite: UserDefaults
+        private let name: String
+        private let prev: UserDefaults
+        @MainActor init() {
+            let name = "msg-s4c-\(UUID().uuidString)"
+            let suite = UserDefaults(suiteName: name)!
+            self.name = name
+            self.suite = suite
+            self.prev = AvPanelModel.defaults
+            AvPanelModel.defaults = suite
+        }
+        @MainActor func restore() {
+            AvPanelModel.defaults = prev
+            suite.removePersistentDomain(forName: name)
+        }
+    }
+
+    /// msg-s4c row 9: a speaker reload keeps an unset speaker at nil
+    /// (System Default) instead of freezing the OS default's name.
+    func testRefreshSpeakersKeepsSystemDefault() async throws {
+        let iso = IsolatedDefaults()
+        defer { iso.restore() }
+        let s = CallStore(demo: false)
+        XCTAssertNil(s.speaker)
+        s.refreshSpeakers()
+        await TestWait.until { s.speakersLoaded }
+        XCTAssertTrue(s.speakersLoaded)
+        XCTAssertNil(s.speaker, "reload must not freeze the OS default into a name")
+    }
+
     // MARK: - Media control models
 
     func testLiveMediaStatsDecodesNewKeys() throws {
