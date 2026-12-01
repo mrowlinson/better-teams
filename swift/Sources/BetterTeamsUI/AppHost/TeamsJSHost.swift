@@ -95,11 +95,67 @@ public final class TeamsJSHost: NSObject {
     public private(set) var wantsMeetingContext = false
     private var appearanceObservation: NSKeyValueObservation?
     private var fellBack = false
+    /// Account this host brokers for (msg-b04 B07): bound into every
+    /// outstanding request; FrameHost sets it from its `accountKey`.
+    /// Empty in unit tests that construct a host directly.
+    public var accountKey: String = ""
+    /// Document generation (msg-b04 B07): bumped on attach/detach and on
+    /// explicit navigation invalidation; outstanding requests capture it
+    /// and are dropped when it moves.
+    private var generation: UInt64 = 0
+
+    /// An outstanding credential/identity request bound to its recipient
+    /// (msg-b04 B07): the exact web view, generation, account, launch,
+    /// message origin, and top-document URL at request time.
+    private struct BoundRequest {
+        weak var web: WKWebView?
+        var generation: UInt64
+        var accountKey: String
+        var launch: TeamsAppLaunch
+        var messageOrigin: String?
+        var topURLString: String?
+    }
 
     public init(transport: TeamsJSTransport, launch: TeamsAppLaunch, context: TeamsJSAppContext) {
         self.transport = transport
         self.launch = launch
         self.context = context
+    }
+
+    /// Captures the current recipient for an async request. Nil when no
+    /// view is bound (nothing to answer to).
+    private func bindRequest(messageOrigin: URL?) -> BoundRequest? {
+        guard let web else { return nil }
+        return BoundRequest(
+            web: web, generation: generation, accountKey: accountKey, launch: launch,
+            messageOrigin: messageOrigin.flatMap(Self.origin(of:)),
+            topURLString: web.url?.absoluteString ?? contentURL?.absoluteString)
+    }
+
+    /// Whether a captured request may still be answered on this host
+    /// (msg-b04 B07: invalidate on navigation/rehost/account-change/detach;
+    /// deliver only to the original recipient).
+    private func shouldDeliver(_ b: BoundRequest) -> Bool {
+        guard let web, let bweb = b.web, web === bweb else { return false }
+        guard generation == b.generation, accountKey == b.accountKey, launch == b.launch else { return false }
+        // Navigation invalidates: the top document must be byte-identical
+        // to the one that asked. A nil capture (early load with no URL yet)
+        // may proceed only to a live URL; any change after capture drops.
+        if let expected = b.topURLString {
+            guard web.url?.absoluteString == expected else { return false }
+        } else {
+            guard web.url != nil else { return false }
+        }
+        return true
+    }
+
+    /// Explicit invalidation for same-view navigations (msg-b04 B07):
+    /// FrameHost calls this when the top document commits, so outstanding
+    /// requests captured before the commit never answer the new document.
+    /// (Top-URL equality in `shouldDeliver` is the backstop; this is the
+    /// explicit epoch.)
+    public func noteNavigated() {
+        generation &+= 1
     }
 
     /// Registers the message handler (and, frameless, the shim).
@@ -125,14 +181,18 @@ public final class TeamsJSHost: NSObject {
     }
 
     /// Binds the view; follows its appearance (themeChange events).
+    /// msg-b04 B07: attach starts a new document epoch for outstanding-request invalidation.
     public func attach(_ web: WKWebView) {
         self.web = web
+        generation &+= 1
         appearanceObservation = web.observe(\.effectiveAppearance, options: [.new]) { [weak self] w, _ in
             MainActor.assumeIsolated { self?.setTheme(TeamsJSPolicy.theme(for: w.effectiveAppearance)) }
         }
     }
 
     public func detach() {
+        // msg-b04 B07: detach ends the epoch; outstanding requests drop.
+        generation &+= 1
         appearanceObservation = nil
         web = nil
     }
@@ -351,15 +411,24 @@ public final class TeamsJSHost: NSObject {
 
     /// Accepts a page message. Frameless: main frame only, and only
     /// while it shows the app (or the demo's about:blank). Iframe: the
-    /// host page (main frame) relays its child's messages.
+    /// host page (main frame) relays its child's messages, and the main
+    /// frame itself must still be the locally installed relay document
+    /// (msg-b04 B07: never any navigated-away main frame).
     func receive(_ body: Any, isMainFrame: Bool, origin: URL?) {
         guard isMainFrame, let s = body as? String, s.utf8.count <= Self.maxMessage,
               let data = s.data(using: .utf8),
               let req = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let fn = req["func"] as? String else { return }
-        if transport == .frameless, !pageIsApp(origin) {
-            emit(fn, "refused: not an app origin", false)
-            return
+        if transport == .frameless {
+            if !pageIsApp(origin) {
+                emit(fn, "refused: not an app origin", false)
+                return
+            }
+        } else {
+            if !isRelayOrigin(origin) {
+                emit(fn, "refused: not the relay document", false)
+                return
+            }
         }
         let args = req["args"] as? [Any] ?? []
         switch fn {
@@ -459,10 +528,14 @@ public final class TeamsJSHost: NSObject {
     }
 
     /// `{userJoinedTeams: [TeamInformation]}` (TeamsJS `sendAndUnwrap`).
+    /// msg-b04 B07: bound to the requesting document; dropped after
+    /// navigation/rehost/account-change/detach.
     private func joinedTeams(_ req: [String: Any]) {
+        guard let bound = bindRequest(messageOrigin: web?.url) else { return }
         Task { @MainActor [weak self] in
             guard let self else { return }
             let teams = await self.onJoinedTeams?() ?? []
+            guard self.shouldDeliver(bound) else { return }
             let tenant = self.context.tenantId
             let list: [[String: Any]] = teams.map { t in
                 var d: [String: Any] = ["teamId": t.teamId, "teamName": t.teamName, "isTeamArchived": false]
@@ -481,15 +554,34 @@ public final class TeamsJSHost: NSObject {
         return TeamsJSPolicy.isAppOrigin(origin, launch: launch)
     }
 
+    /// Main-frame origin of the locally installed iframe relay document
+    /// (msg-b04 B07): exactly `https://teams.microsoft.com` on its default
+    /// port (the `loadHTMLString` baseURL), or the demo blank origin.
+    /// Any navigated-away main frame (including a network load of the real
+    /// Teams root, which shares the shape) is refused.
+    private func isRelayOrigin(_ origin: URL?) -> Bool {
+        guard let origin, let scheme = origin.scheme?.lowercased() else {
+            return trustsBlankOrigin
+        }
+        if scheme == "about" { return trustsBlankOrigin }
+        guard scheme == "https",
+              let host = origin.host?.lowercased(), host == "teams.microsoft.com" else { return false }
+        let port = origin.port ?? 443
+        return port == 443
+    }
+
     private func getAuthToken(_ req: [String: Any], requested: [String]) {
         guard let resource = TeamsJSPolicy.authResource(requested: requested, launch: launch) else {
             respond(req, [false, "The app manifest has no webApplicationInfo resource."])
             return
         }
+        // msg-b04 B07: bind to the requesting document before suspension.
+        guard let bound = bindRequest(messageOrigin: web?.url) else { return }
         Task { @MainActor [weak self] in
             guard let self else { return }
             let result = await self.broker?.authToken(resource: resource)
                 ?? .failure("No token broker.", transient: false)
+            guard self.shouldDeliver(bound) else { return }
             switch result {
             case .token(let t, _, _): self.respond(req, [true, t])
             case .failure(let why, _):
@@ -497,11 +589,15 @@ public final class TeamsJSHost: NSObject {
                 if TeamsJSPolicy.needsConsent(why), !self.consentAsked, let ask = self.onConsent {
                     self.consentAsked = true
                     self.emit("consent", "asked", true)
-                    if await ask(resource),
-                       case .token(let t, _, _)? = await self.broker?.authToken(resource: resource) {
-                        self.respond(req, [true, t])
-                        return
+                    if await ask(resource) {
+                        guard self.shouldDeliver(bound) else { return }
+                        if case .token(let t, _, _)? = await self.broker?.authToken(resource: resource) {
+                            guard self.shouldDeliver(bound) else { return }
+                            self.respond(req, [true, t])
+                            return
+                        }
                     }
+                    guard self.shouldDeliver(bound) else { return }
                     self.respond(req, [false, "resourceRequiresConsent"])
                     // Declined (Cancel) or not finished: the pane says the
                     // app needs permission, with Retry to ask again (R8).
@@ -515,6 +611,7 @@ public final class TeamsJSHost: NSObject {
 
     /// `authentication.authenticate([url, width, height, isExternal])`:
     /// only the app's own https pages (or Microsoft sign-in) open.
+    /// msg-b04 B07: the auth result is bound to the requesting document.
     private func authenticate(_ req: [String: Any], _ args: [Any]) {
         guard let raw = args.first as? String,
               let url = URL(string: raw, relativeTo: web?.url)?.absoluteURL,
@@ -525,9 +622,11 @@ public final class TeamsJSHost: NSObject {
             respond(req, [false, "Authentication is limited to the app's own pages."])
             return
         }
+        guard let bound = bindRequest(messageOrigin: web?.url) else { return }
         Task { @MainActor [weak self] in
             let (ok, result) = await open(url)
-            self?.respond(req, [ok, result])
+            guard let self, self.shouldDeliver(bound) else { return }
+            self.respond(req, [ok, result])
         }
     }
 
@@ -583,7 +682,17 @@ public final class TeamsJSHost: NSObject {
             respond(req, [false, "Navigation is limited to the app's valid domains."])
             return
         }
-        web.load(URLRequest(url: url))
+        // msg-b04 B07: the iframe relay stays the top document; navigating
+        // the child re-issues the relay with the new child URL instead of
+        // replacing the host page with the app page.
+        if transport == .iframe {
+            web.loadHTMLString(Self.iframeHostHTML(src: url),
+                               baseURL: URL(string: "https://teams.microsoft.com/"))
+        } else {
+            web.load(URLRequest(url: url))
+        }
+        // Any navigation ends prior outstanding requests (B07).
+        generation &+= 1
         respond(req, [true])
     }
 
@@ -631,14 +740,29 @@ public final class TeamsJSHost: NSObject {
         // cloud.microsoft/d4→d3): the main-frame URL is momentarily nil
         // or about:blank, which would refuse the token and leave the app
         // blank. Fall back to the app's own declared content origin —
-        // still validated by isAppOrigin below, so no host is trusted
-        // that navigation would not already keep in the pane (R2).
+        // msg-b04 B08: still validated as an exact credential origin below,
+        // never as a navigation-domain match.
         let live = transport == .frameless && !trustsBlankOrigin ? web?.url : contentURL
         let pageOrigin: URL? = (live?.scheme?.lowercased() == "https") ? live : contentURL
-        guard let pageOrigin, let origin = Self.origin(of: pageOrigin),
-              TeamsJSPolicy.isAppOrigin(pageOrigin, launch: launch),
-              !client.isEmpty, !scope.isEmpty
+        // msg-b04 B08: exact credential origin + authorized client ID.
+        // Navigation permission is not credential permission: the origin
+        // must be an exact credential origin (content host+port or exact
+        // manifest domain+port), and the client must be the manifest's own
+        // webApplicationInfo ID. Anything else is refused before brokering.
+        guard let pageOrigin,
+              TeamsJSPolicy.isCredentialOrigin(pageOrigin, launch: launch),
+              let pageOriginString = Self.origin(of: pageOrigin),
+              let webID = launch.webAppID?.trimmingCharacters(in: .whitespaces), !webID.isEmpty,
+              client.trimmingCharacters(in: .whitespaces).caseInsensitiveCompare(webID) == .orderedSame,
+              !scope.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              scope.utf8.count <= 2048
         else {
+            naaReply(requestID, naaError("PERSISTENT_ERROR", "invalid_request", "Token request refused by host."))
+            return
+        }
+        let origin = pageOriginString
+        // msg-b04 B07: bind the token reply to the requesting document.
+        guard let bound = bindRequest(messageOrigin: web?.url) else {
             naaReply(requestID, naaError("PERSISTENT_ERROR", "invalid_request", "Token request refused by host."))
             return
         }
@@ -646,6 +770,7 @@ public final class TeamsJSHost: NSObject {
             guard let self else { return }
             let result = await self.broker?.naaToken(clientID: client, scopes: scope, origin: origin)
                 ?? .failure("No token broker.", transient: false)
+            guard self.shouldDeliver(bound) else { return }
             switch result {
             case .token(let t, let expires, let idToken):
                 // MSAL.js rejects a reply without an id token (nullOrEmptyToken).
@@ -701,8 +826,24 @@ public final class TeamsJSHost: NSObject {
     // MARK: delivery
 
     /// Host → app event (e.g. `themeChange`, `["dark"]`).
+    /// msg-b04 B07: only to the currently verified recipient document.
     public func sendEvent(_ fn: String, _ args: [Any]) {
-        guard initialized else { return }
+        guard initialized, let web else { return }
+        if transport == .frameless {
+            if let url = web.url, url.scheme?.lowercased() != "about" {
+                guard TeamsJSPolicy.isAppOrigin(url, launch: launch) else { return }
+            } else if web.url?.scheme?.lowercased() == "about" {
+                guard trustsBlankOrigin else { return }
+            }
+            // web.url nil (still committing): allow; async replies still bind via BoundRequest.
+        } else {
+            // Iframe top must still be the relay (or demo blank); never a navigated page.
+            if let url = web.url, let scheme = url.scheme?.lowercased(), scheme != "about" {
+                guard url.host?.lowercased() == "teams.microsoft.com" else { return }
+            } else if web.url != nil {
+                guard trustsBlankOrigin else { return }
+            }
+        }
         deliver(["func": fn, "args": args])
     }
 

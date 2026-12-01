@@ -350,26 +350,24 @@ struct ChatPinnedTabPane: View {
                 : "This tab has no page of its own to show here: Teams saved no address for it.")
     }
 
-    /// Launch for a pinned chat tab through the app host: a catalog
-    /// manifest match, else the tab's own content page (demo: the local
-    /// sample page), no channel context. Nil = nothing to host.
+    /// Launch for a pinned chat tab through the app host (msg-b04 B08):
+    /// a credential-capable host only with a catalog manifest match whose
+    /// content URL validates against that manifest. Unmatched or
+    /// ambiguous tabs return nil so the caller uses an unprivileged web
+    /// container (plain page, no TeamsJS bridge/broker). Demo keeps its
+    /// local sample page (fake tokens only).
     static func launch(_ t: ChannelTab, store: AppStoreModel, chatID: String) -> TeamsAppLaunch? {
         guard let content = t.contentURL, URL(string: content) != nil else { return nil }
         if store.demo {
             return TeamsAppLaunch(appID: t.appID ?? t.id, entityID: t.entityID ?? t.id, contentTemplate: content,
                                   demoHTML: DemoTeamsJSApp.html(title: t.name))
         }
-        // No catalog match: the tab's own content page, same host
-        // (APPNATIVE4: never the Teams web app).
         let m = store.app(forTab: t)
-        guard m != nil || AppStoreModel.hostableTabPage(content) else { return nil }
-        var domains = m?.validDomains ?? []
-        if let h = AppStoreModel.templateHost(content), !domains.contains(where: { AppStoreModel.domain($0, matches: h) }) {
-            domains.append(h)
-        }
-        return TeamsAppLaunch(appID: m?.id ?? t.appID ?? t.id, entityID: t.entityID ?? t.id, contentTemplate: content,
-                              resource: m?.webApplicationInfo?.resource, webAppID: m?.webApplicationInfo?.id,
-                              validDomains: domains, website: t.websiteURL)
+        guard let m else { return nil }
+        guard AppStoreModel.tabContentMatchesManifest(content: content, manifest: m) else { return nil }
+        return TeamsAppLaunch(appID: m.id, entityID: t.entityID ?? t.id, contentTemplate: content,
+                              resource: m.webApplicationInfo?.resource, webAppID: m.webApplicationInfo?.id,
+                              validDomains: m.validDomains, website: t.websiteURL)
     }
 }
 

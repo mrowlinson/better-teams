@@ -243,6 +243,7 @@ extension AppStoreModel {
     /// The catalog app behind a channel tab: its `teamsAppId`, else the
     /// app whose validDomains / configurable tab host serve the tab's
     /// content page. Nil = unmatched (the tab keeps its Teams-shell page).
+    /// msg-b04 B08: host-based matches must be unambiguous (exactly one).
     func app(forTab t: ChannelTab) -> TeamsAppManifest? {
         let all = allManifests
         if let id = t.appID, let m = all.first(where: { $0.id.caseInsensitiveCompare(id) == .orderedSame }) {
@@ -251,10 +252,36 @@ extension AppStoreModel {
         guard let content = t.contentURL, let host = Self.templateHost(content),
               !FramePolicy.hostMatches(host, FramePolicy.standaloneHosts),
               !FramePolicy.hostMatches(host, TeamsDeepLink.hosts) else { return nil }
-        return all.first { m in
+        let matches = all.filter { m in
             m.validDomains.contains { Self.domain($0, matches: host) }
                 || m.configurableTabs.contains { Self.templateHost($0.configurationUrl) == host }
         }
+        // Ambiguous (two apps claim the same host) or unmatched: nil, so
+        // the caller uses an unprivileged web container (B08).
+        guard matches.count == 1 else { return nil }
+        return matches.first
+    }
+
+    /// Whether a tab's content URL is covered by its manifest (msg-b04 B08):
+    /// the tab host matches a literal validDomains entry, the personal
+    /// tab's content host, or a configurable tab's configuration host.
+    /// Placeholder manifest entries (`{...}`) cannot be checked without
+    /// site expansion and are treated as covered here (deferred to the
+    /// resolved launch's exact credential-origin check); a manifest with
+    /// no literal coverage and no placeholders does not cover the tab.
+    static func tabContentMatchesManifest(content: String, manifest: TeamsAppManifest) -> Bool {
+        guard let host = templateHost(content)?.lowercased() else { return false }
+        if manifest.validDomains.contains(where: { domain($0, matches: host) }) { return true }
+        if let pc = manifest.personalTab?.contentUrl, templateHost(pc)?.lowercased() == host { return true }
+        if manifest.configurableTabs.contains(where: { templateHost($0.configurationUrl)?.lowercased() == host }) {
+            return true
+        }
+        // SharePoint-style manifests with site placeholders: the tab host
+        // may be the tenant's expanded host; allow the launch to be built
+        // and let the resolved credential-origin check decide (B08).
+        if manifest.validDomains.contains(where: { $0.contains("{") }) { return true }
+        if (manifest.personalTab?.contentUrl?.contains("{") ?? false) { return true }
+        return false
     }
 
     /// A tab content page the native host can run without a manifest:
@@ -281,22 +308,44 @@ extension AppStoreModel {
         return host == p
     }
 
-    /// Native launch for a channel tab, with channel context: its catalog
-    /// app's manifest when one matches, else the tab's own content page
-    /// in the same host (APPNATIVE4: every tab runs natively; nothing
-    /// falls back to the Teams web app).
+    /// Native launch for a channel tab, with channel context (msg-b04 B08):
+    /// a credential-capable host only when the tab's content URL validates
+    /// against its manifest. Unmatched or ambiguous tabs return nil, so the
+    /// caller uses an unprivileged web container (plain `registerTab`,
+    /// no TeamsJS bridge, no broker). Never appends a tab-supplied host
+    /// to a manifest's credential domains.
     func launch(forTab t: ChannelTab, team: TeamItem, channel: TeamChannel) -> TeamsAppLaunch? {
         guard let content = t.contentURL, case .web = t.target else { return nil }
         let m = app(forTab: t)
-        guard m != nil || Self.hostableTabPage(content) else { return nil }
-        var domains = m?.validDomains ?? []
-        if let h = Self.templateHost(content), !domains.contains(where: { Self.domain($0, matches: h) }) {
-            domains.append(h)
+        // Demo uses fake tokens only: keep its previous hostable-tab
+        // behavior verbatim so demo/evidence fixtures keep passing (B08
+        // enforcement is for live credential-capable hosts).
+        if demo {
+            guard m != nil || Self.hostableTabPage(content) else { return nil }
+            var domains = m?.validDomains ?? []
+            if let h = Self.templateHost(content), !domains.contains(where: { Self.domain($0, matches: h) }) {
+                domains.append(h)
+            }
+            return TeamsAppLaunch(
+                appID: m?.id ?? t.appID ?? t.id, entityID: t.entityID ?? t.id, contentTemplate: content,
+                resource: m?.webApplicationInfo?.resource, webAppID: m?.webApplicationInfo?.id,
+                validDomains: domains,
+                demoHTML: DemoTeamsJSApp.html(title: t.name),
+                channel: TeamsAppChannelContext(teamID: team.teamId, channelID: channel.id,
+                                                groupID: UUID(uuidString: team.teamId) != nil ? team.teamId : nil,
+                                                teamName: team.name, channelName: channel.name),
+                website: t.websiteURL)
         }
+        // Live: no manifest -> unprivileged web (nil, caller routes to .web).
+        guard let m else { return nil }
+        // Manifest match: the tab content must be covered by that manifest,
+        // or there is no credential-capable host (B08).
+        guard Self.tabContentMatchesManifest(content: content, manifest: m) else { return nil }
         return TeamsAppLaunch(
-            appID: m?.id ?? t.appID ?? t.id, entityID: t.entityID ?? t.id, contentTemplate: content,
-            resource: m?.webApplicationInfo?.resource, webAppID: m?.webApplicationInfo?.id, validDomains: domains,
-            demoHTML: demo ? DemoTeamsJSApp.html(title: t.name) : nil,
+            appID: m.id, entityID: t.entityID ?? t.id, contentTemplate: content,
+            resource: m.webApplicationInfo?.resource, webAppID: m.webApplicationInfo?.id,
+            validDomains: m.validDomains,
+            demoHTML: nil,
             channel: TeamsAppChannelContext(teamID: team.teamId, channelID: channel.id,
                                             groupID: UUID(uuidString: team.teamId) != nil ? team.teamId : nil,
                                             teamName: team.name, channelName: channel.name),

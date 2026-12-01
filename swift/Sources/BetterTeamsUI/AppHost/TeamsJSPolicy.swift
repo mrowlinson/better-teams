@@ -249,6 +249,9 @@ public enum TeamsJSPolicy {
 
     /// Manifest `validDomains` entry match: `contoso.com`,
     /// `*.contoso.com` (subdomains only), optional scheme/port/path.
+    /// NOTE (msg-b04 B08): host-only. Callers that enforce credential or
+    /// navigation origins must also check ports via `portsMatch(origin:pattern:)`.
+    /// `domainMatches` alone discards ports by design for legacy callers/tests.
     public static func domainMatches(host: String, pattern raw: String) -> Bool {
         var p = raw.lowercased().trimmingCharacters(in: .whitespaces)
         if let r = p.range(of: "://") { p = String(p[r.upperBound...]) }
@@ -263,6 +266,59 @@ public enum TeamsJSPolicy {
         return h == p
     }
 
+    /// Host + port of a `validDomains` pattern (`host`, `host:port`,
+    /// `scheme://host:port/path`, `*.host`). Port nil = pattern carries none.
+    static func patternHostAndPort(_ raw: String) -> (host: String, port: Int?) {
+        var p = raw.lowercased().trimmingCharacters(in: .whitespaces)
+        if let r = p.range(of: "://") { p = String(p[r.upperBound...]) }
+        if let slash = p.firstIndex(of: "/") { p = String(p[..<slash]) }
+        // IPv6 literals contain colons; only treat the last colon with a
+        // numeric suffix as a port separator for our manifest patterns.
+        var host = p
+        var port: Int? = nil
+        if let colon = p.lastIndex(of: ":"), !p.hasPrefix("[") {
+            let after = String(p[p.index(after: colon)...])
+            if !after.isEmpty, after.allSatisfy({ $0.isNumber }), let v = Int(after), (1...65535).contains(v) {
+                host = String(p[..<colon])
+                port = v
+            }
+        }
+        if host.hasPrefix("*.") { host = String(host.dropFirst(2)) }
+        return (host, port)
+    }
+
+    /// Default port for a URL scheme (nil = unknown scheme).
+    static func defaultPort(forScheme scheme: String) -> Int? {
+        switch scheme.lowercased() {
+        case "https": return 443
+        case "http": return 80
+        default: return nil
+        }
+    }
+
+    /// Effective port of an origin URL (explicit, else scheme default).
+    static func effectivePort(of url: URL) -> Int? {
+        if let p = url.port { return p }
+        return url.scheme.map { defaultPort(forScheme: $0) } ?? nil
+    }
+
+    /// Port check for an origin URL against a manifest pattern (msg-b04 B08):
+    /// a pattern that names a port requires the same effective port;
+    /// a pattern without a port requires the origin's default port
+    /// (non-default ports never match a port-less pattern). Host matching
+    /// itself stays in `domainMatches`; callers must require both.
+    static func portsMatch(origin: URL, pattern raw: String) -> Bool {
+        let (_, patternPort) = patternHostAndPort(raw)
+        let scheme = origin.scheme?.lowercased() ?? ""
+        let originPort = effectivePort(of: origin)
+        if let pp = patternPort {
+            return originPort == pp
+        }
+        // No port in pattern: only default-port origins match.
+        guard let def = defaultPort(forScheme: scheme) else { return false }
+        return originPort == nil || originPort == def
+    }
+
     /// Main-frame navigation stays in the app frame only for the app's
     /// own content host, its manifest validDomains, Microsoft sign-in,
     /// Microsoft 365 pages, and (iframe transport) the host page origin.
@@ -275,9 +331,25 @@ public enum TeamsJSPolicy {
         if scheme == "https", FramePolicy.hostMatches(host, microsoft365Hosts) { return true }
         // The tenant's own federated sign-in host (exact, https only).
         if scheme == "https", signInHosts.contains(host) { return true }
-        if launch.transport == .iframe, host == "teams.microsoft.com" { return true }
-        if let content = contentHost(launch), host == content { return true }
-        return launch.validDomains.contains { domainMatches(host: host, pattern: $0) }
+        if launch.transport == .iframe, host == "teams.microsoft.com" {
+            // msg-b04 B07: relay origin only on its default port.
+            if let port = effectivePort(of: url), port != 443, scheme == "https" { return false }
+            if scheme == "http" { return false }
+            return true
+        }
+        if let content = contentHost(launch), host == content {
+            // msg-b04 B08: content host match also requires port agreement.
+            if let (ch, cp) = contentHostAndPort(launch) {
+                let originPort = effectivePort(of: url)
+                let want = cp ?? defaultPort(forScheme: scheme)
+                if ch == host, originPort == want { return true }
+                // Host matches but port does not: not allowed.
+                if ch == host { return false }
+            } else { return true }
+        }
+        return launch.validDomains.contains {
+            domainMatches(host: host, pattern: $0) && portsMatch(origin: url, pattern: $0)
+        }
     }
 
     /// The app's own web page (manifest / tab websiteUrl) as a stand-in
@@ -296,12 +368,52 @@ public enum TeamsJSPolicy {
         URL(string: expand(launch.contentTemplate, TeamsJSAppContext()))?.host?.lowercased()
     }
 
+    /// Content origin host + effective port (placeholders empty).
+    /// Nil when the template has no parseable https host.
+    static func contentHostAndPort(_ launch: TeamsAppLaunch) -> (host: String, port: Int?)? {
+        guard let u = URL(string: expand(launch.contentTemplate, TeamsJSAppContext())),
+              u.scheme?.lowercased() == "https",
+              let h = u.host?.lowercased() else { return nil }
+        let port: Int? = u.port
+        return (h, port)
+    }
+
     /// Whether a page origin (`https://host[:port]`) belongs to the app
-    /// (NAA tokens are only brokered for the app's own pages).
+    /// (navigation allowlist; msg-b04 B08: host + port, not host alone).
     public static func isAppOrigin(_ origin: URL, launch: TeamsAppLaunch) -> Bool {
         guard origin.scheme?.lowercased() == "https", let host = origin.host?.lowercased() else { return false }
-        if let content = contentHost(launch), host == content { return true }
-        return launch.validDomains.contains { domainMatches(host: host, pattern: $0) }
+        if let (ch, cp) = contentHostAndPort(launch), host == ch {
+            let originPort = effectivePort(of: origin)
+            let want = cp ?? defaultPort(forScheme: "https")
+            return originPort == want
+        }
+        return launch.validDomains.contains {
+            domainMatches(host: host, pattern: $0) && portsMatch(origin: origin, pattern: $0)
+        }
+    }
+
+    /// Exact credential origin for token brokering (msg-b04 B08, separate
+    /// from navigation): https only, exact content host + effective port,
+    /// else an exact validDomains host + port match. Never the auth,
+    /// Microsoft 365, federated, or iframe-relay hosts that navigation
+    /// allows. Callers must also require the manifest client/resource.
+    public static func isCredentialOrigin(_ origin: URL, launch: TeamsAppLaunch) -> Bool {
+        guard origin.scheme?.lowercased() == "https",
+              let host = origin.host?.lowercased() else { return false }
+        // Content origin first (exact host + port).
+        if let (ch, cp) = contentHostAndPort(launch) {
+            let originPort = effectivePort(of: origin)
+            let want = cp ?? 443
+            if host == ch { return originPort == want }
+        }
+        // Manifest domains with exact ports (wildcard hosts allowed, ports not).
+        // Placeholder entries (`{...}`) never count as credential origins:
+        // they expand per site and are validated after `resolved(_:_)`.
+        for p in launch.validDomains {
+            if p.contains("{") || p.contains("}") { continue }
+            if domainMatches(host: host, pattern: p) && portsMatch(origin: origin, pattern: p) { return true }
+        }
+        return false
     }
 
     // MARK: native host failure signals (APPHOST-B3)
@@ -335,7 +447,10 @@ public enum TeamsJSPolicy {
         if let r = launch.resource?.trimmingCharacters(in: .whitespaces), !r.isEmpty { return r }
         for raw in requested {
             guard let u = URL(string: raw), u.scheme?.lowercased() == "https", let h = u.host else { continue }
-            if launch.validDomains.contains(where: { domainMatches(host: h, pattern: $0) }) { return raw }
+            // msg-b04 B08: fallback resource host must match validDomains host AND port.
+            if launch.validDomains.contains(where: {
+                domainMatches(host: h, pattern: $0) && portsMatch(origin: u, pattern: $0)
+            }) { return raw }
         }
         return nil
     }

@@ -213,6 +213,8 @@ extension FramePage: WKNavigationDelegate {
 
     public func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         committed = true
+        // msg-b04 B07: a new top document ends outstanding TeamsJS requests.
+        host?.noteTopCommitted(key)
     }
 
     public func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -888,6 +890,8 @@ public final class FrameHost {
     private func makeJSHost(_ l: TeamsAppLaunch, key: FrameKey) -> TeamsJSHost {
         let theme = (NSApp?.effectiveAppearance).map(TeamsJSPolicy.theme(for:)) ?? "default"
         let js = TeamsJSHost(transport: l.transport, launch: l, context: appContext(l, theme: theme))
+        // msg-b04 B07: bind token/identity replies to this window's account.
+        js.accountKey = accountKey
         js.broker = broker
         js.trustsBlankOrigin = isDemo
         js.onFallback = { [weak self] why in self?.fail(key, why: why) }
@@ -1091,11 +1095,30 @@ public final class FrameHost {
         return OfficeDocumentView.viewURL(url).flatMap { $0 == url ? nil : $0 }
     }
 
-    /// The iframe transport's own host document (an HTML string at the
-    /// Teams origin, no network): the one Teams-origin load allowed.
+    /// The iframe transport's own host document (msg-b04 B07): the locally
+    /// installed relay HTML string at the Teams origin — never a network
+    /// load of the real Teams web root, which shares the URL shape.
+    /// Requires the page to be natively hosted in iframe mode with its
+    /// TeamsJS host still installed, and to have never committed (the
+    /// relay string load, not a later navigation that committed).
     func isIframeHostDocument(_ p: FramePage, _ url: URL) -> Bool {
-        hosted[p.key.raw]?.transport == .iframe && url.host?.lowercased() == "teams.microsoft.com"
-            && (url.path.isEmpty || url.path == "/") && url.query == nil && url.fragment == nil
+        guard hosted[p.key.raw]?.transport == .iframe,
+              jsHosts[p.key.raw] != nil,
+              url.host?.lowercased() == "teams.microsoft.com",
+              (url.path.isEmpty || url.path == "/"),
+              url.query == nil, url.fragment == nil,
+              url.port == nil || url.port == 443
+        else { return false }
+        // After the first commit the top document is live content; a later
+        // Teams-root URL is the Teams web app, not this relay string.
+        return p.committed == false
+    }
+
+    /// Same-view top-document commit invalidates outstanding TeamsJS
+    /// requests (msg-b04 B07): a suspended token/identity reply captured
+    /// before the commit must never answer the new document.
+    func noteTopCommitted(_ key: FrameKey) {
+        jsHosts[key.raw]?.noteNavigated()
     }
 
     /// A Teams link the user opened: its native view (chat, channel, tab,
@@ -1731,6 +1754,8 @@ public final class FrameHost {
         var l = opener.launch
         l.transport = .frameless
         let js = TeamsJSHost(transport: .frameless, launch: l, context: ctx)
+        // msg-b04 B07: auth window inherits the opener's account binding.
+        js.accountKey = opener.accountKey
         js.broker = broker
         js.install(into: config.userContentController)
         let web = WKWebView(frame: NSRect(x: 0, y: 0, width: 520, height: 600), configuration: config)

@@ -7,6 +7,10 @@ import Foundation
 import OstMacCore
 
 /// Live broker: `ostmac_token_for_scope_for` / `ostmac_naa_token_for`.
+/// msg-b04 B08: broker-side enforcement (second layer behind the host's
+/// exact credential-origin + client-ID checks). The Rust broker's own
+/// checks are not established from the C declarations, so the Swift
+/// broker also refuses malformed origins/clients/scopes before any FFI.
 @MainActor
 final class CoreTokenBroker: TeamsJSTokenBroker {
     let profile: String?
@@ -14,13 +18,29 @@ final class CoreTokenBroker: TeamsJSTokenBroker {
     init(profile: String?) { self.profile = profile }
 
     func authToken(resource: String) async -> TeamsJSTokenResult {
+        let trimmed = resource.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.utf8.count <= 2048 else {
+            return .failure("Token request refused by host.", transient: false)
+        }
         let profile = profile
-        return Self.map(await TeamsAppService.token(profile: profile, scopes: resource))
+        return Self.map(await TeamsAppService.token(profile: profile, scopes: trimmed))
     }
 
     func naaToken(clientID: String, scopes: String, origin: String) async -> TeamsJSTokenResult {
+        // Broker-side shape enforcement (B08): https origin with host,
+        // non-empty client/scopes within bounds. Client-vs-manifest and
+        // exact-origin authorization already happened in TeamsJSHost.
+        let client = clientID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let scope = scopes.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let ou = URL(string: origin), ou.scheme?.lowercased() == "https",
+              ou.host?.isEmpty == false,
+              !client.isEmpty, client.utf8.count <= 256,
+              !scope.isEmpty, scope.utf8.count <= 2048
+        else {
+            return .failure("Token request refused by host.", transient: false)
+        }
         let profile = profile
-        return Self.map(await TeamsAppService.naaToken(profile: profile, clientID: clientID, scopes: scopes,
+        return Self.map(await TeamsAppService.naaToken(profile: profile, clientID: client, scopes: scope,
                                                        origin: origin))
     }
 
