@@ -28,6 +28,9 @@ public protocol AccountGraph: AnyObject {
     var pinnedMessages: PinnedMessageStore { get }
     /// Saved messages (account namespace).
     var savedMessages: SavedMessageStore { get }
+    /// This graph's roster (account-bound; side windows never share
+    /// the main window's).
+    var roster: ChatRosterStore { get }
     /// Conversation currently open in this graph (nil = none).
     var openChatID: String? { get }
     /// Open a chat through the graph's normal path (list selection
@@ -39,6 +42,8 @@ extension AppState: AccountGraph {
     public var graphAccountID: String {
         accounts.activeID ?? AccountProfile.defaultID
     }
+
+    public var roster: ChatRosterStore { chatRoster }
 
     public var isPrimaryGraph: Bool { true }
 

@@ -358,11 +358,11 @@ final class ChatSection: SectionProvider, InspectorCapable {
         case ChatCommands.manageFoldersSheet: AnyView(ManageFoldersSheet(folders: m.graph.chats.folders, startOnRules: m.options.demo && r.arg == "rules"))
         case ChatManageActions.renameSheet:
             AnyView(RenameChatSheet(chatID: r.arg ?? "", chats: m.graph.chats,
-                                    roster: m.app?.chatRoster, ownUserID: m.app?.ownUserID))
+                                    roster: m.graph.roster, ownUserID: m.app?.ownUserID))
         case ChatManageActions.addPeopleSheet:
             AnyView(AddPeopleSheet(chatID: r.arg ?? "", chats: m.graph.chats,
                                    contacts: NewChatSheet.directory(m.app, demo: m.options.demo),
-                                   roster: m.app?.chatRoster, demo: m.options.demo))
+                                   roster: m.graph.roster, demo: m.options.demo))
         case ChatRowActions.newFolderSheet:
             AnyView(NewFolderSheet(chatID: r.arg ?? "", folders: m.graph.chats.folders))
         case ContactActions.sheetName:

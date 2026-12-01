@@ -23,7 +23,7 @@ enum ChatManageActions {
         guard let m else { return }
         let chats = m.graph.chats
         guard ChatManageRule.canManage(chats.chat(id: chatID)) else { return }
-        let roster = m.app?.chatRoster
+        let roster = m.graph.roster
         m.confirm(title: "Remove \(name) from the chat?",
                   message: "They won't get new messages from this chat.",
                   action: "Remove", perform: {

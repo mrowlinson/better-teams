@@ -562,7 +562,7 @@ struct ReactionChips: View {
     /// Who reacted (core-a `ReactionCount.reactors`): wire names, else
     /// the chat roster's; you as "You" (by id), listed first.
     private func names(_ r: ReactionCount) -> [String] {
-        let roster = model?.app?.chatRoster
+        let roster = model?.graph.roster
         var you = false
         var others: [String] = []
         for reactor in r.reactors {

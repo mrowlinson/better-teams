@@ -121,7 +121,7 @@ public enum MeetingNotifyInfo {
         return UNNotificationCategory(identifier: categoryID, actions: [join], intentIdentifiers: [], options: [])
     }
 
-    public static func makeContent(subject: String, meetingID: String) -> UNMutableNotificationContent {
+    public static func makeContent(subject: String, meetingID: String, accountID: String? = nil) -> UNMutableNotificationContent {
         let content = UNMutableNotificationContent()
         content.title = subject.isEmpty ? "Meeting" : subject
         content.body = "Starts in 5 minutes"
@@ -129,7 +129,13 @@ public enum MeetingNotifyInfo {
         content.interruptionLevel = .timeSensitive
         content.categoryIdentifier = categoryID
         content.threadIdentifier = "meetings"
-        content.userInfo = [meetingIDKey: meetingID]
+        // The owning account (nil = active) rides the same key message
+        // banners use, so Join verifies before acting.
+        var info: [AnyHashable: Any] = [meetingIDKey: meetingID]
+        if let accountID, !accountID.isEmpty {
+            info[OmReplyInfo.accountIDKey] = accountID
+        }
+        content.userInfo = info
         return content
     }
 }
@@ -567,18 +573,32 @@ public final class MessageNotificationDelegate: NSObject, UNUserNotificationCent
         let content = response.notification.request.content
         if content.categoryIdentifier == MeetingNotifyInfo.categoryID,
            let id = content.userInfo[MeetingNotifyInfo.meetingIDKey] as? String {
+            var meetingInfo: [AnyHashable: Any] = [
+                "meetingID": id,
+                "join": response.actionIdentifier == MeetingNotifyInfo.joinActionID,
+            ]
+            if let acct = NcDelivery.accountID(from: content.userInfo) {
+                meetingInfo["accountID"] = acct
+            }
             NotificationCenter.default.post(
                 name: .omNotifMeeting, object: nil,
-                userInfo: ["meetingID": id, "join": response.actionIdentifier == MeetingNotifyInfo.joinActionID])
+                userInfo: meetingInfo)
             completionHandler()
             return
         }
         if content.categoryIdentifier == MeetingLobbyInfo.categoryID,
            let id = content.userInfo[MeetingLobbyInfo.participantIDKey] as? String {
             if response.actionIdentifier != UNNotificationDismissActionIdentifier {
+                var lobbyInfo: [AnyHashable: Any] = [
+                    "participantID": id,
+                    "admit": response.actionIdentifier == MeetingLobbyInfo.admitActionID,
+                ]
+                if let acct = NcDelivery.accountID(from: content.userInfo) {
+                    lobbyInfo["accountID"] = acct
+                }
                 NotificationCenter.default.post(
                     name: .omNotifLobby, object: nil,
-                    userInfo: ["participantID": id, "admit": response.actionIdentifier == MeetingLobbyInfo.admitActionID])
+                    userInfo: lobbyInfo)
             }
             completionHandler()
             return
@@ -592,7 +612,13 @@ public final class MessageNotificationDelegate: NSObject, UNUserNotificationCent
         }
         if response.actionIdentifier == OmMarkReadInfo.actionID,
            let chat = NcDelivery.chatID(from: content.userInfo) {
-            NotificationCenter.default.post(name: .omNotifMarkRead, object: nil, userInfo: ["chatID": chat])
+            // The banner's owning account rides along (nil = active),
+            // so the read lands on the right account's store.
+            var markInfo: [AnyHashable: Any] = ["chatID": chat]
+            if let acct = NcDelivery.accountID(from: content.userInfo) {
+                markInfo["accountID"] = acct
+            }
+            NotificationCenter.default.post(name: .omNotifMarkRead, object: nil, userInfo: markInfo)
             completionHandler()
             return
         }

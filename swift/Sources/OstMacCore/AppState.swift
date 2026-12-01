@@ -103,6 +103,11 @@ public final class AppState: ObservableObject {
     @Published public var searchIndexError: String?
     /// Account whose file backs `localSearch` right now.
     private var searchIndexAccountID = AccountProfile.defaultID
+    /// Removed accounts whose switch-time index flush must be skipped
+    /// (remove-account deletes the file; the later reset would
+    /// re-save the in-memory copy over the deletion). Entries clear
+    /// when the account is re-added.
+    private var removedAccountIDs = Set<String>()
     /// Debounced OMIX save (2s quiet window after each index write).
     private var searchIndexSaveTask: Task<Void, Never>?
     /// File + people search (om-jb-filesearch): the jump palette's
@@ -770,20 +775,47 @@ public final class AppState: ObservableObject {
         }
         // gap-g3: call-banner actions (Accept/Decline/click). Decline is
         // end() — CallStore counts an ended incoming ring as a decline.
+        // a9: every action carries its call id and acts only on the
+        // live slot it names; a stale banner is rejected with a loud
+        // note, never acted on the current slot.
         _ = NotificationCenter.default.addObserver(
             forName: .omNotifAcceptCall, object: nil, queue: nil
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in self?.call.accept() }
+        ) { [weak self] note in
+            let id = note.userInfo?["callID"] as? String ?? ""
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if !self.call.acceptCall(expectedID: id) {
+                    Notifier.shared.postSystem(
+                        title: "OstMac: call action ignored",
+                        body: "That call already ended.")
+                }
+            }
         }
         _ = NotificationCenter.default.addObserver(
             forName: .omNotifAcceptCallVideo, object: nil, queue: nil
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in self?.call.acceptLiveVideo() }
+        ) { [weak self] note in
+            let id = note.userInfo?["callID"] as? String ?? ""
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if !self.call.acceptCallVideo(expectedID: id) {
+                    Notifier.shared.postSystem(
+                        title: "OstMac: call action ignored",
+                        body: "That call already ended.")
+                }
+            }
         }
         _ = NotificationCenter.default.addObserver(
             forName: .omNotifDeclineCall, object: nil, queue: nil
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in self?.call.end() }
+        ) { [weak self] note in
+            let id = note.userInfo?["callID"] as? String ?? ""
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if !self.call.declineCall(expectedID: id) {
+                    Notifier.shared.postSystem(
+                        title: "OstMac: call action ignored",
+                        body: "That call already ended.")
+                }
+            }
         }
         _ = NotificationCenter.default.addObserver(
             forName: .omNotifShowCall, object: nil, queue: nil
@@ -821,14 +853,32 @@ public final class AppState: ObservableObject {
             },
             resume: { [weak self] in self?.repointAuthToActive() },
             removeCaches: { [weak self] record in
-                AccountCaches.remove(accountID: record.id)
+                // Quiesce the removed account's writers BEFORE deleting:
+                // flush queued snapshot saves (a save landing after the
+                // delete would resurrect the files), cancel a pending
+                // index save for it, and drop its window graph so no new
+                // writes enqueue.
+                if let self {
+                    self.searchIndexSaveTask?.cancel()
+                    self.searchIndexSaveTask = nil
+                    self.removedAccountIDs.insert(record.id)
+                    if let graph = self.accountWindows.graph(for: record.id) {
+                        graph.conv.historyCache?.flush()
+                    }
+                    self.conv.historyCache?.flush()
+                    self.chats.snapshots?.flush()
+                    self.accountWindows.drop(accountID: record.id)
+                }
+                let failures = AccountCaches.remove(accountID: record.id)
+                if !failures.isEmpty {
+                    Notifier.shared.postSystem(
+                        title: "OstMac: cache cleanup incomplete",
+                        body: "Some cached files for the removed account could not be deleted.")
+                }
                 // gap-g1: the removed account leaves the background
                 // set (snapshot + roll-up stash dropped with it).
                 self?.bgPoller.drop(accountID: record.id)
                 self?.bgRollup.drop(accountID: record.id)
-                // gap-g2: its window graph goes too (a live window
-                // renders the removed placeholder).
-                self?.accountWindows.drop(accountID: record.id)
             },
             emptied: { [weak self] in
                 Task { @MainActor [weak self] in
@@ -1402,12 +1452,13 @@ public final class AppState: ObservableObject {
     }
 
     /// Switch accounts (switcher menu). No-op in demo, for the active
-    /// id, and for unknown ids.
-    public func switchAccount(to id: String) {
-        guard !isDemo else { return }
-        guard id != accounts.activeID else { return }
-        guard accounts.accounts.contains(where: { $0.id == id }) else { return }
-        accounts.switchTo(id)
+    /// id, and for unknown ids. Returns false when no switch happened.
+    @discardableResult
+    public func switchAccount(to id: String) -> Bool {
+        guard !isDemo else { return false }
+        guard id != accounts.activeID else { return true }
+        guard accounts.accounts.contains(where: { $0.id == id }) else { return false }
+        return accounts.switchTo(id)
     }
 
     /// Remove one account (Settings). The store runs drain → core
@@ -1439,6 +1490,7 @@ public final class AppState: ObservableObject {
                 profile: profile, displayName: name,
                 upn: me?.mail, userID: me?.id)
             else { return }
+        removedAccountIDs.remove(profile)
             guard let record = accounts.accounts.first(where: { $0.id == profile })
             else { return }
             resetStoresForAccount(record)
@@ -2189,13 +2241,9 @@ public final class AppState: ObservableObject {
             folders: FolderStore(accountID: record.id))
         let graph = AccountWindowGraph(
             account: record, chats: chats, runner: runner)
-        // SPEC-AUDIT-2 P3-23 (R24): side windows share the main
-        // roster store (as their views always did); the load starts
-        // from the side selection funnel, never from a view `.task`.
-        graph.rosterLoader = { [weak self] id in
-            guard let self else { return }
-            Task { await self.chatRoster.load(chatID: id) }
-        }
+        // R24: the graph's own account-bound roster loads from the
+        // side selection funnel (never from a view `.task`, never
+        // into the main window's roster).
         return graph
     }
 
@@ -2209,7 +2257,14 @@ public final class AppState: ObservableObject {
         guard !id.isEmpty else { return nil }
         guard let record = accounts.accounts.first(where: { $0.id == id })
         else { return nil }
-        accountWindows.open(accountID: id) { makeAccountGraph(for: record) }
+        if accountWindows.open(accountID: id, make: { makeAccountGraph(for: record) }),
+           let graph = accountWindows.graph(for: id)
+        {
+            // Reconcile what arrived while the window was closed
+            // (close drained this graph into the roll-up; take is
+            // destructive, so refocus never double-counts).
+            graph.unread.ingestBackground(bgRollup.take(accountID: id))
+        }
         return id
     }
 
@@ -2599,7 +2654,9 @@ public final class AppState: ObservableObject {
         }
         let accountID = searchIndexAccountID
         searchIndexRebuild.start(threads: threads) { [weak self] fresh in
-            guard let self, self.searchIndexAccountID == accountID else { return .cancelled }
+            guard let self, self.searchIndexAccountID == accountID,
+                  !self.removedAccountIDs.contains(accountID)
+            else { return .cancelled }
             self.searchIndexSaveTask?.cancel()
             self.searchIndexSaveTask = nil
             self.localSearch.adopt(fresh)
@@ -2646,10 +2703,14 @@ public final class AppState: ObservableObject {
         searchIndexRebuild.cancel()
         searchIndexSaveTask?.cancel()
         searchIndexSaveTask = nil
-        do {
-            try localSearch.saveDefault(for: searchIndexAccountID)
-        } catch {
-            searchIndexError = "index save: \(error)"
+        // A removed account's file was just deleted: flushing the
+        // in-memory copy back would resurrect it. Consume the marker.
+        if removedAccountIDs.remove(searchIndexAccountID) == nil {
+            do {
+                try localSearch.saveDefault(for: searchIndexAccountID)
+            } catch {
+                searchIndexError = "index save: \(error)"
+            }
         }
         searchIndexAccountID = accountID
         localSearch.removeAll()
@@ -2973,8 +3034,11 @@ public final class AppState: ObservableObject {
         // account. A failed switch fails the reply (loud system note),
         // never sends from the wrong account.
         Notifier.shared.onReply = { [weak self] chatID, text, accountID in
-            let ready = await MainActor.run { [weak self] in
-                self?.prepareReplyAccount(accountID) ?? true
+            guard let self else {
+                return .failure(CoreCallError.failed("reply handler gone"))
+            }
+            let ready = await MainActor.run {
+                self.prepareReplyAccount(accountID)
             }
             guard ready else {
                 return .failure(CoreCallError.failed(
@@ -2988,16 +3052,36 @@ public final class AppState: ObservableObject {
             }
         }
         // gap-g3: Notifier-delegate fallback for call banners (same
-        // accept/end as the shared-delegate notes above; only fires if
-        // install order ever flips Notifier's own delegate back on).
-        Notifier.shared.onAcceptCall = { [weak self] _ in
-            await MainActor.run { [weak self] in self?.call.accept() }
+        // bound accept/end as the shared-delegate notes above; only
+        // fires if install order ever flips Notifier's own delegate
+        // back on). The banner's call id rides in; stale ones are
+        // rejected loud, never acted on the current slot.
+        Notifier.shared.onAcceptCall = { [weak self] callID in
+            await MainActor.run { [weak self] in
+                if self?.call.acceptCall(expectedID: callID) == false {
+                    Notifier.shared.postSystem(
+                        title: "OstMac: call action ignored",
+                        body: "That call already ended.")
+                }
+            }
         }
-        Notifier.shared.onAcceptCallVideo = { [weak self] _ in
-            await MainActor.run { [weak self] in self?.call.acceptLiveVideo() }
+        Notifier.shared.onAcceptCallVideo = { [weak self] callID in
+            await MainActor.run { [weak self] in
+                if self?.call.acceptCallVideo(expectedID: callID) == false {
+                    Notifier.shared.postSystem(
+                        title: "OstMac: call action ignored",
+                        body: "That call already ended.")
+                }
+            }
         }
-        Notifier.shared.onDeclineCall = { [weak self] _ in
-            await MainActor.run { [weak self] in self?.call.end() }
+        Notifier.shared.onDeclineCall = { [weak self] callID in
+            await MainActor.run { [weak self] in
+                if self?.call.declineCall(expectedID: callID) == false {
+                    Notifier.shared.postSystem(
+                        title: "OstMac: call action ignored",
+                        body: "That call already ended.")
+                }
+            }
         }
         Task { _ = await Notifier.shared.requestAuthorization() }
     }
@@ -3020,8 +3104,14 @@ public final class AppState: ObservableObject {
     /// stale banners — dropped, never opened in the wrong account.
     private func openFromNotification(chatID id: String, accountID: String?) {
         if let acct = accountID, acct != accounts.activeID {
-            guard !isDemo, accounts.accounts.contains(where: { $0.id == acct }) else { return }
-            switchAccount(to: acct)
+            // The switch must succeed: opening in the wrong account
+            // is worse than not opening. Stale banners fail loud.
+            guard prepareReplyAccount(acct) else {
+                Notifier.shared.postSystem(
+                    title: "OstMac: couldn't open conversation",
+                    body: "Couldn't switch to the message's account.")
+                return
+            }
         }
         let name = chats.chat(id: id)?.name ?? "Conversation"
         jump(chatID: id, chatName: name)
@@ -3050,7 +3140,15 @@ public final class AppState: ObservableObject {
                 return
             }
             Task.blocking {
-                _ = try? SendPipeline.postVerified(chatID: id, text: text) // §106
+                do {
+                    try SendPipeline.postVerified(chatID: id, text: text) // §106
+                } catch {
+                    Task { @MainActor in
+                        Notifier.shared.postSystem(
+                            title: "OstMac: reply failed",
+                            body: "Reply failed: \(error).")
+                    }
+                }
             }
             return
         }
@@ -3059,8 +3157,30 @@ public final class AppState: ObservableObject {
             return
         }
         Task.blocking {
-            _ = try? SendPipeline.postVerified(chatID: id, text: text) // §106
+            do {
+                try SendPipeline.postVerified(chatID: id, text: text) // §106
+            } catch {
+                Task { @MainActor in
+                    Notifier.shared.postSystem(
+                        title: "OstMac: reply failed",
+                        body: "Reply failed: \(error).")
+                }
+            }
         }
+    }
+
+    /// Mark-as-Read from a notification banner: the banner's account
+    /// is verified first (foreign accounts switch, like open/reply);
+    /// a refused switch drops the action instead of marking the wrong
+    /// account's store read. Returns false when dropped.
+    @discardableResult
+    public func markReadFromNotification(chatID: String, accountID: String?) -> Bool {
+        if let acct = accountID, acct != accounts.activeID {
+            guard prepareReplyAccount(acct) else { return false }
+        }
+        unread.markRead(chatID: chatID)
+        mentions.markRead(chatID: chatID)
+        return true
     }
 
     /// Push had a gap: re-fetch the open chat plus the list.

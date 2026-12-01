@@ -34,6 +34,10 @@ import Combine
 import Foundation
 
 /// Per-account window state: list + conversation + unread + pins/saves.
+///
+/// The graph owns an account-bound roster: side-window loads land in
+/// it (through the window's runner, so an inactive account reads its
+/// own profile), never in the main window's roster.
 @MainActor
 public final class AccountWindowGraph: ObservableObject {
     public let account: AccountRecord
@@ -42,6 +46,7 @@ public final class AccountWindowGraph: ObservableObject {
     public let unread: UnreadStore
     public let pins: PinnedMessageStore
     public let saved: SavedMessageStore
+    public let roster: ChatRosterStore
 
     @Published public var openChatID: String?
 
@@ -68,9 +73,19 @@ public final class AccountWindowGraph: ObservableObject {
             key: PinnedMessages.key(for: account.id))
         self.saved = saved ?? SavedMessageStore(
             key: SavedMessages.key(for: account.id))
+        let run = runner ?? DirectAccountCoreRunner()
+        let accountID = account.id
+        self.roster = ChatRosterStore(fetcher: { chatID in
+            try run.run({ try RustCore.chatMembers(chatID: chatID) }, accountID: accountID)
+        })
         conv.accountID = account.id
-        conv.coreRunner = runner ?? DirectAccountCoreRunner()
+        conv.coreRunner = run
         conv.historyCache = .disk(for: account.id) // histload
+        // Default: this graph's own roster. The App no longer repoints
+        // this at the main roster (that clobbered the inspector).
+        self.rosterLoader = { [weak self] id in
+            Task { await self?.roster.load(chatID: id) }
+        }
         // Sidebar selection sink (main-window wireChats shape): list
         // picks open here, never in the main window.
         self.chats.$selectedChatID
@@ -114,7 +129,13 @@ public final class AccountWindowGraph: ObservableObject {
     }
 
     private func openSelected(_ id: String?) {
-        guard let id, !id.isEmpty else { return }
+        guard let id, !id.isEmpty else {
+            // Deselected: close the conversation so its unread no
+            // longer stays suppressed for a chat no longer selected.
+            openChatID = nil
+            conv.close()
+            return
+        }
         guard id != openChatID else { return }
         open(chatID: id, chatName: chats.chat(id: id)?.name)
     }
@@ -133,6 +154,12 @@ public final class AccountWindowRegistry: ObservableObject {
 
     public init() {}
 
+    /// Canonical account id: trimmed once here, so open/isOpen/
+    /// graph/close/drop/ingest agree on the key.
+    private static func canonical(_ id: String) -> String {
+        id.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     /// Open a window for an account: true when newly opened, false
     /// when already open (caller focuses) or the id is blank. The
     /// graph is created on first open and cached for the session.
@@ -140,8 +167,7 @@ public final class AccountWindowRegistry: ObservableObject {
     public func open(
         accountID: String, make: () -> AccountWindowGraph
     ) -> Bool {
-        let id = accountID.trimmingCharacters(
-            in: .whitespacesAndNewlines)
+        let id = Self.canonical(accountID)
         guard !id.isEmpty else { return false }
         if graphs[id] == nil { graphs[id] = make() }
         guard !openIDs.contains(id) else { return false }
@@ -151,12 +177,12 @@ public final class AccountWindowRegistry: ObservableObject {
 
     /// True while the account has a visible window.
     public func isOpen(accountID: String) -> Bool {
-        openIDs.contains(accountID)
+        openIDs.contains(Self.canonical(accountID))
     }
 
     /// Cached graph for an account (nil until first opened).
     public func graph(for accountID: String) -> AccountWindowGraph? {
-        graphs[accountID]
+        graphs[Self.canonical(accountID)]
     }
 
     /// Window closed: the account leaves the visible set while its
@@ -165,14 +191,15 @@ public final class AccountWindowRegistry: ObservableObject {
     /// unread into the background roll-up first — see
     /// AppState.closeAccountWindow.)
     public func close(accountID: String) {
-        openIDs.remove(accountID)
+        openIDs.remove(Self.canonical(accountID))
     }
 
     /// Remove-account: evict the cached graph (visible + cached gone;
     /// a live window renders the removed placeholder).
     public func drop(accountID: String) {
-        openIDs.remove(accountID)
-        graphs.removeValue(forKey: accountID)
+        let id = Self.canonical(accountID)
+        openIDs.remove(id)
+        graphs.removeValue(forKey: id)
     }
 
     /// Feed fan-out: route to the owning account's window graph.
@@ -183,8 +210,7 @@ public final class AccountWindowRegistry: ObservableObject {
         _ message: RealtimeMessage, decision: ChatFilter.Decision,
         activeID: String?
     ) -> Bool {
-        let target = (message.accountID ?? activeID ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let target = Self.canonical(message.accountID ?? activeID ?? "")
         guard !target.isEmpty, openIDs.contains(target),
               let g = graphs[target]
         else { return false }

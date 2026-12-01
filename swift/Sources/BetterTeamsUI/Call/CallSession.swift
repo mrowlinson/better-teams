@@ -837,10 +837,12 @@ extension CallSession {
     fileprivate func wireLobbyBanner() {
         guard let lobby = meetingVideo?.lobbyQueue else { return }
         let posts = live && model.map { NotificationRouter.postsSystemNotifications($0.options) } ?? false
-        lobby.onArrival = posts ? { p in
+        lobby.onArrival = posts ? { [weak self] p in
             UNUserNotificationCenter.current().add(UNNotificationRequest(
                 identifier: MeetingLobbyInfo.requestID(participantID: p.id),
-                content: MeetingLobbyInfo.makeContent(p), trigger: nil))
+                content: MeetingLobbyInfo.makeContent(
+                    p, accountID: self?.model?.graph.graphAccountID),
+                trigger: nil))
         } : nil
     }
 }

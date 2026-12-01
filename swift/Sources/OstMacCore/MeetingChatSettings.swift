@@ -113,6 +113,18 @@ public final class MeetingChatSettingsCache: @unchecked Sendable {
         lock.withLock { loadIfNeeded(); return known[profile] }
     }
 
+    /// Drop one profile's entry (remove-account) and persist. The
+    /// entry is keyed by profile inside the shared file, so no other
+    /// account is touched. Best effort like every other write here.
+    public func forget(profile: String) {
+        lock.withLock {
+            loadIfNeeded()
+            guard known.removeValue(forKey: profile) != nil else { return }
+            nextRead.removeValue(forKey: profile)
+            save()
+        }
+    }
+
     /// The account's settings, reading when due (`read` runs outside the lock).
     func settings(profile: String, now: Date = Date(),
                   read: () -> ChatMuteRule.Settings?) -> ChatMuteRule.Settings {

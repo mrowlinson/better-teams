@@ -39,8 +39,16 @@ final class NotificationRouter {
         }
         observe(.omNotifMarkRead) { info in
             guard let id = info["chatID"] as? String else { return }
-            app.unread.markRead(chatID: id)
-            app.mentions.markRead(chatID: id)
+            // The core verifies the banner's account (switching when
+            // foreign); a refused switch drops instead of marking the
+            // wrong account's store.
+            if !app.markReadFromNotification(
+                chatID: id, accountID: info["accountID"] as? String)
+            {
+                Notifier.shared.postSystem(
+                    title: "OstMac: mark as read failed",
+                    body: "Couldn't switch to the message's account.")
+            }
         }
         observe(.omNotifPresenceUndo) { _ in app.presenceTruth.undoLastAutoChange() }
         observe(.omNotifShowCall) { [weak self] _ in
@@ -48,6 +56,18 @@ final class NotificationRouter {
         }
         observe(.omNotifLobby) { [weak self] info in
             guard let call = self?.shell?.model.call, let id = info["participantID"] as? String else { return }
+            // Admit is call-scoped: a banner naming another account is
+            // stale — drop it loud instead of admitting into the
+            // wrong call.
+            if let acct = info["accountID"] as? String,
+               let active = self?.shell?.model.app?.accounts.activeID,
+               acct != active
+            {
+                Notifier.shared.postSystem(
+                    title: "OstMac: lobby request expired",
+                    body: "That lobby request is no longer current.")
+                return
+            }
             if info["admit"] as? Bool == true, let lobby = call.meetingVideo?.lobbyQueue {
                 Task { await lobby.admit(id: id) }
             } else {
@@ -56,6 +76,19 @@ final class NotificationRouter {
         }
         observe(.omNotifMeeting) { [weak self] info in
             guard let self, let wc = self.shell, let id = info["meetingID"] as? String else { return }
+            // A foreign banner switches first (like open/reply) and
+            // re-resolves the meeting there; a refused switch drops
+            // instead of joining the wrong account's meeting.
+            if let acct = info["accountID"] as? String, acct != app.accounts.activeID {
+                guard app.switchAccount(to: acct),
+                      app.meetings.meetings.contains(where: { $0.id == id })
+                else {
+                    Notifier.shared.postSystem(
+                        title: "OstMac: couldn't join meeting",
+                        body: "Couldn't switch to the meeting's account.")
+                    return
+                }
+            }
             let join = info["join"] as? Bool ?? false
             if join, let meeting = app.meetings.meetings.first(where: { $0.id == id }) {
                 self.bringForward(wc)
@@ -70,7 +103,7 @@ final class NotificationRouter {
         AppSettings.shared.changes.sink { [weak self] in self?.queuePolicy() }.store(in: &subs)
         syncPolicy()
         if Self.postsSystemNotifications(m.options) {
-            reminders = MeetingReminders(meetings: app.meetings)
+            reminders = MeetingReminders(meetings: app.meetings, accountID: { [weak app] in app?.accounts.activeID })
             SystemNotificationCenter.senderImage = { Self.avatarPNG($0) }
             // Quiet banner with Undo for every automatic status change;
             // withdrawn once the offer is used, dismissed or expired.
@@ -143,8 +176,12 @@ final class NotificationRouter {
 final class MeetingReminders {
     private var sub: AnyCancellable?
     private var scheduled: Set<String> = []
+    /// Owning account at schedule time (nil = active); the banner
+    /// carries it so Join verifies before acting.
+    private let accountID: () -> String?
 
-    init(meetings: MeetingsViewModel) {
+    init(meetings: MeetingsViewModel, accountID: @escaping () -> String? = { nil }) {
+        self.accountID = accountID
         sub = meetings.$meetings.sink { [weak self] list in self?.sync(list, now: Date()) }
     }
 
@@ -167,7 +204,8 @@ final class MeetingReminders {
         let stale = scheduled.subtracting(plan.keys)
         if !stale.isEmpty { center.removePendingNotificationRequests(withIdentifiers: Array(stale)) }
         for (id, entry) in plan {
-            let content = MeetingNotifyInfo.makeContent(subject: entry.0.subject, meetingID: entry.0.id)
+            let content = MeetingNotifyInfo.makeContent(
+                subject: entry.0.subject, meetingID: entry.0.id, accountID: accountID())
             let trigger = UNTimeIntervalNotificationTrigger(timeInterval: entry.1.timeIntervalSince(now), repeats: false)
             center.add(UNNotificationRequest(identifier: id, content: content, trigger: trigger))
         }

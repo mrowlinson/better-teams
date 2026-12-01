@@ -144,14 +144,20 @@ public enum MeetingLobbyInfo {
         "\(p.displayName) is waiting in the lobby"
     }
 
-    public static func makeContent(_ p: CallLobbyParticipant) -> UNMutableNotificationContent {
+    public static func makeContent(_ p: CallLobbyParticipant, accountID: String? = nil) -> UNMutableNotificationContent {
         let content = UNMutableNotificationContent()
         content.title = title(for: p)
         content.sound = .default
         content.interruptionLevel = .timeSensitive
         content.categoryIdentifier = categoryID
         content.threadIdentifier = "lobby"
-        content.userInfo = [participantIDKey: p.id]
+        // The owning account (nil = active) rides the same key message
+        // banners use, so Admit verifies before acting.
+        var info: [AnyHashable: Any] = [participantIDKey: p.id]
+        if let accountID, !accountID.isEmpty {
+            info[OmReplyInfo.accountIDKey] = accountID
+        }
+        content.userInfo = info
         return content
     }
 }

@@ -24,7 +24,7 @@ struct ConversationDetail: View {
             let selected = ChatTabLayout(kind: ChatKind.of(chatID: ref, isGroup: isGroup), tabs: pinned)
                 .resolve(builtin: model.nav.tab(for: ref), pinned: model.nav.detailAppTab[ref])
             VStack(spacing: 0) {
-                RosterBound(chatID: ref, roster: model.app?.chatRoster) { count in
+                RosterBound(chatID: ref, roster: model.graph.roster) { count in
                     ManagedConversationHeader(
                         chatID: ref,
                         name: name, isGroup: isGroup,

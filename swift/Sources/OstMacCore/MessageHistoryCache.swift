@@ -176,9 +176,14 @@ public final class MessageHistoryCache: @unchecked Sendable {
 
     public static func removeFiles(in dir: URL, fileManager: FileManager = .default) {
         guard let urls = try? fileManager.contentsOfDirectory(
-            at: dir, includingPropertiesForKeys: nil, options: .skipsHiddenFiles)
+            at: dir, includingPropertiesForKeys: [.isRegularFileKey],
+            options: .skipsHiddenFiles)
         else { return }
         for url in urls where url.pathExtension == "json" {
+            // Regular files only: a sibling account directory whose name
+            // ends in `.json` (or a symlink) is never removed.
+            guard (try? url.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true
+            else { continue }
             try? fileManager.removeItem(at: url)
         }
     }

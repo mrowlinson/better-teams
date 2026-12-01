@@ -92,7 +92,7 @@ struct InfoPane: View {
                 VStack(spacing: 8) {
                     Avatar(name: name, isGroup: isGroup, diameter: 56)
                     Text(name).font(.title3.weight(.semibold)).multilineTextAlignment(.center)
-                    RosterBound(chatID: ref, roster: model?.app?.chatRoster) { count in
+                    RosterBound(chatID: ref, roster: model?.graph.roster) { count in
                         let sub = ConversationDetail.subtitle(isGroup: isGroup, messages: messages, rosterCount: count)
                         if !sub.isEmpty { Text(sub).foregroundStyle(.secondary) }
                     }
@@ -128,8 +128,8 @@ struct InfoPane: View {
                                                           set: { $0 ? chats.pin(ref) : chats.unpin(ref) }))
             }
             Section("People in This Conversation") {
-                if let app = model?.app {
-                    RosterPeople(chatID: ref, roster: app.chatRoster, presence: app.presence, isGroup: isGroup) {
+                if let model, let app = model.app {
+                    RosterPeople(chatID: ref, roster: model.graph.roster, presence: app.presence, isGroup: isGroup) {
                         senderPeople(isGroup: isGroup, messages: messages)
                     }
                 } else {

@@ -660,6 +660,54 @@ public final class CallStore: ObservableObject {
         acceptLive()
     }
 
+    /// Notification-action binding (a9): an Accept/Decline acts only
+    /// on the live slot it names. Stale banners (the slot moved on
+    /// to another call or went idle) are rejected — never acted on.
+    /// Pure, so notification routing stays unit-testable.
+    public static func bindingMatches(
+        call: CallInfo?, phase: CallPhase, expectedID: String
+    ) -> Bool {
+        guard !expectedID.isEmpty else { return false }
+        guard phase == .inviting || phase == .active else { return false }
+        return call?.id == expectedID
+    }
+
+    /// Accept only the named live call. False (with `error` set) when
+    /// the banner is stale.
+    @discardableResult
+    public func acceptCall(expectedID: String) -> Bool {
+        guard Self.bindingMatches(call: call, phase: phase, expectedID: expectedID) else {
+            error = "call action ignored: banner is stale"
+            return false
+        }
+        accept()
+        return true
+    }
+
+    /// Accept-with-video only for the named live call. False (with
+    /// `error` set) when the banner is stale.
+    @discardableResult
+    public func acceptCallVideo(expectedID: String) -> Bool {
+        guard Self.bindingMatches(call: call, phase: phase, expectedID: expectedID) else {
+            error = "call action ignored: banner is stale"
+            return false
+        }
+        acceptLiveVideo()
+        return true
+    }
+
+    /// Decline/end only the named live call. False (with `error` set)
+    /// when the banner is stale.
+    @discardableResult
+    public func declineCall(expectedID: String) -> Bool {
+        guard Self.bindingMatches(call: call, phase: phase, expectedID: expectedID) else {
+            error = "call action ignored: banner is stale"
+            return false
+        }
+        end()
+        return true
+    }
+
     public func acceptLive() {
         run("accept-live") { try RustCore.callAcceptLive() }
     }
