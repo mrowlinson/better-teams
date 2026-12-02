@@ -472,11 +472,13 @@ public enum DeviceAuth {
             )
         }
         let okStatus = (200 ... 299).contains(resp!.status)
-        // Strict success: HTTP success AND a nonblank token. A blank (or
-        // whitespace-only) token is absence, never a credential (it must
-        // not reach signed_in).
+        // Strict success: HTTP success AND a nonblank token. A blank
+        // (or whitespace-only) token is absence, never a credential (it
+        // must not reach signed_in). Canonical blank rule shared with
+        // the status/refresh gates (msg-p2a row 2/4).
         if okStatus, let tok = obj["access_token"] as? String,
-           !tok.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+           !CredentialText.isBlank(tok)
+        {
             // Commit-time validation: a logout/drop (or a newer login for
             // the same profile) during the await supersedes this copy, so
             // it must not persist anything.
@@ -555,7 +557,9 @@ public enum DeviceAuth {
         slots.accessToken = StoredTokenValue(
             token: accessToken, now: at, expiresIn: u64(body["expires_in"])
         )
-        if let rt = body["refresh_token"] as? String, !rt.isEmpty {
+        if let rt = body["refresh_token"] as? String,
+           !CredentialText.isBlank(rt)
+        {
             slots.refreshToken = rt
         }
         // Compare-and-commit under the logout owner: the session is

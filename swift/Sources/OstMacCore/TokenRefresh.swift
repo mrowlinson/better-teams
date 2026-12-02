@@ -110,19 +110,32 @@ public enum TokenRefresh {
     ) async throws -> Bool {
         let name = TomlConfig.normalize(profile)
         var slots = store.load(profile: name)
-        guard let rt = slots.refreshToken, !rt.isEmpty else { return false }
+        guard let rt = slots.refreshToken, !CredentialText.isBlank(rt) else {
+            return false
+        }
 
-        // 1. AAD grant (rotation persisted). Failure is loud.
+        // 1. AAD grant (rotation persisted PROMPTLY, before the fan-out).
+        // Failure is loud. A crash between the AAD grant and the derived
+        // calls must not lose the server-rotated RT: the consumed one
+        // may already be invalid, so the rotation commits (generation-
+        // checked) before any further network happens.
         let aad = try await grant(
             audience: AuthEndpoints.scopeAAD, refreshToken: rt, fetcher: fetcher
         )
         slots.accessToken = StoredTokenValue(
             token: aad.accessToken, now: now(), expiresIn: aad.expiresIn
         )
-        if let rotated = aad.refreshToken {
+        var liveRT = rt
+        if let rotated = aad.refreshToken, !CredentialText.isBlank(rotated) {
             slots.refreshToken = rotated
+            liveRT = rotated
         }
-        let liveRT = slots.refreshToken ?? ""
+        try await persistChecked(
+            store: store, profile: name, slots: slots, baselineRT: rt
+        )
+        // The rotation above is committed: the chain baseline for the
+        // final commit is what the store holds now.
+        let savedRT = slots.refreshToken
 
         // 2. Skype exchange via authsvc (best-effort).
         if let skype = try? await exchangeSkype(
@@ -137,7 +150,9 @@ public enum TokenRefresh {
         }
 
         // 3. Derived fan-out (each best-effort, never fails the refresh).
-        if !liveRT.isEmpty {
+        // Derived rotations are adopted, not ignored: the newest RT the
+        // server issued chains every later grant and the final commit.
+        if !CredentialText.isBlank(liveRT) {
             if let g = try? await grant(
                 audience: AuthEndpoints.scopeGraph, refreshToken: liveRT,
                 fetcher: fetcher
@@ -145,6 +160,12 @@ public enum TokenRefresh {
                 slots.graphToken = StoredTokenValue(
                     token: g.accessToken, now: now(), expiresIn: g.expiresIn
                 )
+                if let rotated = g.refreshToken,
+                   !CredentialText.isBlank(rotated)
+                {
+                    slots.refreshToken = rotated
+                    liveRT = rotated
+                }
             }
             if let ic3 = try? await grant(
                 audience: AuthEndpoints.scopeIC3, refreshToken: liveRT,
@@ -153,6 +174,12 @@ public enum TokenRefresh {
                 slots.ic3Token = StoredTokenValue(
                     token: ic3.accessToken, now: now(), expiresIn: ic3.expiresIn
                 )
+                if let rotated = ic3.refreshToken,
+                   !CredentialText.isBlank(rotated)
+                {
+                    slots.refreshToken = rotated
+                    liveRT = rotated
+                }
             }
             if let rec = try? await grant(
                 audience: AuthEndpoints.scopeRecorder, refreshToken: liveRT,
@@ -161,28 +188,46 @@ public enum TokenRefresh {
                 slots.recorderToken = StoredTokenValue(
                     token: rec.accessToken, now: now(), expiresIn: rec.expiresIn
                 )
+                if let rotated = rec.refreshToken,
+                   !CredentialText.isBlank(rotated)
+                {
+                    slots.refreshToken = rotated
+                    liveRT = rotated
+                }
             }
         }
 
-        // 4. Compare-and-commit on the credential generation (P2-B04): the
-        // refresh token we consumed must still be the stored one. A logout
-        // cleared it, or a newer login/refresh rotated it — saving this stale
-        // transaction would resurrect the logout or clobber the newer login.
-        // A superseded refresh never writes, never clears, and never reports
-        // success.
-        let current = store.load(profile: name)
-        guard current.refreshToken == rt else {
+        // 4. Compare-and-commit on the credential generation (P2-B04):
+        // the chain we extended must still be the stored one. A logout
+        // cleared it, or a newer login/refresh rotated past our prompt
+        // save — saving this stale transaction would resurrect the
+        // logout or clobber the newer login. A superseded refresh never
+        // writes, never clears, and never reports success. Write-through
+        // is part of success (STAY-36 ride the TOML).
+        try await persistChecked(
+            store: store, profile: name, slots: slots, baselineRT: savedRT
+        )
+        return true
+    }
+
+    /// Generation-checked write: the stored refresh token must still be
+    /// the one this transaction consumed. Throws `.superseded` (logout
+    /// or a newer login/refresh won the race) or `.persist`.
+    private static func persistChecked(
+        store: any TokenStore, profile: String, slots: TokenSlots,
+        baselineRT: String?
+    ) async throws {
+        let current = store.load(profile: profile)
+        guard current.refreshToken == baselineRT else {
             throw TokenRefreshError.superseded(
                 "refresh superseded by logout or newer login"
             )
         }
-        // Write-through is part of success (STAY-36 ride the TOML).
         do {
-            try store.save(slots, profile: name)
+            try store.save(slots, profile: profile)
         } catch {
             throw TokenRefreshError.persist(String(describing: error))
         }
-        return true
     }
 
     /// Login-path backfill rule (matches `oauth::login` lines 210-221):
@@ -218,16 +263,15 @@ public enum TokenRefresh {
         guard let url = URL(string: AuthEndpoints.tokenURL) else {
             throw TokenRefreshError.network("bad token URL")
         }
-        var comps = URLComponents()
-        comps.queryItems = [
-            URLQueryItem(name: "grant_type", value: "refresh_token"),
-            URLQueryItem(name: "client_id", value: AuthEndpoints.clientID),
-            URLQueryItem(name: "refresh_token", value: refreshToken),
-            URLQueryItem(
-                name: "scope", value: AuthEndpoints.grantScope(audience)
-            ),
-        ]
-        let body = Data((comps.percentEncodedQuery ?? "").utf8)
+        // Strict form encoding (DeviceAuth.formEncode): URL query
+        // builders are NOT form encoders — a literal `+` in a token must
+        // survive as `%2B`, never decode server-side as a space.
+        let body = DeviceAuth.formEncode([
+            ("grant_type", "refresh_token"),
+            ("client_id", AuthEndpoints.clientID),
+            ("refresh_token", refreshToken),
+            ("scope", AuthEndpoints.grantScope(audience)),
+        ])
         let resp: TokenHTTPResponse
         do {
             resp = try await fetcher.post(
@@ -339,6 +383,12 @@ public enum TokenRefresh {
 /// flow (RT-rotation race guard: the second caller joins the first task
 /// instead of firing a second grant with a stale RT).
 public actor RefreshSingleflight {
+    /// Process-wide coordinator: every credential writer that does not
+    /// carry its own instance funnels through here, so two stacks
+    /// (sync `ensureFresh`, `TeamsAuthClient.build`, UI-triggered
+    /// refreshes) never fire competing grants with the same RT.
+    public static let shared = RefreshSingleflight()
+
     private var inflight: [String: Task<Bool, Error>] = [:]
 
     public init() {}

@@ -1,5 +1,5 @@
-// SendReconcile.swift — §106 (SENDFIX): one logical send = one server
-// message, and the optimistic bubble always settles.
+// SendReconcile.swift — §106 (SENDFIX): one logical send settles its
+// optimistic bubble exactly once, and a retry never blindly re-posts.
 //
 // Every own send carries a client message id (`clientmessageid`, the
 // idempotency key). The bubble starts as `pending-<cmid>` ("Sending…")
@@ -7,11 +7,14 @@
 //   1. the POST answer (2xx + server id)            → bubble takes the id
 //   2. the echo (live push or poll) carrying the cmid → bubble := server row
 //   3. a failed/timed-out POST → VERIFY: newest page searched by cmid;
-//      found → sent; not found → Failed (Retry).
-// Retry re-verifies first, then re-posts with the SAME cmid, so a post
-// whose answer was lost is never posted twice. A 2xx without a named id
-// verifies once; still unnamed → `sent-<cmid>` (settled, reconciled by
-// the next page/echo).
+//      found → sent; not found in the window → Failed (Retry);
+//      unreadable page → Unknown (Retry, never failed).
+// A newest-page miss is not proof of nondelivery (a busy chat can move
+// past the row), so Retry re-verifies first, then re-posts with the SAME
+// cmid. Whether the server dedupes by that key is a backend guarantee,
+// not something this layer can prove — the client side only promises no
+// blind second post. A 2xx without a named id verifies once; still
+// unnamed → `sent-<cmid>` (settled, reconciled by the next page/echo).
 import Foundation
 
 /// Sticker payload for one logical send (lane stickers): a local PNG
@@ -136,7 +139,15 @@ public struct SendTransport: Sendable {
         },
         find: { chat, cmid in
             let r = try RustCore.findClientMessage(chatID: chat, clientMessageID: cmid)
-            return r.found ? r.message : nil
+            guard r.found else { return nil }
+            // found:true with no message is malformed, not a miss — a
+            // silent nil here would read as verified absence and fail a
+            // send that may have landed. Throw so the caller reports
+            // unknown instead.
+            guard let row = r.message else {
+                throw CoreCallError.unknown("verify found no message", clientMessageID: cmid)
+            }
+            return row
         })
 
     /// Diagnostics shim (`--send-timeout-shim`): the first post really
@@ -202,10 +213,16 @@ public enum SendPipeline {
         _ r: OutgoingSend, transport: SendTransport
     ) -> VerifyRead {
         do {
-            if let row = try transport.find(r.chatID, r.clientMessageID) {
-                return .found(row)
+            guard let row = try transport.find(r.chatID, r.clientMessageID) else {
+                return .notFoundInWindow
             }
-            return .notFoundInWindow
+            // Response invariant: the read-back row must carry the
+            // logical key that was looked up. A foreign row (wrong key)
+            // settles nothing — report unknown, never failed, never sent.
+            guard row.clientMessageID == r.clientMessageID else {
+                return .unknown("verify key mismatch")
+            }
+            return .found(row)
         } catch {
             return .unknown(String(describing: error))
         }
@@ -228,7 +245,8 @@ public enum SendPipeline {
             }
         }
         do {
-            if let id = try transport.post(r) {
+            // Response invariant: an empty answer id names nothing.
+            if let id = try transport.post(r), !id.isEmpty {
                 return .sent(serverID: id, row: nil, via: .post)
             }
             // 2xx without a named id: read it back once (best effort).
@@ -311,7 +329,9 @@ public extension SendPipeline {
     /// the SAME logical send). Blocking: call off-main.
     /// `clientMessageID`: pass the receipt's key back on retry — a fresh
     /// key per call would defeat the server idempotency key and post a
-    /// second copy. Nil mints one (first attempt).
+    /// second copy. Nil mints one (first attempt). A passed-back key is
+    /// a retry, so it verifies first on that same key (never a blind
+    /// re-post of a send whose answer was lost).
     @discardableResult
     static func postVerified(
         chatID: String, text: String, clientMessageID: String? = nil,
@@ -320,7 +340,7 @@ public extension SendPipeline {
         let r = OutgoingSend(
             chatID: chatID, text: text,
             clientMessageID: clientMessageID ?? SendReconcile.newClientMessageID())
-        switch run(r, transport: transport) {
+        switch run(r, transport: transport, verifyFirst: clientMessageID != nil) {
         case .sent(let id, _, _):
             return PostReceipt(serverID: id, clientMessageID: r.clientMessageID)
         case .failed(let err):

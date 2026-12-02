@@ -295,15 +295,18 @@ public enum CoreReads {
         let accessBad = slots.accessToken.map { $0.isExpired(now: now) } ?? true
         let graphBad = slots.graphToken.map { $0.isExpired(now: now) } ?? true
         if accessBad || graphBad {
-            guard let rt = slots.refreshToken, !rt.isEmpty else {
+            guard let rt = slots.refreshToken, !CredentialText.isBlank(rt) else {
                 throw CoreCallError.failed(
                     "\(code): Token expired and no refresh token. Run 'teams-cli login'."
                 )
             }
             let ok: Bool
             do {
+                // Shared singleflight: overlapping reads for this profile
+                // join one grant instead of racing rotations (msg-p2a
+                // row 2 — `ensureFresh` no longer bypasses coordination).
                 ok = try SyncBridge.run {
-                    try await TokenRefresh.refresh(
+                    try await RefreshSingleflight.shared.refresh(
                         profile: name, store: ctx.store,
                         fetcher: ctx.refresher, now: ctx.now
                     )

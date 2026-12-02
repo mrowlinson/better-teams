@@ -238,4 +238,55 @@ final class PopOutTests: XCTestCase {
         XCTAssertEqual(main.messages.count, 1)
         XCTAssertEqual(popped.messages.count, 1)
     }
+
+    func testNewStoreInheritsAccountBinding() {
+        let pops = PopOutStore()
+        let main = ConversationStore()
+        main.accountID = "acct-A"
+        main.adoptIdentity(displayName: "Owner")
+        pops.bind(main: main)
+        let s = pops.store(for: "a")
+        XCTAssertEqual(s.accountID, "acct-A", "pop-out must send on the window's account")
+        XCTAssertEqual(s.ownDisplayName, "Owner")
+    }
+
+    func testMeetingResetClearsBindings() {
+        let pops = MeetingPopOutStore()
+        pops.bind(key: "cal1", threadID: "19:meeting_aaa@thread.v2")
+        XCTAssertEqual(pops.boundThread(for: "cal1"), "19:meeting_aaa@thread.v2")
+        pops.resetForAccount(accountID: "acct-B")
+        XCTAssertNil(pops.boundThread(for: "cal1"), "reset must drop verified bindings")
+    }
+
+    func testMeetingFanOutReportsOnlyAcceptance() {
+        let box = MemoryMeetingBox()
+        let pops = MeetingPopOutStore(makeChat: {
+            MeetingChatStore(
+                load: { box.snapshots[$0] ?? [] },
+                save: { box.snapshots[$0] = $1 },
+                delete: { box.snapshots.removeValue(forKey: $0) })
+        })
+        let threadA = "19:meeting_aaa@thread.v2"
+        let threadB = "19:meeting_bbb@thread.v2"
+        XCTAssertTrue(pops.pop(key: threadB))
+        // The threadB window is already claimed by threadA: an event
+        // for threadB is ignored, so it must not count as consumed.
+        pops.chatStore(for: threadB).showDemo(threadID: threadA, chatName: "A", messages: [])
+        let miss = RealtimeMessage(
+            chatID: threadB, msgId: "m1", sender: "X",
+            text: "hi", time: "", isEdit: false)
+        XCTAssertFalse(pops.ingest(realtime: miss))
+        // An event the claimed store actually takes counts.
+        let hit = RealtimeMessage(
+            chatID: threadA, msgId: "m2", sender: "Y",
+            text: "yo", time: "", isEdit: false)
+        XCTAssertTrue(pops.pop(key: threadA))
+        pops.chatStore(for: threadA).showDemo(threadID: threadA, chatName: "A", messages: [])
+        XCTAssertTrue(pops.ingest(realtime: hit))
+    }
+}
+
+/// In-memory persistence box for meeting pop-out tests (no disk).
+private final class MemoryMeetingBox: @unchecked Sendable {
+    var snapshots: [String: [ChatMessage]] = [:]
 }

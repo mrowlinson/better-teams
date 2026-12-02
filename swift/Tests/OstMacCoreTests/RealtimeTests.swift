@@ -107,4 +107,71 @@ final class RealtimeTests: XCTestCase {
         XCTAssertEqual(feed.currentState, .stopped)
         XCTAssertEqual(stops.value, 1)
     }
+
+    func msg(_ chat: String, _ id: String, text: String = "hi") -> RealtimeMessage {
+        RealtimeMessage(chatID: chat, msgId: id, sender: "S", text: text,
+                        time: "t", isEdit: false)
+    }
+
+    /// Message ids are thread-scoped: the same id in two chats is two
+    /// different rows — both must be delivered.
+    func testDedupeScopesByChat() throws {
+        let p = RealtimePoll(ok: true, messages: [msg("chat-a", "1"), msg("chat-b", "1")],
+                             resync: false, skipped: 0)
+        let feed = RealtimeFeed(poll: { p })
+        feed.pollInterval = 60
+        let got = LockedBox<[String]>([])
+        feed.subscribe { m in got.mutate { $0.append(m.chatID + ":" + m.msgId) } }
+        let r = try feed.pollOnce()
+        XCTAssertEqual(r.messages, 2)
+        XCTAssertEqual(got.value, ["chat-a:1", "chat-b:1"])
+    }
+
+    /// A repeat delivery with new content is an update, not a
+    /// redelivery: dropping it loses edits and fresh reaction counts.
+    func testRepeatUpdateRedelivers() throws {
+        var text = "v1"
+        let feed = RealtimeFeed(poll: {
+            RealtimePoll(ok: true, messages: [self.msg("c", "1", text: text)],
+                         resync: false, skipped: 0)
+        })
+        feed.pollInterval = 60
+        let got = LockedBox<[String]>([])
+        feed.subscribe { m in got.mutate { $0.append(m.text) } }
+        XCTAssertEqual(try feed.pollOnce().messages, 1)
+        XCTAssertEqual(try feed.pollOnce().messages, 0, "identical repeat stays dropped")
+        text = "v2"
+        XCTAssertEqual(try feed.pollOnce().messages, 1, "updated repeat must deliver")
+        XCTAssertEqual(got.value, ["v1", "v2"])
+    }
+
+    /// Every subscription kind is cancellable — a cancelled resync
+    /// handler never fires.
+    func testUnsubscribeCancelsResyncHandler() throws {
+        let p = try pollFixture() // resync:true
+        let feed = RealtimeFeed(poll: { p })
+        feed.pollInterval = 60
+        let n = LockedBox(0)
+        let t = feed.onResync { n.mutate { $0 += 1 } }
+        feed.unsubscribe(t)
+        _ = try feed.pollOnce()
+        XCTAssertEqual(n.value, 0)
+    }
+
+    /// A retry scheduled before a stop must not start the core after
+    /// it: the generation is checked before the start call.
+    func testStoppedRetryDoesNotRestartCore() async throws {
+        let empty = RealtimePoll(ok: true, messages: [], resync: false, skipped: 0)
+        let starts = LockedBox(0)
+        let feed = RealtimeFeed(
+            poll: { empty },
+            start: { starts.mutate { $0 += 1 }; return -2 }, // always retry
+            stop: { 0 })
+        feed.pollInterval = 60
+        feed.start()
+        XCTAssertEqual(starts.value, 1)
+        feed.stop()
+        try await Task.sleep(nanoseconds: 1_600_000_000) // past the 1s backoff retry
+        XCTAssertEqual(starts.value, 1, "stale retry must not start the core")
+    }
 }

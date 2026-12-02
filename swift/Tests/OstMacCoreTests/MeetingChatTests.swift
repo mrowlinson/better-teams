@@ -280,6 +280,35 @@ final class MeetingChatTests: XCTestCase {
         XCTAssertEqual(store.messages.map(\.id), ["m1"])
     }
 
+    func testPeerEchoNeverPromotesToOwn() {
+        let (_, store) = memory()
+        let peer = ChatMessage(id: "p1", sender: "Doe, Jane", timestamp: "",
+                               content: "hi", clientMessageID: "k9")
+        store.showDemo(threadID: meetA, chatName: "Standup", messages: [peer])
+        // A peer echo carrying the peer row's key upserts normally —
+        // the row must not be promoted to our own send.
+        store.ingestIfMeeting(realtime: RealtimeMessage(
+            chatID: meetA, msgId: "S9", sender: "Doe, Jane",
+            text: "hi", time: "", isEdit: false, clientMessageID: "k9"))
+        XCTAssertEqual(store.messages.count, 2)
+        XCTAssertFalse(store.messages.contains(where: { $0.isOwn }))
+        XCTAssertEqual(store.messages[0].id, "p1")
+    }
+
+    func testOwnEchoSettlesOwnRow() {
+        let (_, store) = memory()
+        let local = ChatMessage(id: "pending-k7", sender: "Me", timestamp: "",
+                                content: "mine", isOwn: true, clientMessageID: "k7")
+        store.showDemo(threadID: meetA, chatName: "Standup", messages: [local])
+        // Either side's own claim settles (local rows read "Me" until
+        // identity resolves, so the local claim alone suffices).
+        store.ingestIfMeeting(realtime: RealtimeMessage(
+            chatID: meetA, msgId: "S7", sender: "Doe, Jane",
+            text: "mine", time: "", isEdit: false, clientMessageID: "k7"))
+        XCTAssertEqual(store.messages.map(\.id), ["S7"])
+        XCTAssertTrue(store.messages[0].isOwn)
+    }
+
     func testIngestPersistsAndEditsInPlace() {
         let (box, store) = memory()
         store.showDemo(threadID: meetA, chatName: "Standup", messages: [])

@@ -71,6 +71,9 @@ enum TomlConfig {
     struct Slot {
         var hasToken = false
         var expiresAt: UInt64?
+        /// The `token` key was provided but decoded blank
+        /// (empty/whitespace-only): absence, never a credential.
+        var tokenBlank = false
     }
 
     struct Snapshot {
@@ -113,6 +116,28 @@ enum TomlConfig {
         return "config-\(sanitize(name)).toml"
     }
 
+    /// Canonical identity for the Rust-shared token namespace (file +
+    /// lock + keychain + fingerprint keys). The FILE is the identity:
+    /// distinct profiles can alias to one file (Rust `sanitize_profile`
+    /// is many-to-one and folds every case of `default`), so every
+    /// Swift-side key for that namespace derives from the same file
+    /// stem. Never invent a second mapping here: the filename must stay
+    /// byte-identical to Rust `config_path_for` (STAY-36 interop), and
+    /// the aliasing it forces cannot be unmerged on this side.
+    static func fileKey(profile: String) -> String {
+        fileName(profile: profile)
+    }
+
+    /// Keychain account for one profile (Swift-side choke point; values
+    /// unchanged: `profile:default` or `profile:<sanitized>`).
+    static func keychainAccount(profile: String) -> String {
+        let name = normalize(profile)
+        if name.compare(defaultProfile, options: .caseInsensitive) == .orderedSame {
+            return "profile:default"
+        }
+        return "profile:\(sanitize(name))"
+    }
+
     /// `~/Library/Application Support/com.teams-cli.teams-cli`
     /// (matches `directories::ProjectDirs("com","teams-cli","teams-cli")`).
     static func defaultDir() throws -> URL {
@@ -143,15 +168,19 @@ enum TomlConfig {
         } else {
             return errJSON(code: "config_load", detail: "failed to load config file")
         }
+        // Blank (empty/whitespace-only) credentials are absence: they
+        // never report present, so `signed_in` can never rest on them.
         let slot: (String) -> [String: Bool] = { name in
             let s = snap.slots[name] ?? Slot()
-            return ["present": s.hasToken, "expired": s.hasToken && expired(s.expiresAt, now: now)]
+            let present = s.hasToken && !s.tokenBlank
+            return ["present": present, "expired": present && expired(s.expiresAt, now: now)]
         }
+        let aad = snap.slots["access_token"] ?? Slot()
+        let aadPresent = aad.hasToken && !aad.tokenBlank
         // `expired` is false when absent (matches the Rust slot closure).
         let obj: [String: Any] = [
             "ok": true,
-            "signed_in": (snap.slots["access_token"]?.hasToken ?? false)
-                && !expired(snap.slots["access_token"]?.expiresAt, now: now),
+            "signed_in": aadPresent && !expired(aad.expiresAt, now: now),
             "tokens": [
                 "aad": slot("access_token"),
                 "refresh_present": snap.refreshPresent,
@@ -177,7 +206,9 @@ enum TomlConfig {
     // MARK: - TOML subset parser
 
     enum Value {
-        case string
+        /// Decoded string content (basic/literal already validated).
+        /// Carried so presence gates can reject blank credentials.
+        case string(String)
         case int(UInt64)
         case other
     }
@@ -264,11 +295,13 @@ enum TomlConfig {
         if parents.isEmpty {
             switch key {
             case "refresh_token":
-                guard case .string = val else { throw Syntax(msg: "refresh_token type") }
-                snap.refreshPresent = true
+                guard case let .string(s) = val else { throw Syntax(msg: "refresh_token type") }
+                // Blank is absence: it must not report present (and a
+                // whitespace-only RT must never reach a grant either).
+                snap.refreshPresent = !CredentialText.isBlank(s)
             case "region_gtms":
-                guard case .string = val else { throw Syntax(msg: "region_gtms type") }
-                snap.regionPresent = true
+                guard case let .string(s) = val else { throw Syntax(msg: "region_gtms type") }
+                snap.regionPresent = !CredentialText.isBlank(s)
             case "tenant_id":
                 guard case .string = val else { throw Syntax(msg: "tenant_id type") }
             default:
@@ -280,8 +313,9 @@ enum TomlConfig {
         var slot = snap.slots[parents[0]] ?? Slot()
         switch key {
         case "token":
-            guard case .string = val else { throw Syntax(msg: "token type") }
+            guard case let .string(s) = val else { throw Syntax(msg: "token type") }
             slot.hasToken = true
+            slot.tokenBlank = CredentialText.isBlank(s)
         case "expires_at":
             guard case let .int(n) = val else { throw Syntax(msg: "expires_at type") }
             slot.expiresAt = n
@@ -348,16 +382,34 @@ enum TomlConfig {
         return true
     }
 
-    /// Bare, quoted, or dotted key → path segments.
+    /// Bare, quoted, or dotted key → path segments. Quoted segments
+    /// keep their exact content (escapes already validated): TOML-legal
+    /// keys with spaces or punctuation parse to the same segment the
+    /// writer/status path compares, instead of rejecting the whole
+    /// document. They can never match a known credential key unless
+    /// the joined text is exactly that key, so the fail-safe direction
+    /// (unknown → ignored) is preserved.
     static func parseKey(_ raw: String) throws -> [String] {
         var segments: [String] = []
         var current = ""
+        // True once a quoted part contributed to the open segment; such
+        // segments skip bare-charset validation (quotes are the escape
+        // hatch for characters bare keys cannot carry).
+        var segQuoted = false
         var i = raw.startIndex
         func flush() throws {
-            let c = current.trimmingCharacters(in: .whitespaces)
-            guard validBare(c, dotted: false) else { throw Syntax(msg: "bad key") }
-            segments.append(c)
+            if segQuoted {
+                guard !current.isEmpty, !containsBareControl(current) else {
+                    throw Syntax(msg: "bad key")
+                }
+                segments.append(current)
+            } else {
+                let c = current.trimmingCharacters(in: .whitespaces)
+                guard validBare(c, dotted: false) else { throw Syntax(msg: "bad key") }
+                segments.append(c)
+            }
             current = ""
+            segQuoted = false
         }
         while i != raw.endIndex {
             let ch = raw[i]
@@ -389,6 +441,7 @@ enum TomlConfig {
                 guard closed else { throw Syntax(msg: "unterminated key") }
                 if quote == "\"", !validEscapes(val) { throw Syntax(msg: "bad escape") }
                 current += val
+                segQuoted = true
                 i = j
                 continue
             } else {
@@ -409,7 +462,9 @@ enum TomlConfig {
             guard ok, rest.trimmingCharacters(in: .whitespaces).isEmpty else {
                 throw Syntax(msg: "bad string")
             }
-            return .string
+            // Validated above: decode failure here is impossible, so the
+            // fail-safe fallback (blank) can never mask a real credential.
+            return .string(TokenTOML.decodeString(raw) ?? "")
         }
         if raw.hasPrefix("'") {
             guard let end = raw.dropFirst().firstIndex(of: "'") else {
@@ -420,7 +475,7 @@ enum TomlConfig {
             guard !containsBareControl(String(raw[raw.index(after: raw.startIndex) ..< end])) else {
                 throw Syntax(msg: "control in string")
             }
-            return .string
+            return .string(TokenTOML.decodeString(raw) ?? "")
         }
         if raw.hasPrefix("[") || raw.hasPrefix("{") {
             // Arrays/inline tables only occur on ignored (unknown) keys in
@@ -500,32 +555,48 @@ enum TomlConfig {
         return true
     }
 
+    /// Composite-shape check for ignored (unknown-key) values. Delimiters
+    /// must pair (`]` closes `[`, `}` closes `{`) and nothing may follow
+    /// the outermost close on the line — the same accept/reject the
+    /// `toml` crate applies, so junk can neither smuggle a value in nor
+    /// wedge a file the writer side accepts.
     static func balanced(_ raw: String) -> Bool {
-        var depth = 0
+        var stack: [Character] = []
         var basic = false
         var literal = false
         var escaped = false
-        for ch in raw {
+        var i = raw.startIndex
+        while i != raw.endIndex {
+            let ch = raw[i]
             if basic {
                 if escaped { escaped = false } else if ch == "\\" { escaped = true } else if ch == "\"" {
                     basic = false
                 }
+                i = raw.index(after: i)
                 continue
             }
             if literal {
                 if ch == "'" { literal = false }
+                i = raw.index(after: i)
                 continue
             }
             switch ch {
             case "\"": basic = true
             case "'": literal = true
-            case "[", "{": depth += 1
+            case "[", "{":
+                stack.append(ch)
             case "]", "}":
-                depth -= 1
-                if depth == 0 { return true }
-                if depth < 0 { return false }
+                guard let open = stack.popLast(),
+                      (open == "[" && ch == "]") || (open == "{" && ch == "}")
+                else { return false }
+                if stack.isEmpty {
+                    // One value per line: trailing junk after the close
+                    // is a syntax error, not a wider value.
+                    return raw.index(after: i) == raw.endIndex
+                }
             default: break
             }
+            i = raw.index(after: i)
         }
         return false
     }

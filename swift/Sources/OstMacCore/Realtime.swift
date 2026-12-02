@@ -1,7 +1,8 @@
 // Realtime.swift — live Trouter event feed for the conversation view.
 //
-// RealtimeFeed polls the typed poll endpoint, dedupes by message id,
-// reconnects with backoff, and dispatches to subscribers:
+// RealtimeFeed polls the typed poll endpoint, dedupes by (chat, message)
+// identity + revision fingerprint, reconnects with backoff, and
+// dispatches to subscribers:
 //
 //   let feed = RealtimeFeed()
 //   feed.subscribe { msg in view.apply(msg) }   // typed message/edit
@@ -125,6 +126,32 @@ public struct RealtimeMessage: Decodable, Sendable, Identifiable {
     /// Nil (nothing open) never matches.
     public func isFor(chatID id: String?) -> Bool {
         id.map { $0 == chatID } ?? false
+    }
+
+    /// Revision fingerprint for feed dedupe: two deliveries of the same
+    /// event share it (dropped as redelivery); an updated repeat (new
+    /// text, counts, reaction state) does not, so it is delivered again.
+    /// Identity (chat + message id) is the dedupe key, never this.
+    public var eventFingerprint: Int {
+        var h = Hasher()
+        h.combine(chatID)
+        h.combine(msgId)
+        h.combine(sender)
+        h.combine(senderID ?? "")
+        h.combine(text)
+        h.combine(isEdit)
+        h.combine(editedID ?? "")
+        h.combine(raw ?? "")
+        h.combine(messageType ?? "")
+        h.combine(accountID ?? "")
+        h.combine(clientMessageID ?? "")
+        if let r = reactions {
+            h.combine(r.count)
+            for x in r { h.combine(x.emoji); h.combine(x.count) }
+        } else {
+            h.combine(-1)
+        }
+        return h.finalize()
     }
 
     /// Host model: edits collapse onto the edited id so
@@ -261,14 +288,23 @@ public enum RealtimeBackoff {
 public final class RealtimeFeed: @unchecked Sendable {
     public enum State: Sendable, Equatable { case stopped, live, retryWait }
 
-    /// Max seen ids kept for dedupe; oldest evicted first.
+    /// Max seen events kept for dedupe; oldest evicted first.
     public static let dedupeCap = 2048
+
+    /// Dedupe key: message ids are thread-scoped (the same id names
+    /// different rows in different chats, and repeats across sessions),
+    /// so identity is always (chat, message) — never the bare id.
+    public static func dedupeKey(chatID: String, msgId: String) -> String {
+        chatID + "\u{1F}" + msgId
+    }
 
     private let lock = NSLock()
     private var state: State = .stopped
     private var generation = 0 // invalidates timers/retries on stop
     private var timer: DispatchSourceTimer?
-    private var seen: Set<String> = []
+    /// Seen events: dedupe key → last delivered revision fingerprint.
+    /// A repeat with a new fingerprint is an update, not a redelivery.
+    private var seen: [String: Int] = [:]
     private var seenOrder: [String] = []
     private var subs: [UUID: @Sendable (RealtimeMessage) -> Void] = [:]
     private var resyncSubs: [UUID: @Sendable () -> Void] = [:]
@@ -331,8 +367,32 @@ public final class RealtimeFeed: @unchecked Sendable {
         return t
     }
 
+    /// Cancel any subscription by token: message, resync, call, typing,
+    /// roster, thread-update and read-state handlers all go. Every
+    /// subscription kind is cancellable — no uncancellable listeners.
     public func unsubscribe(_ t: UUID) {
-        lock.lock(); subs.removeValue(forKey: t); lock.unlock()
+        lock.lock()
+        subs.removeValue(forKey: t)
+        resyncSubs.removeValue(forKey: t)
+        callSubs.removeValue(forKey: t)
+        typingSubs.removeValue(forKey: t)
+        rosterSubs.removeValue(forKey: t)
+        threadSubs.removeValue(forKey: t)
+        readStateSubs.removeValue(forKey: t)
+        lock.unlock()
+    }
+
+    /// Session boundary: forget every deduped event. The feed is bound
+    /// to the account session that produced its events — call on account
+    /// switch/sign-out so the next session never inherits the previous
+    /// one's (chat, message) keys, and a re-polled backlog redelivers.
+    /// Not called on plain stop: a same-session restart must keep
+    /// suppressing its own backlog redelivery.
+    public func resetDedupe() {
+        lock.lock()
+        seen.removeAll()
+        seenOrder.removeAll()
+        lock.unlock()
     }
 
     /// Subscribe to resync signals (message_loss gap — re-fetch chats).
@@ -409,8 +469,13 @@ public final class RealtimeFeed: @unchecked Sendable {
         _ = stopFn()
     }
 
-    /// One start attempt; on failure schedules a backoff retry.
+    /// One start attempt; on failure schedules a backoff retry. The
+    /// generation is checked BEFORE the start call: a retry scheduled
+    /// before a stop must not start the core after it.
     private func attemptStart(gen: Int) {
+        lock.lock()
+        guard gen == generation else { lock.unlock(); return } // stopped meanwhile
+        lock.unlock()
         let rc = startFn()
         lock.lock()
         guard gen == generation else { lock.unlock(); return } // stopped meanwhile
@@ -435,6 +500,9 @@ public final class RealtimeFeed: @unchecked Sendable {
 
     private func scheduleTimer(gen: Int) {
         lock.lock()
+        // A stale generation must never cancel a newer timer: only the
+        // current live generation owns the timer slot.
+        guard gen == generation, state == .live else { lock.unlock(); return }
         timer?.cancel()
         let t = DispatchSource.makeTimerSource(queue: queue)
         t.schedule(deadline: .now() + pollInterval, repeating: pollInterval)
@@ -520,12 +588,21 @@ public final class RealtimeFeed: @unchecked Sendable {
         lock.lock(); pollCountValue += 1; lock.unlock()
         var fresh: [RealtimeMessage] = []
         lock.lock()
-        for m in p.messages where !seen.contains(m.msgId) {
-            seen.insert(m.msgId)
-            seenOrder.append(m.msgId)
-            if seenOrder.count > Self.dedupeCap {
-                seen.remove(seenOrder.removeFirst())
+        for m in p.messages {
+            let key = Self.dedupeKey(chatID: m.chatID, msgId: m.msgId)
+            let fp = m.eventFingerprint
+            if let prev = seen[key] {
+                // Same event redelivered: drop. Same identity with new
+                // content: an update (edited text, fresh counts) — the
+                // old drop-every-repeat rule lost those.
+                guard prev != fp else { continue }
+            } else {
+                seenOrder.append(key)
+                if seenOrder.count > Self.dedupeCap {
+                    seen.removeValue(forKey: seenOrder.removeFirst())
+                }
             }
+            seen[key] = fp
             fresh.append(m)
         }
         let msgHandlers = Array(subs.values)

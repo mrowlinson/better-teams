@@ -107,8 +107,20 @@ public final class PopOutStore: ObservableObject {
                 self.mirrorSettled(from: m, chat: chat, settled: settled)
             }
         }
+        // A discard in one window removes the peer's copy
+        // (full-lifecycle mirror): without this the peer keeps a failed
+        // bubble the user deleted elsewhere. Previous tap preserved.
+        let prevDiscarded = main.onSendDiscarded
+        main.onSendDiscarded = { [weak self] cmid in
+            prevDiscarded?(cmid)
+            Task { @MainActor [weak self] in
+                guard let self, let m = self.main else { return }
+                self.mirrorDiscarded(from: m, cmid: cmid)
+            }
+        }
         mirrorFailedIDs(of: main)
         for (_, s) in stores {
+            inheritContext(s)
             wireMirror(s)
         }
     }
@@ -138,13 +150,31 @@ public final class PopOutStore: ObservableObject {
 
     /// Cached store for a chat, created + mirror-wired on demand. Blank
     /// ids still resolve (callers fall back to the id as the name).
+    /// A new store inherits the main window's account binding (account,
+    /// core runner, send transport) and identity — a bare store would
+    /// otherwise send and stamp on the active profile instead of the
+    /// window's account.
     public func store(for chatID: String) -> ConversationStore {
         if let s = stores[chatID] { return s }
         let s = ConversationStore()
         s.historyCache = historyCache
+        inheritContext(s)
         stores[chatID] = s
         wireMirror(s)
         return s
+    }
+
+    /// Point one cached store at the main window's account + identity.
+    /// Identity adopts only when the store has none (never clobber a
+    /// store that already opened under its own account).
+    private func inheritContext(_ s: ConversationStore) {
+        guard let m = main else { return }
+        s.accountID = m.accountID
+        s.coreRunner = m.coreRunner
+        s.sendTransport = m.sendTransport
+        if s.ownDisplayName == nil, let name = m.ownDisplayName {
+            s.adoptIdentity(displayName: name)
+        }
     }
 
     /// Live-event fan-out: routes to the popped store only. True when a
@@ -192,6 +222,14 @@ public final class PopOutStore: ObservableObject {
                 self?.mirrorSettled(from: s, chat: chat, settled: settled)
             }
         }
+        // A pop-out's discard mirrors into main the same way.
+        let prevDiscarded = s.onSendDiscarded
+        s.onSendDiscarded = { [weak self, weak s] cmid in
+            prevDiscarded?(cmid)
+            Task { @MainActor [weak self, weak s] in
+                self?.mirrorDiscarded(from: s, cmid: cmid)
+            }
+        }
         // The failed path fires no tap: watch the published flag and
         // mirror it onto the peer row by clientMessageID.
         mirrorFailedIDs(of: s)
@@ -229,6 +267,16 @@ public final class PopOutStore: ObservableObject {
         guard let cmid = settled.clientMessageID, !cmid.isEmpty else { return }
         guard let peer = mirrorPeer(of: source, chat: chat) else { return }
         _ = peer.reconcileEcho(settled)
+    }
+
+    /// Discard mirror: drop the peer's copy of a discarded bubble by
+    /// clientMessageID. The peer removal only touches unsettled local
+    /// rows and flagged failures (never a settled row).
+    private func mirrorDiscarded(from source: ConversationStore?, cmid: String) {
+        guard !cmid.isEmpty,
+              let peer = mirrorPeer(of: source, chat: source?.chatID ?? "")
+        else { return }
+        peer.discardEcho(clientMessageID: cmid)
     }
 
     /// Failed-flag mirror: flag the peer's copy of each failed bubble

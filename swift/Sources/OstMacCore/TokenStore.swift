@@ -15,6 +15,15 @@ import Glibc
 
 // MARK: - Slots (TOML-schema-compatible keys, mirrors `ost::config::Config`)
 
+/// Credential-text rule (msg-p2a row 2/4): blank (empty or
+/// whitespace-only) is absence, never a credential. Every presence,
+/// signed-in, and grant-input gate in this module funnels through here.
+enum CredentialText {
+    static func isBlank(_ s: String) -> Bool {
+        s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+}
+
 /// One stored access token. `expires_at` nil = never expires (matches Rust).
 public struct StoredTokenValue: Codable, Sendable, Equatable {
     public var token: String
@@ -141,9 +150,9 @@ public enum TokenStatus {
             // A blank token string is absence, not a credential: it must
             // never report present (and therefore never signed_in).
             case .some(let tok)
-                where !tok.token.isEmpty && !tok.isExpired(now: now):
+                where !CredentialText.isBlank(tok.token) && !tok.isExpired(now: now):
                 TokenSlot(present: true, expired: false)
-            case .some(let tok) where !tok.token.isEmpty:
+            case .some(let tok) where !CredentialText.isBlank(tok.token):
                 TokenSlot(present: true, expired: true)
             case .some:
                 TokenSlot(present: false, expired: false)
@@ -155,12 +164,12 @@ public enum TokenStatus {
             signed_in: aad.present && !aad.expired,
             tokens: TokenSummary(
                 aad: aad,
-                refresh_present: slots.refreshToken != nil,
+                refresh_present: slots.refreshToken.map { !CredentialText.isBlank($0) } ?? false,
                 graph: slot(slots.graphToken),
                 ic3: slot(slots.ic3Token),
                 recorder: slot(slots.recorderToken),
                 skype: slot(slots.skypeToken),
-                region_gtms_present: slots.regionGtms != nil
+                region_gtms_present: slots.regionGtms.map { !CredentialText.isBlank($0) } ?? false
             )
         )
     }
@@ -180,7 +189,9 @@ public final class MemoryTokenStore: TokenStore, @unchecked Sendable {
     }
 
     private func key(_ profile: String) -> String {
-        TomlConfig.normalize(profile)
+        // File identity, not the display name: aliases share one TOML
+        // file, so they must share one memory slot too.
+        TomlConfig.fileKey(profile: profile)
     }
 
     public func load(profile: String) -> TokenSlots {
@@ -221,13 +232,7 @@ public struct KeychainTokenStore: TokenStore {
     }
 
     public static func account(profile: String) -> String {
-        let name = TomlConfig.normalize(profile)
-        if name.compare(
-            TomlConfig.defaultProfile, options: .caseInsensitive
-        ) == .orderedSame {
-            return "profile:default"
-        }
-        return "profile:\(TomlConfig.sanitize(name))"
+        TomlConfig.keychainAccount(profile: profile)
     }
 
     private static func query(profile: String) -> [String: Any] {
@@ -628,7 +633,11 @@ public final class PersistentTokenStore: TokenStore, @unchecked Sendable {
 
     public func load(profile: String) -> TokenSlots {
         let name = TomlConfig.normalize(profile)
-        let guardLock = Self.profileLock(name)
+        // Lock and fingerprint state key on the FILE, not the display
+        // name: aliased profiles ("a/b" vs "a_b") share one TOML file,
+        // so they must serialize on one lock and share one lastSeen.
+        let key = TomlConfig.fileKey(profile: name)
+        let guardLock = Self.profileLock(key)
         guardLock.lock()
         defer { guardLock.unlock() }
         let fp = fingerprint(profile: name)
@@ -638,7 +647,7 @@ public final class PersistentTokenStore: TokenStore, @unchecked Sendable {
             return blob.load(profile: name)
         }
         lock.lock()
-        let seen = lastSeen[name] ?? nil
+        let seen = lastSeen[key] ?? nil
         lock.unlock()
         if fp != seen {
             // TOML changed (or first sight): a *parsed* document wins and
@@ -647,16 +656,20 @@ public final class PersistentTokenStore: TokenStore, @unchecked Sendable {
             // by a blank save.
             switch readTOML(profile: name) {
             case .present(let imported):
-                try? blob.save(imported, profile: name)
-                lock.lock()
-                lastSeen[name] = fp
-                lock.unlock()
+                // Never mark a failed import synchronized: if the blob
+                // save is denied, the next load must retry the import
+                // instead of serving the stale blob as current.
+                if (try? blob.save(imported, profile: name)) != nil {
+                    lock.lock()
+                    lastSeen[key] = fp
+                    lock.unlock()
+                }
                 // The file changed since logout: a new login owns it.
                 removeTombstone(profile: name)
                 return imported
             case .absent, .unreadable, .corrupt:
                 lock.lock()
-                lastSeen[name] = fp
+                lastSeen[key] = fp
                 lock.unlock()
                 return blob.load(profile: name)
             }
@@ -693,17 +706,22 @@ public final class PersistentTokenStore: TokenStore, @unchecked Sendable {
 
     public func save(_ slots: TokenSlots, profile: String) throws {
         let name = TomlConfig.normalize(profile)
-        let guardLock = Self.profileLock(name)
+        let key = TomlConfig.fileKey(profile: name)
+        let guardLock = Self.profileLock(key)
         guardLock.lock()
         defer { guardLock.unlock() }
         // TOML first: write-through failure must fail loudly (STAY-36 ride
-        // the TOML), and only then does the blob follow.
+        // the TOML), and only then does the blob follow. If the blob save
+        // fails, the throw below leaves lastSeen unmarked, so the next
+        // load re-reads the newer TOML instead of trusting the stale blob.
+        // (Crash-restart converges the same way: TOML is the interop
+        // source of truth and wins on any fingerprint change.)
         try writeTOML(slots, profile: name)
         try blob.save(slots, profile: name)
         // A successful login owns the file again: drop any logout marker.
         removeTombstone(profile: name)
         lock.lock()
-        lastSeen[name] = fingerprint(profile: name)
+        lastSeen[key] = fingerprint(profile: name)
         lock.unlock()
     }
 
@@ -748,17 +766,39 @@ public final class PersistentTokenStore: TokenStore, @unchecked Sendable {
             var remaining = raw.count
             while remaining > 0 {
                 let written = write(fd, ptr, remaining)
-                if written <= 0 {
-                    writeError = TokenStoreError.io(
-                        "toml temp write failed (\(String(cString: strerror(errno))))"
-                    )
-                    break
+                if written > 0 {
+                    remaining -= written
+                    ptr = ptr.advanced(by: written)
+                    continue
                 }
-                remaining -= written
-                ptr = ptr.advanced(by: written)
+                // EINTR is a retry, not a failure (signals during a
+                // blocking write must not surface as a torn credential).
+                if written < 0, errno == EINTR { continue }
+                writeError = TokenStoreError.io(
+                    "toml temp write failed (\(String(cString: strerror(errno))))"
+                )
+                break
             }
         }
-        close(fd)
+        // Durability before the rename: a crash after rename must find
+        // complete bytes, so fsync the temp file and check it. A failed
+        // fsync fails the save loudly rather than risking a truncated
+        // credential file after a crash.
+        if writeError == nil, fsync(fd) != 0 {
+            writeError = TokenStoreError.io(
+                "toml temp fsync failed (\(String(cString: strerror(errno))))"
+            )
+        }
+        // A failed close can mean buffered data never landed: check it.
+        if writeError == nil {
+            if close(fd) != 0 {
+                let err = String(cString: strerror(errno))
+                try? FileManager.default.removeItem(at: tmpURL)
+                throw TokenStoreError.io("toml temp close failed (\(err))")
+            }
+        } else {
+            close(fd)
+        }
         if let writeError {
             try? FileManager.default.removeItem(at: tmpURL)
             throw writeError
@@ -770,6 +810,17 @@ public final class PersistentTokenStore: TokenStore, @unchecked Sendable {
             let err = String(cString: strerror(errno))
             try? FileManager.default.removeItem(at: tmpURL)
             throw TokenStoreError.io("toml replace failed (\(err))")
+        }
+        // Best-effort directory fsync so the rename itself survives a
+        // crash (failure here is not fatal: the file bytes are already
+        // durable, only the directory entry could roll back to the
+        // previous — also valid — credential generation).
+        dir.path.withCString { cDir in
+            let dfd = open(cDir, O_RDONLY)
+            if dfd >= 0 {
+                _ = fsync(dfd)
+                close(dfd)
+            }
         }
     }
 
@@ -801,6 +852,12 @@ public final class PersistentTokenStore: TokenStore, @unchecked Sendable {
     }
 
     private func writeTombstone(profile: String, fp: Fingerprint?) throws {
+        // The config dir may never have existed (a never-created
+        // nondefault profile has no parent dir): create it so sign-out
+        // never reports failure with credentials already dropped.
+        try FileManager.default.createDirectory(
+            at: configDir, withIntermediateDirectories: true
+        )
         let prior = readTombstone(profile: profile)?.generation ?? 0
         let (gen, overflow) = prior.addingReportingOverflow(1)
         let generation = overflow ? UInt64.max : gen
@@ -835,7 +892,8 @@ public final class PersistentTokenStore: TokenStore, @unchecked Sendable {
 
     public func clear(profile: String) throws {
         let name = TomlConfig.normalize(profile)
-        let guardLock = Self.profileLock(name)
+        let key = TomlConfig.fileKey(profile: name)
+        let guardLock = Self.profileLock(key)
         guardLock.lock()
         defer { guardLock.unlock() }
         try blob.clear(profile: name)
@@ -862,7 +920,7 @@ public final class PersistentTokenStore: TokenStore, @unchecked Sendable {
         // copy can never be re-imported; any later change releases it.
         try writeTombstone(profile: name, fp: fingerprint(profile: name))
         lock.lock()
-        lastSeen[name] = fingerprint(profile: name)
+        lastSeen[key] = fingerprint(profile: name)
         lock.unlock()
     }
 

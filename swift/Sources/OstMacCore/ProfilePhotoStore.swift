@@ -118,14 +118,35 @@ public final class ProfilePhotoStore {
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
         let bundle = Bundle.main.bundleIdentifier ?? "BetterTeams"
-        return caches.appendingPathComponent(bundle)
-            .appendingPathComponent("ProfilePhotos")
-            .appendingPathComponent(safeProfileDir(profile))
+        return profileCacheDir(
+            profile: profile,
+            base: caches.appendingPathComponent(bundle)
+                .appendingPathComponent("ProfilePhotos"))
+    }
+
+    /// Same computation over an injected base dir (test seam; production
+    /// passes the real caches folder above).
+    nonisolated static func profileCacheDir(profile: String, base: URL) -> URL {
+        let dir = base.appendingPathComponent(safeProfileDir(profile))
+        migrateLegacyCacheDir(newDir: dir, profile: profile)
+        return dir
     }
 
     /// Filesystem-safe per-profile folder name (stable per profile,
-    /// never empty, never a path).
+    /// never empty, never a path). Canonical opaque id: the old
+    /// lowercase/truncate/collapse mapping was many-to-one ("Alice" vs
+    /// "alice" shared a folder, long ids collided at 64 chars, and
+    /// ".." folded onto the "default" folder). The digest suffix keeps
+    /// every id distinct and reserved-safe (same scheme as
+    /// `AccountProfile.sanitized`).
     nonisolated static func safeProfileDir(_ profile: String) -> String {
+        AccountProfile.sanitized(TomlConfig.normalize(profile))
+    }
+
+    /// Pre-digest folder mapping (punctuation-collapse, 64-cap).
+    /// Read-only: resolves the legacy dir for the one-time migration;
+    /// never written.
+    nonisolated static func legacySafeProfileDir(_ profile: String) -> String {
         let norm = TomlConfig.normalize(profile)
         var out = ""
         out.reserveCapacity(norm.count)
@@ -138,13 +159,36 @@ public final class ProfilePhotoStore {
         return String(out.prefix(64))
     }
 
+    /// One-time legacy mapping migration: move the legacy dir onto the
+    /// canonical dir when the canonical dir is absent and the legacy
+    /// one exists. Merge-free: a move, never a copy; no-op for fresh
+    /// installs and after the first run.
+    nonisolated private static func migrateLegacyCacheDir(newDir: URL, profile: String) {
+        let legacy = newDir.deletingLastPathComponent()
+            .appendingPathComponent(legacySafeProfileDir(profile))
+        guard legacy != newDir,
+              !FileManager.default.fileExists(atPath: newDir.path),
+              FileManager.default.fileExists(atPath: legacy.path)
+        else { return }
+        try? FileManager.default.moveItem(at: legacy, to: newDir)
+    }
+
     /// Delete one account's on-disk photo cache (account removal).
-    /// Missing folder = success (nil).
+    /// Missing folder = success (nil). Removes the legacy folder too,
+    /// so an unmigrated account's avatars are never left behind.
     @discardableResult
     public nonisolated static func removeCache(profile: String) -> Bool {
         guard let dir = profileCacheDir(profile: profile) else { return true }
-        guard FileManager.default.fileExists(atPath: dir.path) else { return true }
-        return (try? FileManager.default.removeItem(at: dir)) != nil
+        var ok = true
+        if FileManager.default.fileExists(atPath: dir.path) {
+            ok = (try? FileManager.default.removeItem(at: dir)) != nil
+        }
+        let legacy = dir.deletingLastPathComponent()
+            .appendingPathComponent(legacySafeProfileDir(profile))
+        if legacy != dir, FileManager.default.fileExists(atPath: legacy.path) {
+            ok = ((try? FileManager.default.removeItem(at: legacy)) != nil) && ok
+        }
+        return ok
     }
 
     /// Re-point at a new account (switch): new cache folder, memory and

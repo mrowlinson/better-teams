@@ -387,6 +387,77 @@ final class SendReconcileTests: XCTestCase {
         XCTAssertTrue(s.failedIDs.isEmpty)
     }
 
+    /// Retry with a passed-back key verifies first on that same key (a
+    /// lost answer never becomes a blind second post). First attempts
+    /// (fresh key) post without a pre-read.
+    func testPostVerifiedRetryKeyVerifiesFirst() throws {
+        var posts = 0
+        var finds = 0
+        let t = SendTransport(
+            post: { r in posts += 1; return "S1" },
+            find: { _, cmid in finds += 1
+                return ChatMessage(id: "S1", sender: "O", timestamp: "t",
+                                   content: "x", clientMessageID: cmid) })
+        let first = try SendPipeline.postVerified(chatID: "c", text: "hi", transport: t)
+        XCTAssertEqual(posts, 1)
+        XCTAssertEqual(finds, 0, "first attempt posts without a pre-read")
+        let second = try SendPipeline.postVerified(
+            chatID: "c", text: "hi", clientMessageID: first.clientMessageID, transport: t)
+        XCTAssertEqual(second.serverID, "S1")
+        XCTAssertEqual(posts, 1, "retry verifies first: no second post")
+        XCTAssertEqual(finds, 1)
+    }
+
+    /// Response invariant: a verify read-back carrying another send's
+    /// key settles nothing — ambiguous delivery reports unknown, never
+    /// failed and never settled on a foreign row.
+    func testVerifyRejectsForeignRowAsUnknown() {
+        let t = SendTransport(
+            post: { _ in throw URLError(.timedOut) },
+            find: { _, _ in ChatMessage(id: "S9", sender: "O", timestamp: "t",
+                                        content: "other", clientMessageID: "someone-else") })
+        let outcome = SendPipeline.run(
+            OutgoingSend(chatID: "c", text: "x", clientMessageID: "k1"), transport: t)
+        guard case .unknown = outcome else {
+            return XCTFail("a foreign verify row must not settle, got \(outcome)")
+        }
+    }
+
+    /// Response invariant: an empty POST answer id names nothing — the
+    /// attempt settles via read-back, not as a named server id.
+    func testEmptyPostIDSettlesUnnamed() {
+        var finds = 0
+        let t = SendTransport(
+            post: { _ in "" },
+            find: { _, cmid in finds += 1
+                return ChatMessage(id: "S1", sender: "O", timestamp: "t",
+                                   content: "x", clientMessageID: cmid) })
+        let outcome = SendPipeline.run(
+            OutgoingSend(chatID: "c", text: "x", clientMessageID: "k1"), transport: t)
+        guard case .sent(let id, _, _) = outcome else {
+            return XCTFail("must stay sent, got \(outcome)")
+        }
+        XCTAssertEqual(id, "S1", "empty answer id must not name the send")
+        XCTAssertEqual(finds, 1)
+    }
+
+    /// Echo ownership agreement: a peer row met by a peer echo is not
+    /// our send — it upserts normally instead of settling into (and
+    /// being promoted to) our bubble.
+    func testPeerEchoDoesNotSettlePeerRow() {
+        let peer = ChatMessage(id: "p1", sender: "Alice Smith", timestamp: "t1",
+                               content: "hi", clientMessageID: "k9")
+        let s = ConversationStore()
+        s.attachLiveForTesting(chatID: "c", messages: [peer], ownName: "Owner")
+        XCTAssertFalse(s.messages[0].isOwn)
+        s.ingest(realtime: RealtimeMessage(
+            chatID: "c", msgId: "S9", sender: "Alice Smith", text: "hi",
+            time: "t2", isEdit: false, clientMessageID: "k9"))
+        XCTAssertEqual(s.messages.count, 2, "peer echo must upsert, not settle")
+        XCTAssertFalse(s.messages[0].isOwn)
+        XCTAssertEqual(s.messages[0].id, "p1")
+    }
+
     /// A live push that lands while a poll GET is in flight: the stale
     /// page (served before the push) must not drop the pushed row.
     func testStalePageKeepsRowPushedAfterIt() {

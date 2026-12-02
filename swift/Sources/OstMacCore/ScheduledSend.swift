@@ -198,6 +198,7 @@ public final class ScheduledSendStore: ObservableObject {
         // passed/shared one): the queue is per-account on disk too.
         if let accountID {
             self.path = Self.queuePath(for: accountID, siblingOf: expanded)
+            Self.migrateLegacyQueueFile(newPath: self.path, accountID: accountID)
         } else {
             self.path = expanded
         }
@@ -217,21 +218,44 @@ public final class ScheduledSendStore: ObservableObject {
     }
 
     /// Per-account queue file next to `sibling` (same directory).
+    /// Canonical opaque id (msg-p2a row 1): the old sanitize was
+    /// many-to-one ("a/b" vs "a_b" shared one queue file across
+    /// accounts) and the reserved name "quarantined" generated the
+    /// shared quarantine filename itself. The digest suffix keeps every
+    /// account distinct and reserved-safe.
     nonisolated public static func queuePath(for accountID: String, siblingOf sibling: String) -> String {
         let dir = (sibling as NSString).deletingLastPathComponent
-        return ((dir as NSString).appendingPathComponent("scheduled-\(sanitize(accountID)).json") as NSString).expandingTildeInPath
+        return ((dir as NSString).appendingPathComponent("scheduled-\(AccountProfile.sanitized(accountID)).json") as NSString).expandingTildeInPath
     }
 
     /// Shared quarantine file next to `sibling` (same directory).
+    /// Ownerless by design (legacy items have no account), so one file
+    /// stays correct here; per-account queues above can no longer
+    /// collide with it.
     nonisolated public static func quarantinePath(siblingOf sibling: String) -> String {
         let dir = (sibling as NSString).deletingLastPathComponent
         return ((dir as NSString).appendingPathComponent("scheduled-quarantined.json") as NSString).expandingTildeInPath
     }
 
-    /// Filename-safe account id (profile ids are already safe; defense).
-    nonisolated public static func sanitize(_ accountID: String) -> String {
+    /// Pre-digest queue filename token (punctuation-keep, uncapped).
+    /// Read-only: resolves the legacy queue file for the one-time
+    /// migration; never written.
+    nonisolated static func legacyQueueToken(_ accountID: String) -> String {
         let ok = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_."))
         return accountID.unicodeScalars.map { ok.contains($0) ? String($0) : "_" }.joined()
+    }
+
+    /// One-time legacy queue migration: move the legacy per-account
+    /// file onto the canonical path when the canonical file is absent
+    /// and the legacy one exists. Merge-free: a move, never a copy.
+    nonisolated private static func migrateLegacyQueueFile(newPath: String, accountID: String) {
+        let dir = (newPath as NSString).deletingLastPathComponent
+        let legacy = ((dir as NSString).appendingPathComponent("scheduled-\(legacyQueueToken(accountID)).json") as NSString).expandingTildeInPath
+        guard legacy != newPath,
+              !FileManager.default.fileExists(atPath: newPath),
+              FileManager.default.fileExists(atPath: legacy)
+        else { return }
+        try? FileManager.default.moveItem(atPath: legacy, toPath: newPath)
     }
 
     /// Bind to an account (sign-in / account switch): switch to its
@@ -241,6 +265,7 @@ public final class ScheduledSendStore: ObservableObject {
         self.accountID = accountID
         if let accountID {
             path = Self.queuePath(for: accountID, siblingOf: path)
+            Self.migrateLegacyQueueFile(newPath: path, accountID: accountID)
         } else {
             path = Self.defaultPath
         }

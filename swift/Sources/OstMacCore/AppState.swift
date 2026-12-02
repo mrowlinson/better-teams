@@ -1874,6 +1874,9 @@ public final class AppState: ObservableObject {
         // A10: the old account's delayed launch work (teams sync,
         // feed wiring) must not land on the new account.
         sessionGeneration &+= 1
+        // The live feed is session-bound: the next account must not
+        // inherit this session's deduped (chat, message) keys.
+        feed.resetDedupe()
         openChatID = nil
         ownerMRI = nil
         // review-acc1 A1: re-stamp the main conversation's explicit
@@ -4739,6 +4742,7 @@ public final class AppState: ObservableObject {
             }
             switchingAccount = false
             feed.stop()
+            feed.resetDedupe() // session-bound: no keys survive sign-out
             presence.clear()
             presenceSchedule.clearApplied() // e2-attention: drop applied state
             presenceTruth.clearSession() // top10-presence: drop lock/log/devices

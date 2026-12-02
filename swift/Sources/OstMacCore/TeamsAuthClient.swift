@@ -447,24 +447,22 @@ public enum TeamsAuthClient {
             || (audience == .skype
                 && (slots.skypeToken.map { $0.isExpired(now: nowVal) } ?? true))
         if needsRefresh {
-            guard slots.refreshToken != nil else {
+            guard let liveRT = slots.refreshToken,
+                  !CredentialText.isBlank(liveRT)
+            else {
                 throw TeamsAuthError.auth(
                     "Token expired and no refresh token. Run 'teams-cli login'."
                 )
             }
             let ok: Bool
             do {
-                if let singleflight {
-                    ok = try await singleflight.refresh(
-                        profile: name, store: store, fetcher: refreshFetcher,
-                        now: now
-                    )
-                } else {
-                    ok = try await TokenRefresh.refresh(
-                        profile: name, store: store, fetcher: refreshFetcher,
-                        now: now
-                    )
-                }
+                // No uncoordinated grants: an explicitly supplied instance
+                // wins, otherwise the process-wide coordinator joins any
+                // in-flight refresh for this profile (msg-p2a row 2).
+                ok = try await (singleflight ?? RefreshSingleflight.shared).refresh(
+                    profile: name, store: store, fetcher: refreshFetcher,
+                    now: now
+                )
             } catch {
                 throw TeamsAuthError.auth(
                     "Token refresh failed: \(error). Run 'teams-cli login'."

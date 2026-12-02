@@ -77,13 +77,16 @@ public final class MeetingPopOutStore: ObservableObject {
     /// d1-accounts (A5): close every window and drop all cached
     /// chat/roster stores, names and drafts. Keys carry no account, so
     /// nothing is kept across accounts — re-pop rebuilds under the new
-    /// owner via the repointed factories.
+    /// owner via the repointed factories. Verified bindings go too: a
+    /// calendar→thread mapping resolved for A must never route B's
+    /// events.
     public func resetForAccount(accountID: String) {
         poppedKeys.removeAll()
         chatStores.removeAll()
         rosterStores.removeAll()
         names.removeAll()
         drafts.removeAll()
+        bindings.removeAll()
         owningAccountID = accountID
     }
 
@@ -198,12 +201,17 @@ public final class MeetingPopOutStore: ObservableObject {
                 guard s.threadID != nil
                     || MeetingSignal.isMeetingThread(message.chatID)
                 else { continue }
+                // Acceptance only: a store claimed by another thread
+                // ignores the event — don't report it consumed.
+                guard s.threadID == nil || s.threadID == message.chatID else { continue }
                 s.ingestIfMeeting(realtime: message)
                 consumed = true
             } else if let bound = bindings[key], bound == message.chatID {
                 // Verified mapping: open the store on exactly this
                 // thread (a store already claimed by another thread
-                // keeps it — ingestIfMeeting no-ops the mismatch).
+                // keeps it — ingestIfMeeting no-ops the mismatch, and
+                // that is not consumption).
+                guard s.threadID == nil || s.threadID == message.chatID else { continue }
                 s.ingestIfMeeting(realtime: message)
                 consumed = true
             }

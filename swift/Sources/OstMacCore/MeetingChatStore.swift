@@ -299,9 +299,14 @@ public final class MeetingChatStore: ObservableObject {
         }
         var m = message.asChatMessage
         m.isOwn = ConversationStore.isOwnSender(m.sender, ownName: ownDisplayName)
-        // §106: an own send's echo settles its local row in place.
-        if !message.isEdit, let cmid = m.clientMessageID,
-           let local = messages.first(where: { $0.clientMessageID == cmid }) {
+        // §106: an own send's echo settles its local row in place — but
+        // only with ownership agreement. A peer row met by a peer echo
+        // is not our send: it upserts normally instead of being
+        // promoted to own. (Local rows read "Me" until identity
+        // resolves, so either side's own claim suffices.)
+        if !message.isEdit, let cmid = m.clientMessageID, !cmid.isEmpty,
+           let local = messages.first(where: { $0.clientMessageID == cmid }),
+           local.isOwn || m.isOwn {
             m.isOwn = true
             messages = SendReconcile.replacing(local.id, with: m, in: messages)
         } else {

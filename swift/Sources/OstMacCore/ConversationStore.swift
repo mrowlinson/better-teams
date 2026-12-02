@@ -1322,6 +1322,11 @@ public final class ConversationStore: ObservableObject {
     /// Settle tap: (chatID, settled row, via) once an own send settles.
     /// AppState refreshes the chat list preview/order from it.
     public var onSendSettled: ((String, ChatMessage) -> Void)?
+    /// Discard tap (pop-out full-lifecycle mirror): fired with the
+    /// discarded row's client message id when `discardFailed` drops it,
+    /// so the peer window removes the same bubble instead of keeping a
+    /// failed copy the user deleted elsewhere.
+    public var onSendDiscarded: ((String) -> Void)?
 
     /// Run one delivery attempt off-main and settle the bubble on-main.
     private func deliver(localID: String, request: OutgoingSend, verifyFirst: Bool) {
@@ -1436,6 +1441,12 @@ public final class ConversationStore: ObservableObject {
         guard let cmid = incoming.clientMessageID, !cmid.isEmpty,
               let local = messages.first(where: { $0.clientMessageID == cmid })
         else { return false }
+        // Ownership agreement: at least one side must establish own.
+        // A peer row met by a peer echo settles nothing — it takes the
+        // normal upsert path instead of being promoted to own. (Local
+        // rows read "Me" until identity resolves, so either side's own
+        // claim suffices; neither claiming own means not our send.)
+        guard local.isOwn || incoming.isOwn else { return false }
         var row = incoming
         row.isOwn = local.isOwn || row.isOwn
         row.reactions = row.reactions.isEmpty ? local.reactions : row.reactions
@@ -1530,10 +1541,26 @@ public final class ConversationStore: ObservableObject {
     public func discardFailed(id: String) -> String? {
         guard failedIDs.contains(id), let i = messages.firstIndex(where: { $0.id == id }) else { return nil }
         let text = messages[i].content
+        let cmid = messages[i].clientMessageID
         failedIDs.remove(id)
         outgoing.removeValue(forKey: id)
         messages.remove(at: i)
+        if let cmid, !cmid.isEmpty { onSendDiscarded?(cmid) }
         return text
+    }
+
+    /// Peer-side discard (pop-out mirror): remove the row carrying
+    /// `cmid` when it is still an unsettled local row or a flagged
+    /// failure. A settled/confirmed row never matches: it stays.
+    func discardEcho(clientMessageID cmid: String) {
+        guard !cmid.isEmpty,
+              let i = messages.firstIndex(where: { $0.clientMessageID == cmid }),
+              failedIDs.contains(messages[i].id) || SendReconcile.isLocalRow(messages[i])
+        else { return }
+        let id = messages[i].id
+        failedIDs.remove(id)
+        outgoing.removeValue(forKey: id)
+        messages.remove(at: i)
     }
 
     /// Retry a failed send: clears the flag, re-posts the bubble's text.
