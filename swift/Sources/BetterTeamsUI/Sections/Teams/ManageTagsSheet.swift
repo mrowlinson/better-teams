@@ -109,6 +109,8 @@ private struct NewTagRow: View {
 }
 
 /// One tag's editor: rename-on-commit, member checkmarks, delete.
+/// Local state rolls back on a refused write and resyncs from the
+/// authoritative store rows (the store is shared per team).
 private struct TagEditor: View {
     @ObservedObject var store: TeamTagsStore
     @ObservedObject var roster: TeamRosterViewModel
@@ -116,7 +118,11 @@ private struct TagEditor: View {
     @State private var name: String
     @State private var selected: Set<String>
     @State private var confirmDelete = false
+    @FocusState private var nameFocused: Bool
     @Environment(\.windowModel) private var model
+
+    /// Authoritative row (the store wins over local edits).
+    private var authoritative: TeamTag? { store.tags.first { $0.id == tag.id } }
 
     init(store: TeamTagsStore, roster: TeamRosterViewModel, tag: TeamTag) {
         self.store = store
@@ -127,17 +133,16 @@ private struct TagEditor: View {
     }
 
     var body: some View {
-        TextField("Tag name", text: $name, onCommit: { _ = store.rename(id: tag.id, name: name) })
+        TextField("Tag name", text: $name, onCommit: commitRename)
+            .focused($nameFocused)
+            .onChange(of: store.tags) { syncFromStore() }
         if roster.members.isEmpty {
             Text("No members to assign").foregroundStyle(.secondary).font(.caption)
         } else {
             ForEach(sortedMembers, id: \.key) { m in
                 Toggle(isOn: Binding(
                     get: { selected.contains(m.key) },
-                    set: { on in
-                        if on { selected.insert(m.key) } else { selected.remove(m.key) }
-                        _ = store.setMembers(id: tag.id, memberIDs: Array(selected))
-                    }
+                    set: { setMember(m.key, on: $0) }
                 )) {
                     Text(m.label).lineLimit(1)
                 }
@@ -151,6 +156,33 @@ private struct TagEditor: View {
             } message: {
                 Text("Mentioning it will no longer notify anyone.")
             }
+    }
+
+    /// Rename on commit; a refused write rolls the field back to the
+    /// authoritative name (the sheet's error row names the reason).
+    private func commitRename() {
+        guard name != authoritative?.displayName else { return }
+        if !store.rename(id: tag.id, name: name) {
+            name = authoritative?.displayName ?? tag.displayName
+        }
+    }
+
+    /// Member toggle; a refused write keeps the previous selection.
+    private func setMember(_ key: String, on: Bool) {
+        var next = selected
+        if on { next.insert(key) } else { next.remove(key) }
+        if store.setMembers(id: tag.id, memberIDs: Array(next)) {
+            selected = next
+        }
+    }
+
+    /// Sync local state from the authoritative store rows (a sibling
+    /// editor may have changed them); never clobber an in-progress
+    /// rename.
+    private func syncFromStore() {
+        guard let fresh = authoritative else { return }
+        selected = Set(fresh.memberIDs)
+        if !nameFocused { name = fresh.displayName }
     }
 
     private var sortedMembers: [(key: String, label: String)] {

@@ -96,7 +96,7 @@ public final class ShellWindowController: NSWindowController, NSWindowDelegate, 
         window.contentViewController = split
         window.toolbar = toolbarController.toolbar
         toolbarController.setConnection(model.connection)
-        if !model.options.evidence {
+        if !model.options.evidence && !model.options.demo {
             split.setAutosaveName("main.\(model.accountKey)")
         }
         // Attaching a toolbar raises `minSize` by the toolbar's height
@@ -111,7 +111,7 @@ public final class ShellWindowController: NSWindowController, NSWindowDelegate, 
             let size = model.options.windowSize ?? NSSize(width: 1280, height: 820)
             window.setFrame(NSRect(x: frame.midX - size.width / 2, y: frame.maxY - size.height,
                                    width: size.width, height: size.height), display: false)
-            if !model.options.evidence {
+            if !model.options.evidence && !model.options.demo {
                 let name = "main.\(model.accountKey)"
                 window.setFrameUsingName(name)
                 window.setFrameAutosaveName(name)
@@ -170,7 +170,7 @@ public final class ShellWindowController: NSWindowController, NSWindowDelegate, 
                                    width: size.width, height: size.height), display: false)
         } else {
             window.center()
-            window.setFrameAutosaveName("main.\(model.accountKey)")
+            window.setIsolatedAutosaveName("main.\(model.accountKey)", options: model.options)
         }
         resolveDeferredInspector()
     }

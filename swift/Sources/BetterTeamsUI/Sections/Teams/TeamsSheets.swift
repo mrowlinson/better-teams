@@ -360,6 +360,9 @@ private struct EditChannelForm: View {
     @State private var about: String
     @State private var posts: WhoCanPost
     @State private var replies: WhoCanReply
+    /// Fields the user actually touched: only these are ever sent.
+    @State private var postsTouched = false
+    @State private var repliesTouched = false
     @State private var saving = false
     @State private var submitted = false
     @Environment(\.windowModel) private var model
@@ -388,12 +391,35 @@ private struct EditChannelForm: View {
         TeamsViewModel.moderationKey(teamID: teamID, channelID: channel.channelId)
     }
 
-    private var moderationChanged: Bool {
-        let current = teams.moderation[moderationKey] ?? ChannelModeration()
-        return posts != current.posts || replies != current.replies
+    /// One shared rule with the Manage sheet: General, private/shared
+    /// and ownership gate identically; editing holds until the baseline
+    /// read lands.
+    private var moderationAccess: ManageChannelInfo.ModerationAccess {
+        ManageChannelInfo.moderationAccess(
+            isGeneral: teams.isGeneral(teamID: teamID, channelID: channel.channelId),
+            canEdit: teams.canEditModeration(teamID: teamID),
+            isPrivateOrShared: channel.isPrivateOrShared,
+            baselineLoaded: teams.moderationLoaded.contains(moderationKey))
     }
 
-    private var canModerate: Bool { teams.canEditModeration(teamID: teamID) }
+    private var currentModeration: ChannelModeration {
+        teams.moderation[moderationKey] ?? ChannelModeration()
+    }
+
+    /// Only touched fields that differ from the known baseline.
+    private var sendPosts: WhoCanPost? {
+        guard postsTouched, case .editable = moderationAccess,
+              posts != currentModeration.posts else { return nil }
+        return posts
+    }
+
+    private var sendReplies: WhoCanReply? {
+        guard repliesTouched, case .editable = moderationAccess,
+              replies != currentModeration.replies else { return nil }
+        return replies
+    }
+
+    private var moderationChanged: Bool { sendPosts != nil || sendReplies != nil }
 
     var body: some View {
         TeamsSheetFrame(title: "Edit Channel", action: "Save",
@@ -405,13 +431,26 @@ private struct EditChannelForm: View {
                 TextField("Description", text: $about, prompt: prompt("Optional"), axis: .vertical)
                     .lineLimit(2...4)
                 Section("Moderation") {
-                    if canModerate {
-                        Picker("Who can post", selection: $posts) {
+                    switch moderationAccess {
+                    case .loading:
+                        Text("Loading moderation settings…")
+                            .foregroundStyle(.secondary)
+                    case .denied(let reason):
+                        Text(reason)
+                            .foregroundStyle(.secondary)
+                    case .editable:
+                        Picker("Who can post", selection: Binding(get: { posts }, set: {
+                            posts = $0
+                            postsTouched = true
+                        })) {
                             ForEach(WhoCanPost.allCases, id: \.self) { Text($0.label).tag($0) }
                         }
                         .pickerStyle(.menu)
                         .accessibilityLabel("Who can post")
-                        Picker("Who can reply", selection: $replies) {
+                        Picker("Who can reply", selection: Binding(get: { replies }, set: {
+                            replies = $0
+                            repliesTouched = true
+                        })) {
                             ForEach(WhoCanReply.allCases, id: \.self) { Text($0.label).tag($0) }
                         }
                         .pickerStyle(.menu)
@@ -419,9 +458,6 @@ private struct EditChannelForm: View {
                         if posts == .moderators {
                             moderatorList
                         }
-                    } else {
-                        Text("Only team owners can change moderation settings.")
-                            .foregroundStyle(.secondary)
                     }
                 }
             }
@@ -432,7 +468,7 @@ private struct EditChannelForm: View {
             // The pickers seed before the read lands: adopt the read
             // unless the user already touched a picker.
             let fresh = teams.moderation[moderationKey] ?? ChannelModeration()
-            if posts == seeded.posts && replies == seeded.replies {
+            if !postsTouched && !repliesTouched && posts == seeded.posts && replies == seeded.replies {
                 posts = fresh.posts
                 replies = fresh.replies
             }
@@ -462,9 +498,10 @@ private struct EditChannelForm: View {
         let newName = n == channel.name ? nil : n
         let newAbout = d == (channel.description ?? "") ? nil : d
         let id = channel.channelId
-        let current = teams.moderation[moderationKey] ?? ChannelModeration()
-        let newPosts: WhoCanPost? = (canModerate && posts != current.posts) ? posts : nil
-        let newReplies: WhoCanReply? = (canModerate && replies != current.replies) ? replies : nil
+        // Only touched fields that differ from the known baseline: an
+        // untouched picker never submits a guessed default.
+        let newPosts = sendPosts
+        let newReplies = sendReplies
         submitted = true
         saving = true
         let gen = model?.sheetGeneration

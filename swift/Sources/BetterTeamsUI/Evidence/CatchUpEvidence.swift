@@ -54,7 +54,7 @@ enum CatchUpEvidence {
         let demo = app.demoCatchUpTransport
         if let state = route.query["summary"] {
             Task {
-                guard await waitFor({ m.graph.conv.chatID == id && !m.graph.conv.messages.isEmpty }) else { return }
+                guard await EvidenceWait.waitFor({ m.graph.conv.chatID == id && !m.graph.conv.messages.isEmpty }) else { return }
                 switch state {
                 case "streaming":
                     demo?.holding = true
@@ -62,7 +62,7 @@ enum CatchUpEvidence {
                     CatchUpRunner.run(m, chatID: id)
                 case "updating":
                     CatchUpRunner.run(m, chatID: id)
-                    guard await waitFor({ if case .loaded = app.catchUp.state { true } else { false } }) else { return }
+                    guard await EvidenceWait.waitFor({ if case .loaded = app.catchUp.state { true } else { false } }) else { return }
                     demo?.holding = true
                     demo?.holdPartial = nil
                     // A new message arrived since: the re-run misses the
@@ -84,7 +84,7 @@ enum CatchUpEvidence {
             digest.updateNow()
             guard route.query["digest"] == "updating" else { return }
             Task {
-                guard await waitFor({ !digest.entries.isEmpty && digest.working == nil }) else { return }
+                guard await EvidenceWait.waitFor({ !digest.entries.isEmpty && digest.working == nil }) else { return }
                 demo?.holding = true
                 demo?.holdPartial = nil
                 digest.ingest(chatID: DemoData.standupID, chatName: DemoData.name(for: DemoData.standupID) ?? "",
@@ -105,14 +105,4 @@ enum CatchUpEvidence {
         - Megan asked you to share the sunset photo
         """
 
-    /// Re-checks `ok` once per main-queue turn (the harness's settle idiom,
-    /// no sleeps, R7) until it holds or 3 s pass.
-    private static func waitFor(_ ok: @MainActor () -> Bool) async -> Bool {
-        let deadline = Date().addingTimeInterval(3)
-        while Date() < deadline {
-            if ok() { return true }
-            await withCheckedContinuation { c in DispatchQueue.main.async { c.resume() } }
-        }
-        return ok()
-    }
 }

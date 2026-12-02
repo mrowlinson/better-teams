@@ -56,7 +56,20 @@ enum ApprovalsDetailState: Equatable {
 
     static func resolve(itemSelected: Bool, showing: Bool, loading: Bool, error: String?,
                         offline: Bool) -> ApprovalsDetailState {
+        resolve(itemSelected: itemSelected, showing: showing, loading: loading,
+                missing: false, error: error, offline: offline)
+    }
+
+    /// Item-aware resolve: a selected id the store no longer holds (after
+    /// loading ended) is a missing request, never endless loading.
+    static func resolve(itemSelected: Bool, showing: Bool, loading: Bool, missing: Bool,
+                        error: String?, offline: Bool) -> ApprovalsDetailState {
         guard itemSelected else { return .noSelection }
+        if missing, !loading {
+            return offline
+                ? .error(title: ApprovalsListState.offlineTitle, message: ApprovalsListState.offlineMessage)
+                : .error(title: errorTitle, message: "That request is no longer in the list.")
+        }
         guard showing, !loading else { return .loading }
         if error != nil {
             return offline
@@ -144,10 +157,13 @@ struct ApprovalsDetailPane: View {
         if let model {
             let itemID = model.forced(.native(.approvals)) == nil ? ApprovalsSection.itemID(model) : nil
             let showing = itemID != nil && approvals.selected?.id == itemID
+            let missing = itemID != nil && approvals.selected == nil
+            let itemError: String? = itemID.flatMap { approvals.actionErrors[$0] ?? approvals.responseErrors[$0] }
             let state = ApprovalsDetailState.resolve(
                 itemSelected: itemID != nil, showing: showing,
                 loading: approvals.state == .loading && approvals.selected == nil,
-                error: approvals.actionError, offline: model.connection == .offline)
+                missing: missing,
+                error: itemError, offline: model.connection == .offline)
             switch state {
             case .noSelection: NoSelectionPane(ApprovalsDetailState.noSelectionTitle)
             case .loading: LoadingPane("Loading Request\u{2026}")
@@ -176,7 +192,7 @@ struct ApprovalsDetailPane: View {
                 if !item.isDecided {
                     decision(item)
                 }
-                if let error = approvals.actionError {
+                if let error = approvals.actionError(for: item.id) {
                     Label(error, systemImage: "exclamationmark.triangle")
                         .font(.callout)
                         .foregroundStyle(.secondary)
@@ -184,6 +200,7 @@ struct ApprovalsDetailPane: View {
             }
             .padding(20)
             .frame(maxWidth: .infinity, alignment: .leading)
+            .onChange(of: item.id) { comment = "" }
         }
     }
 
@@ -218,7 +235,7 @@ struct ApprovalsDetailPane: View {
             Text(status?.headline ?? "Loading status\u{2026}")
                 .font(.callout)
                 .foregroundStyle(.secondary)
-            ForEach(status?.rows ?? [], id: \.person.displayName) { row in
+            ForEach(status?.rows ?? [], id: \.rowKey) { row in
                 HStack(spacing: 8) {
                     Image(systemName: row.response == nil ? "clock"
                         : (row.isPositive ? "checkmark.circle" : "xmark.circle"))
@@ -245,28 +262,31 @@ struct ApprovalsDetailPane: View {
         }
     }
 
+    /// One button per valid prompt (custom workflows need not have
+    /// exactly two). The comment stays on a failed submit and resets
+    /// only when the request changes or is decided.
     private func decision(_ item: ApprovalItem) -> some View {
-        let prompts = item.responsePrompts
-        let approveTitle = prompts.first ?? "Approve"
-        let rejectTitle = prompts.dropFirst().first ?? "Reject"
+        let prompts = item.responsePrompts.isEmpty ? ["Approve", "Reject"] : item.responsePrompts
         return VStack(alignment: .leading, spacing: 8) {
             Text("Your decision")
                 .font(.headline)
             TextField("Add a comment (optional)", text: $comment)
                 .textFieldStyle(.roundedBorder)
-            HStack(spacing: 12) {
-                Button(approveTitle) {
-                    approvals.respond(id: item.id, response: approveTitle, comments: comment)
-                    comment = ""
+            if let first = prompts.first {
+                Button(first) {
+                    approvals.respond(id: item.id, response: first, comments: comment)
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(approvals.acting)
-                Button(rejectTitle) {
-                    approvals.respond(id: item.id, response: rejectTitle, comments: comment)
-                    comment = ""
+            }
+            ForEach(prompts.dropFirst(), id: \.self) { prompt in
+                Button(prompt) {
+                    approvals.respond(id: item.id, response: prompt, comments: comment)
                 }
+                .buttonStyle(.bordered)
                 .disabled(approvals.acting)
             }
         }
+        .onChange(of: item.isDecided) { if item.isDecided { comment = "" } }
     }
 }

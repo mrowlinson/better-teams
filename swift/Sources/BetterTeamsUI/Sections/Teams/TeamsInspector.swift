@@ -68,6 +68,23 @@ struct ThreadInspectorHeader: View {
     }
 }
 
+/// Loading / failed / missing post states (tested): a fetch failure is
+/// retryable, a loaded-but-absent post is gone — never the same pane.
+enum ThreadPostState: Equatable {
+    case loading
+    case failed(String)
+    case missing
+    case ready
+
+    static func state(chatMatch: Bool, loading: Bool, messagesEmpty: Bool,
+                      error: String?, rootFound: Bool) -> ThreadPostState {
+        if !chatMatch || (loading && messagesEmpty) { return .loading }
+        if let error, messagesEmpty { return .failed(error) }
+        if !rootFound { return .missing }
+        return .ready
+    }
+}
+
 struct ThreadInspector: View {
     let team: TeamItem
     let channelID: String
@@ -79,22 +96,29 @@ struct ThreadInspector: View {
     @Environment(\.contentTextScale) private var scale
 
     var body: some View {
-        let loaded = conv.chatID == channelID && !(conv.loading && conv.messages.isEmpty)
-        let threads = ChannelThreads(loaded ? conv.messages : [])
+        let chatMatch = conv.chatID == channelID
+        let threads = ChannelThreads(chatMatch ? conv.messages : [])
         let root = threads.roots.first { $0.id == rootID }
         let replies = threads.replies[rootID]?.count ?? 0
         let channel = team.channels.first { $0.channelId == channelID }?.name ?? "Channel"
+        let postState = ThreadPostState.state(
+            chatMatch: chatMatch, loading: conv.loading, messagesEmpty: conv.messages.isEmpty,
+            error: conv.error, rootFound: root != nil)
         VStack(spacing: 0) {
             ThreadInspectorHeader(channel: channel, replies: replies) {
                 ThreadInspectorHeader.closeThread(sel, model)
             }
             Divider()
-            if !loaded {
-                LoadingPane("Loading Members\u{2026}")
-            } else if root == nil {
+            switch postState {
+            case .loading:
+                LoadingPane("Loading Post\u{2026}")
+            case .failed:
+                ErrorPane(title: model?.connection == .offline ? "You're Offline" : "Couldn't Load Post",
+                          message: conv.error ?? "The post couldn't be loaded.") { conv.retryOpen() }
+            case .missing:
                 EmptyPane("Post No Longer Available", systemImage: "exclamationmark.bubble",
                           message: "It may have been deleted, or it's older than the loaded history.")
-            } else {
+            case .ready:
                 TimelineRepresentable(conv: conv, scope: .thread(rootID: rootID))
                 Divider()
                 ThreadReplyComposer(rootID: rootID, conv: conv, state: state)
@@ -231,7 +255,7 @@ struct TeamInspector: View {
             let members = TeamRosterViewModel.nonOwners(of: sorted)
             Form {
                 privacySection
-                    .onAppear { Task { await teams.refreshVisibility(teamID: team.teamId) } }
+                    .task(id: team.teamId) { await teams.refreshVisibility(teamID: team.teamId) }
                 manageSection
                 tagsSection
                 if !owners.isEmpty {
@@ -256,7 +280,6 @@ struct TeamInspector: View {
                         model?.presentSheet(SheetRequest(TeamsCommands.createChannelSheet, in: .teams, arg: team.teamId))
                     }
                 }
-                manageSection
             }
             .formStyle(.grouped)
         }

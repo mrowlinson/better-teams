@@ -287,10 +287,13 @@ final class TeamsSection: SectionProvider, InspectorCapable {
             return AnyView(EditTeamSheet(teams: app.teams, teamID: id))
         case TeamsCommands.manageTagsSheet:
             // arg = team id (row menu) or current team (menu bar).
-            // Evidence (demo routes): `teams?sheet=manageTags&tags=unsupported`
-            // forces the live-unavailable pane for captures without a sign-in.
+            // Owner-only like the inspector's Manage Tags entry: rights
+            // resolve here, not just team existence. Evidence (demo
+            // routes): `teams?sheet=manageTags&tags=unsupported` forces
+            // the live-unavailable pane for captures without a sign-in.
             guard let teamID = r.arg ?? current(m)?.teamID,
-                  let team = app.teams.teams.first(where: { $0.teamId == teamID }) else { return nil }
+                  let team = app.teams.teams.first(where: { $0.teamId == teamID }),
+                  app.teams.canAdminTeam(teamID: teamID) else { return nil }
             let forceUnsupported = m.options.demo
                 && m.options.route.flatMap(Route.init(string:))?.query["tags"] == "unsupported"
             return AnyView(ManageTagsSheet(store: tagStore(teamID, m), roster: roster(teamID, m),
@@ -406,7 +409,8 @@ final class TeamsSection: SectionProvider, InspectorCapable {
             m.presentSheet(SheetRequest(TeamsCommands.manageChannelSheet, in: .teams, arg: ch))
         case TeamsCommands.manageTags:
             guard let team = teamTarget(arg, m),
-                  app.teams.teams.contains(where: { $0.teamId == team }) else { return false }
+                  app.teams.teams.contains(where: { $0.teamId == team }),
+                  app.teams.canAdminTeam(teamID: team) else { return false }
             m.presentSheet(SheetRequest(TeamsCommands.manageTagsSheet, in: .teams, arg: team))
         case TeamsCommands.archiveChannel:
             guard let ch = channelTarget(arg, m),
@@ -549,8 +553,11 @@ final class TeamsSection: SectionProvider, InspectorCapable {
         case TeamsCommands.hideTeam:
             guard let team else { return .disabled }
             return CommandValidation(enabled: true, title: prefs(m).isHidden(team) ? "Show Team" : "Hide Team")
-        case TeamsCommands.teamLink, TeamsCommands.manageTags:
+        case TeamsCommands.teamLink:
             return CommandValidation(enabled: team != nil)
+        case TeamsCommands.manageTags:
+            guard let team, let teams = m.app?.teams else { return .disabled }
+            return CommandValidation(enabled: teams.canAdminTeam(teamID: team))
         case TeamsCommands.editTeam, TeamsCommands.deleteTeam:
             guard let team, let teams = m.app?.teams else { return .disabled }
             return CommandValidation(enabled: teams.canAdminTeam(teamID: team) && m.connection != .offline)
@@ -592,9 +599,6 @@ final class TeamsSection: SectionProvider, InspectorCapable {
             return []
         }
     }
-
-    /// Power Automate: where channel workflows are made.
-    static let workflowsURL = URL(string: "https://make.powerautomate.com/")
 
     // MARK: ⌥⌘1–3 (View ▸ Posts / Files / Notes in Teams)
 

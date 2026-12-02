@@ -30,26 +30,48 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         // Core restores its own last chat at startup (SelectionRestore)
         // and would open it over the window's selection. Hand it the
         // chat the window will show so both agree (`--chat` wins there).
+        initialChatID = Self.resolvedInitialChatID(args: args, options: options)
         var coreArgs = args
-        if !args.contains("--chat"), let id = Self.initialChatID(options) {
+        if !args.contains("--chat"), let id = initialChatID {
             coreArgs += ["--chat", id]
         }
-        state = AppState(args: coreArgs)
+        // `--evidence` without `--demo` never builds live state: the
+        // graph is an inert demo one and the app terminates on launch.
+        state = Self.isRefusedMode(options) ? AppState(args: ["--demo"]) : AppState(args: coreArgs)
         super.init()
         // Window tabs would merge account windows and add a second
         // "Tab Bar" to the View menu (R26).
         NSWindow.allowsAutomaticWindowTabbing = false
     }
 
-    /// The chat the first window selects: route `chat/<id>`, else (demo)
-    /// the persisted selection, else the demo default.
-    private static func initialChatID(_ o: LaunchOptions) -> String? {
-        if let r = o.route.flatMap(Route.init(string:)) {
+    /// The chat the first window selects, resolved once for both layers
+    /// (message §10): explicit `--chat` wins; then the route's chat;
+    /// then (demo, non-evidence) the persisted demo selection; then the
+    /// demo default. Evidence never consults saved navigation, so
+    /// captures are deterministic.
+    let initialChatID: String?
+
+    /// `--evidence` without `--demo`: capture never runs on live data.
+    /// Checked before live initialization (message §10).
+    static func isRefusedMode(_ o: LaunchOptions) -> Bool {
+        o.evidence && !o.demo
+    }
+
+    /// Capture-only routes install the control view only in their mode.
+    static func showsEvidenceControl(route: Route?, options: LaunchOptions) -> Bool {
+        route?.head == "evidence" && options.evidence && options.demo
+    }
+
+    static func resolvedInitialChatID(args: [String], options: LaunchOptions) -> String? {
+        if let i = args.firstIndex(of: "--chat"), i + 1 < args.count { return args[i + 1] }
+        if let r = options.route.flatMap(Route.init(string:)) {
             return r.head == "chat" ? r.tail.first : nil
         }
-        guard o.demo else { return nil }
-        if let saved = Navigator.loadPersisted("demo") {
-            return saved.selection[SectionID.chat.key]?.id
+        guard options.demo else { return nil }
+        if options.evidence { return DemoData.demoID }
+        if let saved = Navigator.loadPersisted("demo"),
+           let id = saved.selection[SectionID.chat.key]?.id {
+            return id
         }
         return DemoData.demoID
     }
@@ -64,7 +86,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
-        if options.evidence, !options.demo {
+        if Self.isRefusedMode(options) {
             // Capture never runs on live data (§11.4).
             print("EVIDENCE REFUSED: --evidence requires --demo")
             fflush(stdout)
@@ -90,7 +112,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         let wc = ShellWindowController(graph: state, options: options)
         shell = wc
         SettingsWindowController.model = wc.model
-        if route?.head == "evidence" {
+        if Self.showsEvidenceControl(route: route, options: options) {
             EvidenceHarness.showControl(in: wc)
         } else if route?.head == "signin", options.demo {
             let port = route?.query["port"].flatMap { Int($0) }
@@ -99,7 +121,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 // a working shell (demo scaffolding only; the product
                 // presents this sheet from the connection item).
                 wc.showShell()
-                if Navigator.loadPersisted(wc.model.accountKey) == nil {
+                if options.evidence || Navigator.loadPersisted(wc.model.accountKey) == nil {
+                    // Evidence is deterministic: never restore a saved
+                    // demo selection for captures.
                     wc.navigator.apply(Route(path: ["chat", DemoData.demoID]))
                 }
                 wc.presentExpiredSheetForEvidence()
@@ -112,8 +136,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             wc.showShell()
             if let route, route.head != "signin" {
                 wc.navigator.apply(route)
-            } else if options.demo, Navigator.loadPersisted(wc.model.accountKey) == nil {
-                wc.navigator.apply(Route(path: ["chat", DemoData.demoID]))
+            } else if options.demo, route?.head != "signin", let chatID = initialChatID {
+                // No content route: show the same chat the core
+                // preselected (`--chat`, persisted demo selection, or
+                // demo default).
+                wc.navigator.apply(Route(path: ["chat", chatID]))
             } else if Navigator.loadPersisted(wc.model.accountKey) == nil,
                       let s = SectionID(key: AppSettings.shared.defaultSection) {
                 // Settings ▸ General ▸ default section (no saved state).

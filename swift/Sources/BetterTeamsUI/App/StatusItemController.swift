@@ -1,5 +1,5 @@
 // StatusItemController.swift — the menu bar extra (UI-SPEC §9.2):
-// Settings ▸ General ▸ "Show in menu bar", off by default. An
+// Settings ▸ General ▸ "Show in menu bar", on by default. An
 // `NSStatusItem` with `bubble.left.and.bubble.right`, plus a dot when a
 // chat is unread. It opens an NSMenu, not a popover: Presence ▸, up to
 // five unread chats, New Chat, Open Better Teams, Quit. Evidence runs

@@ -90,8 +90,8 @@ public final class WindowModel {
     /// bar, once (later rail edits are the user's). APPHOST.
     func seedCatalogPins(_ ids: [FrameAppID]) {
         let key = AccountProfile.railCatalogSeededKey(for: accountKey)
-        guard !ids.isEmpty, !UserDefaults.standard.bool(forKey: key) else { return }
-        UserDefaults.standard.set(true, forKey: key)
+        guard !ids.isEmpty, !DemoUIStorage.shared.bool(forKey: key) else { return }
+        DemoUIStorage.shared.set(true, forKey: key)
         for id in ids { rail.pin(.web(id)) }
     }
 

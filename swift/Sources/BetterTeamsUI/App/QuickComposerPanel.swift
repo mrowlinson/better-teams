@@ -1,5 +1,5 @@
 // QuickComposerPanel.swift — the opt-in quick composer (UI-SPEC §5.7,
-// §9.4 Chats): Settings ▸ Chats ▸ Quick composer (off by default) with
+// §9.4 Chats): Settings ▸ Chats ▸ Quick composer (on by default) with
 // a hotkey recorder. When on, the core's global hotkey
 // (`QuickComposerHotKey`, Carbon; no event monitors, R10) opens a small
 // floating panel: To (recent chats), message, Send (default) / Cancel.

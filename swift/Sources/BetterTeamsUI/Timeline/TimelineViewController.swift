@@ -21,6 +21,9 @@ struct TimelineRowContent: View {
     let highlighted: Bool
     let staticHighlight: Bool
     let actions: TimelineActions?
+    /// Displayed conversation (channel id for Posts): thread rows open
+    /// the displayed channel's thread, never the shell's selection.
+    var channelID: String? = nil
     /// On screen the row fills its cell (explicit height) with content
     /// at the top; the off-screen sizer measures the bare content.
     var fills = false
@@ -63,7 +66,8 @@ struct TimelineRowContent: View {
             // The composer's reserved status line shows typing (§6.2.2).
             Color.clear.frame(height: 1)
         case .threadSummary(let root, let replies, let last):
-            ThreadSummaryRow(rootID: root, replies: replies, lastReply: last) // P2c, Sections/Teams
+            ThreadSummaryRow(rootID: root, replies: replies, lastReply: last, // P2c, Sections/Teams
+                             channelID: channelID)
         }
     }
 }
@@ -869,7 +873,7 @@ final class TimelineViewController: NSViewController, NSTableViewDataSource, NST
         let marked = marked || (item.messageID != nil && item.messageID == selectedID)
         return TimelineRowContent(item: item, row: item.messageID.flatMap { rowData[$0] },
                            highlighted: highlighted || marked, staticHighlight: staticHighlight || marked,
-                           actions: actions, fills: fills)
+                           actions: actions, channelID: conv.chatID, fills: fills)
     }
 
     /// Re-measure once when the width settles (never during live resize).

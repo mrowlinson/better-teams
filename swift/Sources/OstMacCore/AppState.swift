@@ -737,6 +737,9 @@ public final class AppState: ObservableObject {
             calWeek = CalendarWeekStore(
                 weekFetcher: { CalendarDemo.week(calendarGate, start: $0) },
                 localEdits: true, demoGate: calendarGate, prefetchAdjacentWeeks: true)
+            // Demo attachments land in the run's temp dir, never the
+            // user's real Downloads (message §10).
+            calWeek.downloadsFolder = { URL(fileURLWithPath: Self.demoTempPath("attachments"), isDirectory: true) }
             let demoShifts = ShiftsDemoSession()
             shifts = ShiftsStore(week: { demoShifts.response(teamID: $0) },
                                  members: { DemoTeams.roster(teamID: $0) },

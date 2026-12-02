@@ -5,11 +5,15 @@
 import OstMacCore
 import SwiftUI
 
-/// Pure wording for the sheet (tested).
+/// Pure wording for the sheet (tested). `now` is the injected clock
+/// (evidence pins `RelativeClock.shared.now`); the relative style has
+/// no reference-date parameter, so the instant is shifted to preserve
+/// its distance to `now`.
 enum ChannelWorkflowsInfo {
     static func lastRun(_ w: ChannelWorkflow, now: Date = Date()) -> String {
         guard let at = w.lastRun else { return "Never run" }
-        let when = at.formatted(.relative(presentation: .named, unitsStyle: .abbreviated))
+        let shifted = at.addingTimeInterval(Date().timeIntervalSince(now))
+        let when = shifted.formatted(.relative(presentation: .named, unitsStyle: .abbreviated))
         return (w.lastRunSucceeded == false ? "Failed " : "Ran ") + when
     }
 }
@@ -51,12 +55,10 @@ struct ChannelWorkflowsSheet: View {
         case .loading:
             LoadingPane("Loading Workflows\u{2026}")
         case .unsupported(let reason):
+            // Live sign-ins have no Power Automate access, so the pane
+            // names the reason and offers nothing external.
             EmptyPane("Workflows Aren\u{2019}t Available Here", systemImage: "bolt.horizontal",
-                      message: reason) {
-                if let url = TeamsSection.workflowsURL {
-                    Button("Open Power Automate") { TeamsLinkRouter.open(url) }
-                }
-            }
+                      message: reason)
         case .failed(let message):
             ErrorPane(title: "Couldn\u{2019}t Load Workflows", message: message) { Task { await store.load() } }
         case .loaded:
@@ -76,7 +78,7 @@ struct ChannelWorkflowsSheet: View {
         HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(w.name).lineLimit(2)
-                Text("\(w.trigger) \u{2022} \(ChannelWorkflowsInfo.lastRun(w))")
+                Text("\(w.trigger) \u{2022} \(ChannelWorkflowsInfo.lastRun(w, now: RelativeClock.shared.now))")
                     .font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
             Spacer(minLength: 8)

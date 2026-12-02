@@ -117,8 +117,8 @@ public struct ApprovalItem: Sendable, Equatable, Identifiable {
 
     /// Decided (completed or canceled): actions lock.
     public var isDecided: Bool { state == .completed || state == .canceled }
-    /// The owner may cancel: pending and the service allows it.
-    public var canCancel: Bool { allowCancel && !isDecided }
+    /// The owner may cancel: pending, service-allowed, and a known state.
+    public var canCancel: Bool { allowCancel && !isDecided && state != .unknown }
 }
 
 /// One approver decision (`approvalItemResponse`).
@@ -206,6 +206,10 @@ public struct ApproverFlowState: Sendable, Equatable {
     public var response: String?
     public var comments: String?
     public var isPositive: Bool
+
+    /// Stable row identity: the approver id, falling back to the name.
+    /// Display names alone collide across approvers.
+    public var rowKey: String { person.id ?? "name:\(person.displayName)" }
 }
 
 /// Flow status: the item's overall state plus one row per approver.
@@ -216,13 +220,27 @@ public struct ApprovalFlowStatus: Sendable, Equatable {
     /// Approvers still to decide (empty when decided).
     public var waitingOn: [ApprovalPerson]
 
-    /// Derive from the item and its responses (latest response per
-    /// responder wins; matching is by responder display name, then id).
+    /// Derive from the item and its responses (newest response per
+    /// responder wins, by timestamp — never bare array position;
+    /// matching is by responder display name, then id).
     public static func compute(item: ApprovalItem, responses: [ApprovalItemResponse]) -> ApprovalFlowStatus {
         var latest: [String: ApprovalItemResponse] = [:]
         for r in responses {
             let key = r.responder?.id ?? r.responder?.displayName ?? r.id ?? UUID().uuidString
-            latest[key] = r
+            if let cur = latest[key] {
+                // Newest timestamp wins; a dated response displaces an
+                // undated one; two undated keep array order (last wins).
+                switch (cur.createdDateTime, r.createdDateTime) {
+                case let (a?, b?):
+                    if b > a { latest[key] = r }
+                case (nil, _?):
+                    latest[key] = r
+                default:
+                    break
+                }
+            } else {
+                latest[key] = r
+            }
         }
         func match(_ p: ApprovalPerson) -> ApprovalItemResponse? {
             if let id = p.id, let r = latest[id] { return r }

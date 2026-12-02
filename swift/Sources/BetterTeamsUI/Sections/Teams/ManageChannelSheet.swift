@@ -28,14 +28,36 @@ enum ManageChannelInfo {
     /// Moderation editor state: nil = editable, else the disabled
     /// reason to show. General first: the service forbids it even
     /// for owners.
-    static func moderationReason(isGeneral: Bool, canEdit: Bool) -> String? {
+    static func moderationReason(isGeneral: Bool, canEdit: Bool, isPrivateOrShared: Bool = false) -> String? {
         if isGeneral {
             return "The General channel's moderation can't be changed (Teams allows it only on standard channels)."
+        }
+        if isPrivateOrShared {
+            return "Moderation can't be changed on private or shared channels (Teams allows it only on standard channels)."
         }
         if !canEdit {
             return "Only team owners can change moderation settings."
         }
         return nil
+    }
+
+    /// One per-channel capability rule for both moderation editors
+    /// (tested): hold editing until the baseline is known — unknown or
+    /// failed reads never render as the "Everyone" default.
+    enum ModerationAccess: Equatable {
+        case loading
+        case denied(String)
+        case editable
+    }
+
+    static func moderationAccess(isGeneral: Bool, canEdit: Bool, isPrivateOrShared: Bool = false,
+                                 baselineLoaded: Bool) -> ModerationAccess {
+        guard baselineLoaded else { return .loading }
+        if let reason = moderationReason(isGeneral: isGeneral, canEdit: canEdit,
+                                         isPrivateOrShared: isPrivateOrShared) {
+            return .denied(reason)
+        }
+        return .editable
     }
 }
 
@@ -47,7 +69,10 @@ struct ManageChannelSheet: View {
     @Environment(\.windowModel) private var model
     @State private var posts = WhoCanPost.everyone
     @State private var replies = WhoCanReply.everyone
-    @State private var modTouched = false
+    /// Fields the user actually touched: only these are ever sent,
+    /// so an untouched picker never submits a guessed default.
+    @State private var postsTouched = false
+    @State private var repliesTouched = false
     @State private var modError: String?
 
     var body: some View {
@@ -93,7 +118,7 @@ struct ManageChannelSheet: View {
     private func seedModeration() async {
         guard let (team, _) = TeamsListPane.locate(channelID, in: teams.teams) else { return }
         await teams.refreshModeration(teamID: team.teamId, channelID: channelID)
-        guard !modTouched else { return }
+        guard !postsTouched && !repliesTouched else { return }
         let fresh = teams.moderation[TeamsViewModel.moderationKey(teamID: team.teamId, channelID: channelID)]
             ?? ChannelModeration()
         posts = fresh.posts
@@ -186,33 +211,38 @@ struct ManageChannelSheet: View {
     }
 
     /// Who can post/reply: immediate-apply pickers for owners of a
-    /// standard channel; everyone else sees the read values disabled
-    /// with the reason.
+    /// standard channel; everyone else sees the reason. Held until the
+    /// baseline read lands (one shared rule with the Edit form).
     private func moderationRows(team: TeamItem, channel: TeamChannel) -> some View {
-        let reason = ManageChannelInfo.moderationReason(
+        let key = TeamsViewModel.moderationKey(teamID: team.teamId, channelID: channel.channelId)
+        let access = ManageChannelInfo.moderationAccess(
             isGeneral: teams.isGeneral(teamID: team.teamId, channelID: channel.channelId),
-            canEdit: teams.canEditModeration(teamID: team.teamId))
+            canEdit: teams.canEditModeration(teamID: team.teamId),
+            isPrivateOrShared: channel.isPrivateOrShared,
+            baselineLoaded: teams.moderationLoaded.contains(key))
         return Group {
-            Picker("Who can post", selection: Binding(get: { posts }, set: {
-                posts = $0
-                modTouched = true
-                applyModeration(team: team, channel: channel)
-            })) {
-                ForEach(WhoCanPost.allCases, id: \.self) { Text($0.label).tag($0) }
-            }
-            .disabled(reason != nil)
-            .accessibilityLabel("Who can post")
-            Picker("Who can reply", selection: Binding(get: { replies }, set: {
-                replies = $0
-                modTouched = true
-                applyModeration(team: team, channel: channel)
-            })) {
-                ForEach(WhoCanReply.allCases, id: \.self) { Text($0.label).tag($0) }
-            }
-            .disabled(reason != nil)
-            .accessibilityLabel("Who can reply")
-            if let reason {
+            switch access {
+            case .loading:
+                Text("Loading moderation settings\u{2026}").foregroundStyle(.secondary)
+            case .denied(let reason):
                 Text(reason).foregroundStyle(.secondary)
+            case .editable:
+                Picker("Who can post", selection: Binding(get: { posts }, set: {
+                    posts = $0
+                    postsTouched = true
+                    applyModeration(team: team, channel: channel)
+                })) {
+                    ForEach(WhoCanPost.allCases, id: \.self) { Text($0.label).tag($0) }
+                }
+                .accessibilityLabel("Who can post")
+                Picker("Who can reply", selection: Binding(get: { replies }, set: {
+                    replies = $0
+                    repliesTouched = true
+                    applyModeration(team: team, channel: channel)
+                })) {
+                    ForEach(WhoCanReply.allCases, id: \.self) { Text($0.label).tag($0) }
+                }
+                .accessibilityLabel("Who can reply")
             }
             if let modError {
                 HStack(spacing: 6) {
@@ -225,23 +255,26 @@ struct ManageChannelSheet: View {
 
     /// This sheet has no Save: a picker change writes through the
     /// view model at once (which reverts its row on failure); the
-    /// pickers revert here to match.
+    /// pickers revert here to match. Only touched fields are sent.
     private func applyModeration(team: TeamItem, channel: TeamChannel) {
         let key = TeamsViewModel.moderationKey(teamID: team.teamId, channelID: channel.channelId)
-        let current = teams.moderation[key] ?? ChannelModeration()
-        let newPosts: WhoCanPost? = posts != current.posts ? posts : nil
-        let newReplies: WhoCanReply? = replies != current.replies ? replies : nil
-        guard newPosts != nil || newReplies != nil else { modError = nil; return }
+        let sentPosts: WhoCanPost? = postsTouched ? posts : nil
+        let sentReplies: WhoCanReply? = repliesTouched ? replies : nil
+        guard sentPosts != nil || sentReplies != nil else { modError = nil; return }
         modError = nil
         Task { @MainActor in
             let ok = await teams.updateModeration(teamID: team.teamId, channelID: channel.channelId,
-                                                  posts: newPosts, replies: newReplies)
+                                                  posts: sentPosts, replies: sentReplies)
             if !ok {
                 modError = teams.actionError ?? "Couldn't save moderation settings."
                 let reverted = teams.moderation[key] ?? ChannelModeration()
                 posts = reverted.posts
                 replies = reverted.replies
             }
+            // Consume the flags for values that survived: a touch that
+            // landed mid-flight still differs and stays pending.
+            if sentPosts == nil || posts == sentPosts { postsTouched = false }
+            if sentReplies == nil || replies == sentReplies { repliesTouched = false }
         }
     }
 

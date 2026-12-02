@@ -104,6 +104,13 @@ public final class TeamsViewModel: ObservableObject {
     /// Moderation settings per channel, keyed `"\(teamID)/\(channelID)"`
     /// (unknown fields nil = unmoderated default). TEAMMOD.
     @Published public private(set) var moderation: [String: ChannelModeration] = [:]
+    /// Channels with a KNOWN moderation baseline (a read landed): editors
+    /// hold until the key is here, so unknown/failed reads never render
+    /// as the "Everyone" default. TEAMMOD.
+    @Published public private(set) var moderationLoaded: Set<String> = []
+    /// Per-channel moderation write chains: a second write awaits the
+    /// first, so conflicting picker writes apply in order. TEAMMOD.
+    private var moderationWrites: [String: Task<Bool, Never>] = [:]
     /// Team privacy per team (unknown = unread). TEAMMOD.
     @Published public private(set) var visibility: [String: TeamPrivacy] = [:]
     /// Channels that vanished from the tree while known (deleted here
@@ -276,6 +283,8 @@ public final class TeamsViewModel: ObservableObject {
         ownershipFlight?.cancel()
         ownershipFlight = nil
         moderation = [:]
+        moderationLoaded = []
+        moderationWrites = [:]
         visibility = [:]
         teams = []
         teamsMutationEpoch &+= 1 // invalidate any in-flight fetch
@@ -663,6 +672,24 @@ public final class TeamsViewModel: ObservableObject {
         }).value else { return }
         guard gen == accountGeneration, account == owningAccountID else { return }
         if moderation[key] != got { moderation[key] = got }
+        moderationLoaded.insert(key)
+    }
+
+    /// Set one channel's moderation restrictions: serialized per
+    /// channel, so conflicting picker writes apply in order instead of
+    /// racing. Returns success.
+    @discardableResult
+    public func updateModeration(
+        teamID: String, channelID: String, posts: WhoCanPost?, replies: WhoCanReply?
+    ) async -> Bool {
+        let key = Self.moderationKey(teamID: teamID, channelID: channelID)
+        if let prior = moderationWrites[key] { _ = await prior.value }
+        let task = Task { await self.performModerationUpdate(
+            teamID: teamID, channelID: channelID, posts: posts, replies: replies) }
+        moderationWrites[key] = task
+        let ok = await task.value
+        if moderationWrites[key] == task { moderationWrites.removeValue(forKey: key) }
+        return ok
     }
 
     /// Set one channel's moderation restrictions: the row updates at
@@ -671,7 +698,7 @@ public final class TeamsViewModel: ObservableObject {
     /// before any network (the service allows moderation only on
     /// standard channels). Returns success.
     @discardableResult
-    public func updateModeration(
+    private func performModerationUpdate(
         teamID: String, channelID: String, posts: WhoCanPost?, replies: WhoCanReply?
     ) async -> Bool {
         guard canEditModeration(teamID: teamID) else {

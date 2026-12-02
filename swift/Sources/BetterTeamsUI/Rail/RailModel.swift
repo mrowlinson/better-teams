@@ -77,12 +77,12 @@ public final class RailModel {
 
     private func loadPersisted() {
         guard persist,
-              let data = UserDefaults.standard.data(forKey: Self.key(accountKey)),
+              let data = DemoUIStorage.shared.data(forKey: Self.key(accountKey)),
               let list = try? JSONDecoder().decode([RailEntry].self, from: data)
         else { return }
         // Pins saved from the retired Apps-list channel tabs: kept
         // when they open natively, else dropped (ChannelTabPins).
-        pinned = ChannelTabPins.apply(list, account: accountKey, defaults: .standard)
+        pinned = ChannelTabPins.apply(list, account: accountKey, defaults: DemoUIStorage.shared)
         if pinned != list { save() }
     }
 
@@ -137,7 +137,7 @@ public final class RailModel {
 
     private func save() {
         guard persist, let data = try? JSONEncoder().encode(pinned) else { return }
-        UserDefaults.standard.set(data, forKey: Self.key(accountKey))
+        DemoUIStorage.shared.set(data, forKey: Self.key(accountKey))
     }
 
     // MARK: web titles (the Apps library fills the directory)

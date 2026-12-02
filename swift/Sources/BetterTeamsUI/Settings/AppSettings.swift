@@ -24,8 +24,12 @@ final class AppSettings {
     private static var installed: AppSettings?
 
     /// Demo: every setting lives in `MemoryDefaults` (never `.standard`).
+    /// Also routes every other UI-layer persistence site (navigator,
+    /// calendar memory, rail, recents, frame autosaves) to the same
+    /// throwaway domain.
     static func useDemoStorage() {
         installed = AppSettings(defaults: MemoryDefaults())
+        DemoUIStorage.activateDemo()
     }
 
     /// The quick-composer hotkey ships ON (owner spec; the rebuild had
@@ -51,7 +55,7 @@ final class AppSettings {
     /// menu bar extra, foreground banner rule, hotkey).
     @ObservationIgnored var changes: AnyPublisher<Void, Never> { subject.eraseToAnyPublisher() }
 
-    /// General ▸ Show in menu bar (off by default, §9.2).
+    /// General ▸ Show in menu bar (on by default, §9.2).
     var showInMenuBar: Bool { didSet { save(showInMenuBar, Key.menuBar, oldValue) } }
     /// General ▸ Dock badge (on by default).
     var showDockBadge: Bool { didSet { save(showDockBadge, Key.dockBadge, oldValue) } }
@@ -65,7 +69,7 @@ final class AppSettings {
     /// shows a Channels section below the chats; tapping a channel
     /// selects it in the Teams section.
     var combinedChatsChannels: Bool { didSet { save(combinedChatsChannels, Key.combinedChatsChannels, oldValue) } }
-    /// Chats ▸ Quick composer (on by default): the global hotkey panel.
+    /// Chats ▸ Quick composer (on by default, §9.4): the global hotkey panel.
     var quickComposer: Bool { didSet { save(quickComposer, Key.quickComposer, oldValue) } }
     /// Appearance ▸ Glass-free (off by default): the control layer drops
     /// Liquid Glass for the plain standard look (`Chrome`), live.

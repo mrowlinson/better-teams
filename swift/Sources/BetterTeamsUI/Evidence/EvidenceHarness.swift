@@ -40,29 +40,47 @@ enum EvidenceHarness {
         if let name = query?["copilot"], let demo = CopilotDemoState(rawValue: name) {
             seedCopilot(wc, state: demo)
         }
-        let deadline = Date().addingTimeInterval(10)
-        let earliest = Date().addingTimeInterval(0.8)
+        // The viewer (if requested) opens here, once — never as a side
+        // effect of the readiness check below (message §10).
+        ImageViewerEvidence.prepare(wc, route: options.route)
+        // Monotonic budget (message §10): a wall-clock deadline shrinks
+        // under sleep and stretches under a busy runloop. Ticks are
+        // throttled to display rate — never a busy repost — and quiet
+        // counts only ticks where the stores are ready AND the window
+        // has a presented frame with nothing left to display (a real
+        // presentation signal, not N queue turns).
+        let start = ProcessInfo.processInfo.systemUptime
+        let deadline = start + 10
+        let earliest = start + 0.8
         var quiet = 0
         func tick() {
             guard let window = wc.window else { return }
             let signInWeb = (window.contentViewController as? SignInViewController)?.webSignIn
             let ready = storesReady(wc.model) && ImageViewerEvidence.ready(wc, route: options.route)
-                && signInWeb?.chrome.pageChecked != false
+                && signInWeb?.chrome.pageChecked != false && windowRendered(window)
             if ready {
-                window.displayIfNeeded()
                 quiet += 1
             } else {
                 quiet = 0
             }
-            if ready, quiet >= 3, Date() >= earliest {
+            let now = ProcessInfo.processInfo.systemUptime
+            if ready, quiet >= 3, now >= earliest {
                 emit(wc, options: options, settled: true)
-            } else if Date() >= deadline {
+            } else if now >= deadline {
                 emit(wc, options: options, settled: false)
             } else {
-                DispatchQueue.main.async { tick() }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0 / 30.0) { tick() }
             }
         }
         DispatchQueue.main.async { tick() }
+    }
+
+    /// Presentation signal for settle: the window is on screen and a
+    /// flush leaves nothing needing display.
+    private static func windowRendered(_ w: NSWindow) -> Bool {
+        guard w.isVisible else { return false }
+        w.displayIfNeeded()
+        return !w.viewsNeedDisplay
     }
 
     private static func storesReady(_ m: WindowModel) -> Bool {
@@ -91,54 +109,71 @@ enum EvidenceHarness {
     }
 
     private static func emit(_ wc: ShellWindowController, options: LaunchOptions, settled: Bool) {
-        // A presented sheet is its own window; capture it instead.
+        // One capture target (message §10): a presented sheet is its own
+        // window — the READY id and the PNG name the same window.
         let main = primaryWindow ?? wc.window
-        let win = (main?.attachedSheet ?? main)?.windowNumber ?? 0
-        if let root = wc.window?.contentView { revealTimelineHeaders(root) }
-        if let path = options.snapshotPath, let w = main {
+        let target = main?.attachedSheet ?? main
+        let win = target?.windowNumber ?? 0
+        if let path = options.snapshotPath, let w = target {
             // SHORTCUTS-R2: snapshot the READY window (the Help window
             // for help/shortcuts routes), not always the main shell.
-            // Web views snapshot asynchronously: READY only once written.
+            // Web views snapshot asynchronously: READY only once written
+            // (bounded: async snapshotting is inside the deadline).
             Task { @MainActor in
-                await snapshot(w, to: path)
-                ready(wc, options: options, settled: settled, main: main, win: win)
+                prepareForCapture(wc)
+                let ok = await snapshot(w, to: path)
+                ready(wc, options: options, settled: settled, main: target,
+                      win: target?.windowNumber ?? 0, snapshot: ok)
             }
             return
         }
-        ready(wc, options: options, settled: settled, main: main, win: win)
+        ready(wc, options: options, settled: settled, main: target, win: win, snapshot: nil)
+    }
+
+    /// Settle the display before a capture: reveal headers, drop focus
+    /// (no input-source badge in the shot), and hide badge windows.
+    private static func prepareForCapture(_ wc: ShellWindowController) {
+        if let root = wc.window?.contentView { revealTimelineHeaders(root) }
+        clearFirstResponders()
+        hideInputBadgeWindows()
+    }
+
+    /// A text field in a sheet/popover that takes first responder makes
+    /// the system draw its input-source badge (a bright white rounded
+    /// square, undimmed by the sheet scrim) over the composer: capture
+    /// with no field editing anywhere in the app.
+    private static func clearFirstResponders() {
+        for w in NSApp.windows { w.makeFirstResponder(nil) }
+    }
+
+    /// The text-input UI hosts (TUINSWindow, NSCampoLightweightUIHostWindow)
+    /// draw the input-source badge at the composer caret once a
+    /// popover/sheet is up, above the scrim: keep them ordered out
+    /// while the capture settles.
+    private static func hideInputBadgeWindows() {
+        for w in NSApp.windows {
+            let name = String(describing: type(of: w))
+            if name.hasPrefix("TUI") || name.contains("Campo") { w.orderOut(nil) }
+        }
     }
 
     private static func ready(_ wc: ShellWindowController, options: LaunchOptions, settled: Bool,
-                              main: NSWindow?, win: Int) {
-        // A text field in a sheet/popover that takes first responder makes
-        // the system draw its input-source badge (a bright white rounded
-        // square, undimmed by the sheet scrim) over the composer: capture
-        // with no field editing anywhere in the app.
-        for w in NSApp.windows { w.makeFirstResponder(nil) }
-        // The text-input UI hosts (TUINSWindow, NSCampoLightweightUIHostWindow)
-        // draw the input-source badge at the composer caret once a
-        // popover/sheet is up, above the scrim: keep them ordered out
-        // while the capture settles.
-        let hideBadge = {
-            for w in NSApp.windows {
-                let name = String(describing: type(of: w))
-                if name.hasPrefix("TUI") || name.contains("Campo") { w.orderOut(nil) }
-            }
-        }
-        hideBadge()
+                              main: NSWindow?, win: Int, snapshot: Bool?) {
+        prepareForCapture(wc)
         // R7: no polling timer. A newly exposed input-method badge window
         // is ordered out when it appears; the evidence process is one-shot
         // (killed after the capture), so the observer needs no removal.
         _ = NotificationCenter.default.addObserver(
             forName: NSWindow.didExposeNotification, object: nil, queue: .main) { _ in
-                MainActor.assumeIsolated { hideBadge() }
+                MainActor.assumeIsolated { hideInputBadgeWindows() }
             }
         EvidenceGeometry.append(wc, route: options.route, appearance: options.appearance)
         if options.dumpMenus, let bar = NSApp.mainMenu {
             print("EVIDENCE MENUS BEGIN\n\(MainMenu.dump(bar))EVIDENCE MENUS END")
         }
+        let snap = snapshot.map { $0 ? "snapshot=ok" : "snapshot=FAIL" } ?? "snapshot=-"
         print("EVIDENCE READY route=\(options.route ?? "-") appearance=\(options.appearance ?? "system") "
-            + "windowID=\(win) settled=\(settled)" + (main.map { " rect=\(captureRect($0))" } ?? "")
+            + "windowID=\(win) settled=\(settled) \(snap)" + (main.map { " rect=\(captureRect($0))" } ?? "")
             + " active=\(NSApp.isActive) isKeyWindow=\(main?.isKeyWindow ?? false)"
             + " sheetIsKeyWindow=\(main?.attachedSheet?.isKeyWindow ?? false)")
         fflush(stdout)
@@ -222,11 +257,59 @@ enum EvidenceHarness {
     /// permitted). Renders the window's frame view, titlebar included.
     /// `cacheDisplay` leaves a WKWebView blank (it paints out of
     /// process), so each visible web view's own `takeSnapshot` is drawn
-    /// over its visible rect.
-    static func snapshot(_ w: NSWindow, to path: String) async {
-        guard let frameView = w.contentView?.superview else { return }
+    /// over its visible rect. Bounded (message §10): web snapshots race
+    /// a timeout and the whole render races the snapshot budget, so
+    /// async snapshotting stays inside the settle deadline. Returns
+    /// false — and says so on stdout — on any missing bitmap, encoding
+    /// failure, or failed/partial write; never reports success for a
+    /// missing or stale PNG.
+    static func snapshot(_ w: NSWindow, to path: String) async -> Bool {
+        await withTaskGroup(of: Bool.self, returning: Bool.self) { group in
+            group.addTask { await Self.renderSnapshot(w, to: path) }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: 15_000_000_000)
+                return false
+            }
+            let result = await group.next() ?? false
+            group.cancelAll()
+            if !result {
+                print("EVIDENCE SNAPSHOT FAIL path=\(path)")
+                fflush(stdout)
+            }
+            return result
+        }
+    }
+
+    /// Atomically write PNG bytes: stage to a sibling temp file, verify
+    /// (nonempty, PNG magic, reads back), then move over the target, so
+    /// a crash or a partial write never leaves a stale PNG behind.
+    static func writeVerifiedPNG(_ png: Data, to path: String) throws {
+        enum SnapshotError: Error { case empty, writeFailed, verifyFailed }
+        guard !png.isEmpty, png.starts(with: [0x89, 0x50, 0x4E, 0x47]) else { throw SnapshotError.empty }
+        let target = URL(fileURLWithPath: path)
+        let staging = target.deletingLastPathComponent()
+            .appendingPathComponent(".\(target.lastPathComponent).\(ProcessInfo.processInfo.processIdentifier).part")
+        do {
+            try png.write(to: staging, options: .atomic)
+        } catch {
+            throw SnapshotError.writeFailed
+        }
+        guard let back = try? Data(contentsOf: staging), back == png else {
+            try? FileManager.default.removeItem(at: staging)
+            throw SnapshotError.verifyFailed
+        }
+        do {
+            _ = try FileManager.default.replaceItemAt(target, withItemAt: staging)
+        } catch {
+            try? FileManager.default.removeItem(at: staging)
+            throw SnapshotError.writeFailed
+        }
+    }
+
+    private static func renderSnapshot(_ w: NSWindow, to path: String) async -> Bool {
+        guard let frameView = w.contentView?.superview else { return false }
         let bounds = frameView.bounds
-        guard let rep = frameView.bitmapImageRepForCachingDisplay(in: bounds) else { return }
+        guard !bounds.isEmpty, let rep = frameView.bitmapImageRepForCachingDisplay(in: bounds) else { return false }
         frameView.cacheDisplay(in: bounds, to: rep)
         var shots: [(NSImage, NSRect)] = []
         for web in webViews(in: frameView) where !web.isHiddenOrHasHiddenAncestor {
@@ -234,7 +317,7 @@ enum EvidenceHarness {
             guard !visible.isEmpty else { continue }
             let config = WKSnapshotConfiguration()
             config.rect = visible
-            guard let image = try? await web.takeSnapshot(configuration: config) else { continue }
+            guard let image = await timedWebSnapshot(web, config: config) else { continue }
             var r = web.convert(visible, to: frameView)
             if frameView.isFlipped { r.origin.y = bounds.height - r.maxY }
             shots.append((image, r))
@@ -245,8 +328,28 @@ enum EvidenceHarness {
             for (image, r) in shots { image.draw(in: r) }
             NSGraphicsContext.restoreGraphicsState()
         }
-        guard let png = rep.representation(using: .png, properties: [:]) else { return }
-        try? png.write(to: URL(fileURLWithPath: path))
+        guard let png = rep.representation(using: .png, properties: [:]) else { return false }
+        do {
+            try writeVerifiedPNG(png, to: path)
+        } catch {
+            return false
+        }
+        return true
+    }
+
+    /// One web view's snapshot, bounded: a hung renderer cannot stall
+    /// the capture past its slice of the snapshot budget.
+    private static func timedWebSnapshot(_ web: WKWebView, config: WKSnapshotConfiguration) async -> NSImage? {
+        await withTaskGroup(of: NSImage?.self, returning: NSImage?.self) { group in
+            group.addTask { try? await web.takeSnapshot(configuration: config) }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: 5_000_000_000)
+                return nil
+            }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first
+        }
     }
 
     private static func webViews(in v: NSView) -> [WKWebView] {

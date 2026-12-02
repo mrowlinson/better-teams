@@ -24,7 +24,7 @@ final class ChannelWindowController: NSWindowController, NSWindowDelegate {
         app.openPopout(chatID: channel.channelId)
         let c = ChannelWindowController(model: m, app: app, team: team, channel: channel)
         open[channel.channelId] = c
-        if UserDefaults.standard.string(forKey: "NSWindow Frame ChannelWindow") == nil { c.window?.center() }
+        if !NSWindow.hasIsolatedSavedFrame("ChannelWindow", options: m.options) { c.window?.center() }
         PopOutPresenter.present(c)
     }
 
@@ -44,7 +44,7 @@ final class ChannelWindowController: NSWindowController, NSWindowDelegate {
         window.contentMinSize = NSSize(width: 360, height: 360)
         window.isRestorable = false
         window.tabbingMode = .disallowed
-        window.setFrameAutosaveName("ChannelWindow")
+        window.setIsolatedAutosaveName("ChannelWindow", options: m.options)
         super.init(window: window)
         window.delegate = self
     }

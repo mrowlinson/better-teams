@@ -482,13 +482,13 @@ public final class Navigator {
     private func persist() {
         guard !model.options.evidence else { return }
         guard let data = try? JSONEncoder().encode(nav.snapshot) else { return }
-        UserDefaults.standard.set(data, forKey: Self.defaultsKey(model.accountKey))
+        DemoUIStorage.shared.set(data, forKey: Self.defaultsKey(model.accountKey))
     }
 
     static func defaultsKey(_ account: String) -> String { AccountProfile.navKey(for: account) }
 
     static func loadPersisted(_ account: String) -> NavigationState? {
-        guard let data = UserDefaults.standard.data(forKey: defaultsKey(account)) else { return nil }
+        guard let data = DemoUIStorage.shared.data(forKey: defaultsKey(account)) else { return nil }
         return try? JSONDecoder().decode(NavigationState.self, from: data)
     }
 }

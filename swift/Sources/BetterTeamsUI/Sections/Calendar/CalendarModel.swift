@@ -42,11 +42,11 @@ struct CalendarSelection: Equatable {
         static let defaultsKey = "calendar.view"
 
         static var remembered: View {
-            UserDefaults.standard.string(forKey: defaultsKey).flatMap(View.init(route:)) ?? .week
+            DemoUIStorage.shared.string(forKey: defaultsKey).flatMap(View.init(route:)) ?? .week
         }
 
         static func remember(_ v: View) {
-            UserDefaults.standard.set(v.rawValue, forKey: defaultsKey)
+            DemoUIStorage.shared.set(v.rawValue, forKey: defaultsKey)
         }
     }
 

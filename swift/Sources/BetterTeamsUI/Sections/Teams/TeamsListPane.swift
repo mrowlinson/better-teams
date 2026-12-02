@@ -166,19 +166,33 @@ struct TeamsListPane: View {
         }
     }
 
+    /// Pinned rows for the outline (tested): a hidden team hides its
+    /// channels everywhere; a pin keeps a hidden channel visible.
+    static func pinnedRows(all: [TeamItem], prefs: ChannelPrefs) -> [PinnedChannel] {
+        prefs.pinned.compactMap { id in Self.locate(id, in: all) }
+            .filter { !prefs.isHidden($0.0.teamId) }
+            .map { PinnedChannel(team: $0.0, channel: $0.1) }
+    }
+
+    /// Folder-section rows (tested): hidden teams and hidden channels
+    /// stay out; hidden channels remain under the team's reveal row.
+    static func folderRows(all: [TeamItem], folderID: String, overrides: [String: String],
+                           prefs: ChannelPrefs) -> [PinnedChannel] {
+        all.flatMap { team in
+            team.channels
+                .filter { overrides[$0.channelId] == folderID && !prefs.isPinned($0.channelId)
+                    && !prefs.isHidden($0.channelId) && !prefs.isHidden(team.teamId) }
+                .map { PinnedChannel(team: team, channel: $0) }
+        }
+    }
+
     private func list(_ m: WindowModel) -> some View {
         let all = teams.teams
-        let pinned = prefs.pinned.compactMap { id in
-            Self.locate(id, in: all).map { PinnedChannel(team: $0.0, channel: $0.1) }
-        }
+        let pinned = Self.pinnedRows(all: all, prefs: prefs)
         // Channels moved into a section (a folder) list under its name,
         // after Pinned; pinned wins when both apply.
         let sections: [(ChatFolder, [PinnedChannel])] = folders.folders.compactMap { f in
-            let rows = all.flatMap { team in
-                team.channels
-                    .filter { folders.overrides[$0.channelId] == f.id && !prefs.isPinned($0.channelId) && !prefs.isHidden($0.channelId) }
-                    .map { PinnedChannel(team: team, channel: $0) }
-            }
+            let rows = Self.folderRows(all: all, folderID: f.id, overrides: folders.overrides, prefs: prefs)
             return rows.isEmpty ? nil : (f, rows)
         }
         let pinnedIDs = Set(pinned.map(\.id)).union(sections.flatMap { $0.1.map(\.id) })
@@ -310,15 +324,17 @@ struct TeamsListPane: View {
 
     @ViewBuilder
     private func teamMenu(_ team: TeamItem, _ m: WindowModel) -> some View {
+        let adminWhy = Self.teamAdminDisabled(teamID: team.teamId, teams: teams,
+                                              offline: m.connection == .offline)
         Button(prefs.isHidden(team.teamId) ? "Show" : "Hide") { run(TeamsCommands.hideTeam, team.teamId, m) }
         Button("Manage Team…") { run(TeamsCommands.manageMembers, team.teamId, m) }
         Button("Manage Tags…") { run(TeamsCommands.manageTags, team.teamId, m) }
+            .disabled(adminWhy != nil)
+            .help(adminWhy ?? "Rename tags and assign members")
         Button("Add Channel…") { run(TeamsCommands.createChannel, team.teamId, m) }
         Button("Get Link to Team") { run(TeamsCommands.teamLink, team.teamId, m) }
         Button("Mark All as Read") { run(TeamsCommands.markTeamRead, team.teamId, m) }
         Divider()
-        let adminWhy = Self.teamAdminDisabled(teamID: team.teamId, teams: teams,
-                                              offline: m.connection == .offline)
         Button("Edit Team…") { run(TeamsCommands.editTeam, team.teamId, m) }
             .disabled(adminWhy != nil)
             .help(adminWhy ?? "Rename, re-describe or change the team picture")
@@ -394,9 +410,9 @@ struct TeamsListPane: View {
         Button("Get Email Address") { run(TeamsCommands.channelEmail, id, m) }
             .disabled((located?.1.email ?? "").isEmpty)
             .help((located?.1.email ?? "").isEmpty ? "This channel has no email address." : "")
+        // Demo serves a native sheet (DemoWorkflowsAPI); live reports
+        // unavailable in its own pane. Never gated on demo here.
         Button("Workflows\u{2026}") { run(TeamsCommands.channelWorkflows, id, m) }
-            .disabled(m.options.demo)
-            .help(m.options.demo ? "Workflows open in Power Automate, which the demo doesn't reach." : "")
         Divider()
         let del = located.map { teams.permission(.delete, teamID: $0.0.teamId, channelID: id) }
             ?? .denied("This channel is no longer available.")

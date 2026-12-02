@@ -261,11 +261,15 @@ final class ChannelPrefs: ObservableObject {
     private let rules: RulesStore?
     let pins: PinnedChannelStore
     private var pinsChange: AnyCancellable?
+    private var rulesChange: AnyCancellable?
 
     init(pins: PinnedChannelStore, rules: RulesStore?, demo: Bool) {
         self.rules = demo ? nil : rules
         self.pins = pins
         pinsChange = pins.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
+        // Observe the live source itself: server rollbacks and Settings
+        // edits mutate the rules store, not this wrapper.
+        rulesChange = self.rules?.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
     }
 
     func isPinned(_ id: String) -> Bool { pins.isPinned(id) }
@@ -277,7 +281,6 @@ final class ChannelPrefs: ObservableObject {
     func setHidden(_ id: String, _ on: Bool) {
         guard isHidden(id) != on else { return }
         if let rules {
-            objectWillChange.send()
             rules.setHidden(chatID: id, hidden: on)
         } else if on {
             memHidden.insert(id)
@@ -291,7 +294,6 @@ final class ChannelPrefs: ObservableObject {
     func setLevel(_ id: String, _ l: ChatNotifyLevel) {
         guard level(id) != l else { return }
         if let rules {
-            objectWillChange.send()
             rules.setLevel(chatID: id, level: l)
         } else {
             memLevels[id] = l

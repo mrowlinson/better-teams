@@ -447,8 +447,16 @@ struct ThreadSummaryRow: View {
     let rootID: String
     let replies: Int
     let lastReply: String?
+    /// Displayed channel (the timeline's conversation): pop-outs share
+    /// the main model, so the shell selection must never be trusted.
+    var channelID: String?
     @Environment(\.windowModel) private var model
     @Environment(\.contentTextScale) private var scale
+
+    /// Thread selection for the displayed channel (tested).
+    static func threadSelection(teamID: String, channelID: String, rootID: String) -> SectionSelection {
+        TeamsSelection(teamID: teamID, channelID: channelID, threadID: rootID).selection
+    }
 
     var body: some View {
         let open = model.flatMap { TeamsSelection($0.nav.selection(in: .teams))?.threadID } == rootID
@@ -484,9 +492,14 @@ struct ThreadSummaryRow: View {
     }
 
     private func openThread() {
-        guard let model, var s = TeamsSelection(model.nav.selection(in: .teams)) else { return }
-        s.threadID = rootID
-        model.navigator?.select(s.selection, in: .teams)
+        // Bind to the DISPLAYED channel/root, not the shell selection:
+        // in a pop-out the shell may show another channel (or section).
+        // Threads render in the main inspector, so the main window is
+        // still the host — navigated to this exact thread.
+        guard let model, let chatID = channelID,
+              let (team, _) = TeamsListPane.locate(chatID, in: model.app?.teams.teams ?? []) else { return }
+        model.navigator?.select(Self.threadSelection(teamID: team.teamId, channelID: chatID, rootID: rootID),
+                                in: .teams)
         model.navigator?.setInspector(true, explicit: true)
     }
 }

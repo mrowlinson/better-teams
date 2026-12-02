@@ -173,7 +173,9 @@ struct ReactionPicker: View {
     static let columns = 8
     static let cell: CGFloat = 34
 
-    init(recents: [String] = ReactionRecents.load(), pick: @escaping (String) -> Void) {
+    init(recents: [String] = ReactionRecents.load(
+        defaults: DemoUIStorage.shared, accountID: DemoUIStorage.reactionsAccountID),
+        pick: @escaping (String) -> Void) {
         self.recents = recents
         self.pick = pick
     }

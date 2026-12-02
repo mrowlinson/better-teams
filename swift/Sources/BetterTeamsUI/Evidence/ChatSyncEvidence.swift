@@ -37,7 +37,7 @@ enum ChatSyncEvidence {
             emit("row", menuText(menu))
         case "message":
             Task {
-                guard await waitFor({ m.graph.conv.chatID == id && !m.graph.conv.messages.isEmpty }),
+                guard await EvidenceWait.waitFor({ m.graph.conv.chatID == id && !m.graph.conv.messages.isEmpty }),
                       let newest = m.graph.conv.messages.last else { return }
                 let row = MessageRowData(message: newest, showsHeader: true, send: .none, quote: nil,
                                          receipt: .none, translation: nil, isPinned: false, isSaved: false,
@@ -55,7 +55,7 @@ enum ChatSyncEvidence {
             // or gaps), once the pop-out's conversation has loaded (R7:
             // re-check per main-queue turn, no fixed sleeps).
             Task {
-                guard let w, await waitFor({
+                guard let w, await EvidenceWait.waitFor({
                     w.contentView.map { !timelines(in: $0).isEmpty } ?? false
                 }), let root = w.contentView else { return }
                 func r(_ v: NSView) -> String {
@@ -122,14 +122,4 @@ enum ChatSyncEvidence {
         return out
     }
 
-    /// Re-checks `ok` once per main-queue turn (the harness's settle idiom,
-    /// no sleeps, R7) until it holds or 3 s pass.
-    private static func waitFor(_ ok: @MainActor () -> Bool) async -> Bool {
-        let deadline = Date().addingTimeInterval(3)
-        while Date() < deadline {
-            if ok() { return true }
-            await withCheckedContinuation { c in DispatchQueue.main.async { c.resume() } }
-        }
-        return ok()
-    }
 }

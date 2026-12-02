@@ -28,7 +28,7 @@ final class CatchUpWindowController: NSWindowController, NSWindowDelegate {
         let c = CatchUpWindowController(model: m, app: app)
         shared = c
         // First open centers; later opens restore the saved frame.
-        if UserDefaults.standard.string(forKey: "NSWindow Frame CatchUpWindow") == nil { c.window?.center() }
+        if !NSWindow.hasIsolatedSavedFrame("CatchUpWindow", options: m.options) { c.window?.center() }
         c.showWindow(nil)
         c.window?.makeKeyAndOrderFront(nil)
     }
@@ -48,7 +48,7 @@ final class CatchUpWindowController: NSWindowController, NSWindowDelegate {
         window.contentMinSize = NSSize(width: 340, height: 360)
         window.isRestorable = false
         window.tabbingMode = .disallowed
-        window.setFrameAutosaveName("CatchUpWindow")
+        window.setIsolatedAutosaveName("CatchUpWindow", options: m.options)
         super.init(window: window)
         window.delegate = self
     }

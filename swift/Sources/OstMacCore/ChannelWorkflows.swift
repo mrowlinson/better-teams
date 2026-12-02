@@ -199,7 +199,8 @@ public final class ChannelWorkflowsStore: ObservableObject {
         actionError = nil
         do {
             workflows = try await api.list(teamID: teamID, channelID: channelID)
-            templates = (try? await api.templates()) ?? []
+            // A template-read failure must not wipe the known catalog.
+            if let fresh = try? await api.templates() { templates = fresh }
             state = .loaded
         } catch let e as ChannelWorkflowsError {
             switch e {
@@ -212,6 +213,7 @@ public final class ChannelWorkflowsStore: ObservableObject {
     }
 
     public func add(_ template: WorkflowTemplate) async {
+        guard !adding else { return }
         adding = true
         actionError = nil
         defer { adding = false }
@@ -238,8 +240,21 @@ public final class ChannelWorkflowsStore: ObservableObject {
             if let i = workflows.firstIndex(where: { $0.id == id }) { workflows[i] = w }
         } catch {
             actionError = Self.text(error)
-            // A failed run still records its attempt; refresh the row.
-            if let fresh = try? await api.list(teamID: teamID, channelID: channelID) { workflows = fresh }
+            // A failed run still records its attempt: merge the fresh
+            // rows by ID so newer local state is never clobbered.
+            if let fresh = try? await api.list(teamID: teamID, channelID: channelID) { merge(fresh) }
+        }
+    }
+
+    /// Merge fresh rows by workflow ID (known IDs update in place,
+    /// unknown IDs append); local rows the read omits are kept.
+    private func merge(_ fresh: [ChannelWorkflow]) {
+        for w in fresh {
+            if let i = workflows.firstIndex(where: { $0.id == w.id }) {
+                workflows[i] = w
+            } else {
+                workflows.append(w)
+            }
         }
     }
 

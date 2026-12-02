@@ -37,7 +37,7 @@ final class ChatWindowController: NSWindowController, NSWindowDelegate {
         open[id] = c
         if let prev, let w = c.window {
             w.setFrameTopLeftPoint(w.cascadeTopLeft(from: NSPoint(x: prev.frame.minX, y: prev.frame.maxY)))
-        } else if UserDefaults.standard.string(forKey: "NSWindow Frame \(autosaveName)") == nil {
+        } else if !NSWindow.hasIsolatedSavedFrame(autosaveName, options: m.options) {
             c.window?.center()
         }
         PopOutPresenter.present(c)
@@ -83,7 +83,7 @@ final class ChatWindowController: NSWindowController, NSWindowDelegate {
         window.setContentSize(size)
         // CHATSYNC3 R2: new name, so earlier 520 pt saved frames give way
         // to the toolbar's width.
-        window.setFrameAutosaveName(Self.autosaveName)
+        window.setIsolatedAutosaveName(Self.autosaveName, options: m.options)
         super.init(window: window)
         window.delegate = self
     }

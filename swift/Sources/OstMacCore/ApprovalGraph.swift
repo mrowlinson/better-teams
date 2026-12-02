@@ -60,12 +60,34 @@ public struct ApprovalGraph: Sendable {
     /// call sites never carry the host (allowlist lint).
     static let betaBase = "https://graph.microsoft.com/beta"
     static let itemsPath = "/solutions/approval/approvalItems"
-    /// Decoder for Graph DateTimeOffset fields.
+    /// Decoder for Graph DateTimeOffset fields. Graph returns both
+    /// `2026-11-10T15:20:00Z` and fractional `...:00.123Z`; the stock
+    /// `.iso8601` strategy rejects the latter, so try fractional first.
     public static func decoder() -> JSONDecoder {
         let d = JSONDecoder()
-        d.dateDecodingStrategy = .iso8601
+        d.dateDecodingStrategy = .custom { dec in
+            let s = try dec.singleValueContainer().decode(String.self)
+            if let date = Self.isoFractional.date(from: s) ?? Self.isoPlain.date(from: s) {
+                return date
+            }
+            throw DecodingError.dataCorruptedError(
+                in: try dec.singleValueContainer(),
+                debugDescription: "not an ISO8601 date: \(s)")
+        }
         return d
     }
+
+    private static let isoFractional: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+
+    private static let isoPlain: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
 
     var http: any ApprovalHTTP
     var token: @Sendable () throws -> String
@@ -75,11 +97,14 @@ public struct ApprovalGraph: Sendable {
         self.token = token
     }
 
-    /// Signed-in profile, URLSession transport.
+    /// Signed-in profile, URLSession transport. The profile is captured
+    /// at creation so the client stays bound to one account; callers
+    /// rebuild per account session (the store resets on switch).
     public static func production() -> ApprovalGraph {
-        ApprovalGraph(http: URLSessionApprovalHTTP()) {
+        let profile = CoreLocal.activeProfileID()
+        return ApprovalGraph(http: URLSessionApprovalHTTP()) {
             try CoreReads.graphToken(
-                profile: CoreLocal.activeProfileID(), code: "approvals", ctx: CoreReads.production())
+                profile: profile, code: "approvals", ctx: CoreReads.production())
         }
     }
 
@@ -93,15 +118,44 @@ public struct ApprovalGraph: Sendable {
 
     /// Graph `error.message` (or code) of a failed call.
     static func graphError(_ data: Data) -> String {
-        struct E: Decodable {
-            struct Inner: Decodable {
-                let code: String?
-                let message: String?
-            }
-            let error: Inner?
+        graphInner(data)?.message ?? graphInner(data)?.code ?? "request failed"
+    }
+
+    /// Graph `error.code` of a failed call (nil when absent/unparseable).
+    static func graphCode(_ data: Data) -> String? {
+        graphInner(data)?.code
+    }
+
+    private struct GraphInner: Decodable {
+        let code: String?
+        let message: String?
+    }
+
+    private struct GraphEnvelope: Decodable {
+        let error: GraphInner?
+    }
+
+    private static func graphInner(_ data: Data) -> GraphInner? {
+        (try? JSONDecoder().decode(GraphEnvelope.self, from: data))?.error
+    }
+
+    /// Split an auth failure into expired sign-in vs missing consent vs
+    /// role/permission. A 401 alone cannot decide: the trial probe saw
+    /// 401 for a missing scope, while an expired token also returns 401
+    /// (`InvalidAuthenticationToken`).
+    static func authFailure(status: Int, data: Data) -> String {
+        let code = graphCode(data) ?? ""
+        let message = (try? JSONDecoder().decode(GraphEnvelope.self, from: data))?.error?.message ?? ""
+        let expired = code == "InvalidAuthenticationToken"
+            || message.localizedCaseInsensitiveContains("expired")
+            || message.localizedCaseInsensitiveContains("lifetime")
+        if status == 401, expired {
+            return "approvals: the sign-in expired — sign in again, then retry."
         }
-        let e = try? JSONDecoder().decode(E.self, from: data)
-        return e?.error?.message ?? e?.error?.code ?? "request failed"
+        if status == 403, code == "Authorization_RequestDenied" {
+            return "approvals: the account lacks permission for approvals — an admin must grant the role, then retry."
+        }
+        return "approvals: the sign-in lacks ApprovalSolution.ReadWrite — ask the owner for admin consent, then retry."
     }
 
     /// Run one approvals operation; non-2xx throws a user-facing error
@@ -113,11 +167,11 @@ public struct ApprovalGraph: Sendable {
     public func execute(_ op: ApprovalOperation) throws -> Data {
         switch op {
         case .list:
-            return try request("GET", Self.itemsPath + "?$top=50&$orderby=createdDateTime desc", json: nil)
+            return try requestPaged("GET", Self.itemsPath + "?$top=50&$orderby=createdDateTime desc")
         case .get(let id):
             return try request("GET", Self.itemsPath + "/" + Self.encode(id), json: nil)
         case .responses(let id):
-            return try request("GET", Self.itemsPath + "/" + Self.encode(id) + "/responses?$top=100", json: nil)
+            return try requestPaged("GET", Self.itemsPath + "/" + Self.encode(id) + "/responses?$top=100")
         case .respond(let id, let response, let comments):
             var body: [String: Any] = ["response": response]
             if let comments, !comments.isEmpty { body["comments"] = comments }
@@ -141,6 +195,13 @@ public struct ApprovalGraph: Sendable {
             body = try JSONSerialization.data(withJSONObject: json, options: [.sortedKeys])
             headers["Content-Type"] = "application/json"
         }
+        return try perform(method, url: url, headers: headers, body: body)
+    }
+
+    /// Send one gated URL and map the status (401/403 split, no token echo).
+    private func perform(
+        _ method: String, url: URL, headers: [String: String], body: Data?
+    ) throws -> Data {
         let resp: ApprovalHTTPResponse
         do {
             resp = try http.send(method, url: url, headers: headers, body: body)
@@ -148,12 +209,53 @@ public struct ApprovalGraph: Sendable {
             throw CoreCallError.failed("approvals: \(method) failed: \(error.localizedDescription)")
         }
         if resp.status == 401 || resp.status == 403 {
-            throw CoreCallError.failed(
-                "approvals: the sign-in lacks ApprovalSolution.ReadWrite — ask the owner for admin consent, then retry.")
+            throw CoreCallError.failed(Self.authFailure(status: resp.status, data: resp.data))
         }
         guard (200 ... 299).contains(resp.status) else {
             throw CoreCallError.failed("approvals: HTTP \(resp.status) (\(Self.graphError(resp.data)))")
         }
         return resp.data
+    }
+
+    /// Collection GET with `@odata.nextLink` following. Next links are
+    /// absolute server-issued URLs: re-gate every one (HTTPS, Graph host
+    /// only) and bound the walk so a looping server cannot page forever.
+    /// Malformed pages throw instead of decoding as empty.
+    private func requestPaged(_ method: String, _ path: String) throws -> Data {
+        let full = Self.betaBase + path
+        guard let first = URL(string: full), first.host == "graph.microsoft.com" else {
+            throw CoreCallError.failed("approvals: bad Graph path")
+        }
+        let headers = ["Authorization": "Bearer \(try token())"]
+        var url: URL? = first
+        var values: [Any] = []
+        var pages = 0
+        while let pageURL = url {
+            pages += 1
+            guard pages <= 20 else {
+                throw CoreCallError.failed("approvals: too many result pages")
+            }
+            let data = try perform(method, url: pageURL, headers: headers, body: nil)
+            let obj: Any
+            do {
+                obj = try JSONSerialization.jsonObject(with: data)
+            } catch {
+                throw CoreCallError.failed("approvals: unreadable result page")
+            }
+            guard let dict = obj as? [String: Any], let value = dict["value"] as? [Any] else {
+                throw CoreCallError.failed("approvals: unexpected result shape")
+            }
+            values += value
+            if let next = dict["@odata.nextLink"] as? String, !next.isEmpty {
+                do {
+                    url = try CredentialedOrigin.validated(next, for: .graph)
+                } catch {
+                    throw CoreCallError.failed("approvals: refusing unsafe result page")
+                }
+            } else {
+                url = nil
+            }
+        }
+        return try JSONSerialization.data(withJSONObject: ["value": values])
     }
 }

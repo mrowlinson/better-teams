@@ -31,12 +31,15 @@ final class ApprovalStoreTests: XCTestCase {
     }
 
     static func model(
-        list: String? = nil, responses: String? = nil, localEdits: Bool = false
+        list: String? = nil, responses: String? = nil, localEdits: Bool = false,
+        itemFetcher: ApprovalStore.ItemFetcher? = nil,
+        respondSender: ApprovalStore.RespondSender? = nil
     ) -> ApprovalStore {
         ApprovalStore(
             listFetcher: { Data((list ?? "{\"value\":[" + itemJSON() + "]}").utf8) },
             responsesFetcher: { _ in Data((responses ?? "{\"value\":[]}").utf8) },
-            respondSender: { _, _, _ in Data() },
+            itemFetcher: itemFetcher,
+            respondSender: respondSender ?? { _, _, _ in Data() },
             cancelSender: { _ in Data() },
             localEdits: localEdits)
     }
@@ -187,6 +190,205 @@ final class ApprovalStoreTests: XCTestCase {
         }
         XCTAssertEqual(store.selected?.state, .canceled)
         XCTAssertFalse(store.selected?.canCancel == true)
+    }
+
+    // MARK: - msg-s9a regressions
+
+    func testDecodeSingleItemWithoutValueEnvelope() throws {
+        // A bare item (no `value` key) is one item, never an empty list.
+        let items = try ApprovalStore.decodeList(Data(Self.itemJSON().utf8))
+        XCTAssertEqual(items.count, 1)
+        XCTAssertEqual(items.first?.id, "a1")
+    }
+
+    func testDecodeMalformedResponsesThrows() {
+        // Malformed payloads propagate; they must not become silent [].
+        XCTAssertThrowsError(try ApprovalStore.decodeResponses(Data("{\"bogus\":1}".utf8)))
+        XCTAssertThrowsError(try ApprovalStore.decodeResponses(Data("{\"value\":{}}".utf8)))
+        XCTAssertThrowsError(try ApprovalStore.decodeResponses(Data("not json".utf8)))
+    }
+
+    func testDecodeFractionalTimestamps() throws {
+        // Graph returns fractional and plain ISO8601 side by side.
+        for stamp in ["2026-11-10T14:00:00.123Z", "2026-11-10T14:00:00Z"] {
+            let raw = Self.itemJSON().replacingOccurrences(of: "2026-11-10T14:00:00Z", with: stamp)
+            let item = try ApprovalGraph.decoder().decode(ApprovalItem.self, from: Data(raw.utf8))
+            XCTAssertNotNil(item.createdDateTime, stamp)
+        }
+    }
+
+    func testLatestResponseWinsByTimestampNotPosition() throws {
+        // Same responder twice, newer first: the newer decision stands.
+        let raw = """
+        {"value":[
+        {"id":"r2","response":"Approve","createdDateTime":"2026-11-10T16:00:00Z",
+        "responder":{"user":{"id":"u-oliver","displayName":"Oliver Grant"}}},
+        {"id":"r1","response":"Reject","createdDateTime":"2026-11-10T14:00:00Z",
+        "responder":{"user":{"id":"u-oliver","displayName":"Oliver Grant"}}}]}
+        """
+        let item = try ApprovalGraph.decoder().decode(
+            ApprovalItem.self, from: Data(Self.itemJSON().utf8))
+        let responses = try ApprovalStore.decodeResponses(Data(raw.utf8))
+        let status = ApprovalFlowStatus.compute(item: item, responses: responses)
+        XCTAssertEqual(status.rows[0].response, "Approve")
+        XCTAssertTrue(status.rows[0].isPositive)
+    }
+
+    func testUnknownStateAcceptsNoDecision() async throws {
+        let raw = Self.itemJSON().replacingOccurrences(of: "\"pending\"", with: "\"someday\"")
+        let store = Self.model(list: "{\"value\":[" + raw + "]}", localEdits: true)
+        await store.load()
+        XCTAssertEqual(store.items.first?.state, .unknown)
+        store.respond(id: "a1", response: "Approve")
+        // The guard rejects synchronously: no send is ever armed.
+        XCTAssertFalse(store.acting)
+        // Pin the fetch landing, then prove no decision was appended.
+        for _ in 0 ..< 50 {
+            if store.responsesByItem["a1"] != nil { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(store.responsesByItem["a1"], [])
+        XCTAssertEqual(store.items.first?.state, .unknown)
+    }
+
+    func testDemoRespondMatchesWaitingApproverByID() async throws {
+        let store = Self.model(localEdits: true)
+        await store.load()
+        store.respond(id: "a1", response: "Approve", comments: "OK")
+        for _ in 0 ..< 50 {
+            if store.selected?.isDecided == true { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        // Attributed to the waiting approver's stable id, never "You"
+        // (basic completes on the first decision; the id is what flows).
+        XCTAssertEqual(store.responsesByItem["a1"]?.last?.responder?.id, "u-oliver")
+        XCTAssertNotEqual(store.responsesByItem["a1"]?.last?.responder?.displayName, "You")
+        XCTAssertEqual(store.selected?.result, "Approved")
+    }
+
+    func testResponseFailureKeyedByItem() async throws {
+        struct Boom: Error {}
+        let store = ApprovalStore(
+            listFetcher: { Data("{\"value\":[]}".utf8) },
+            responsesFetcher: { _ in throw Boom() },
+            localEdits: true)
+        store.show(id: "a1")
+        for _ in 0 ..< 50 {
+            if store.responseErrors["a1"] != nil { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertNotNil(store.responseErrors["a1"])
+        XCTAssertNil(store.responsesByItem["a1"])
+        XCTAssertTrue(store.actionErrors.isEmpty)
+    }
+
+    func testResponseAbsentVsEmptySplit() async throws {
+        let store = Self.model(responses: "{\"value\":[]}")
+        XCTAssertNil(store.responsesByItem["a1"])
+        await store.load()
+        for _ in 0 ..< 50 {
+            if store.responsesByItem["a1"] != nil { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(store.responsesByItem["a1"], [])
+        XCTAssertNil(store.responseErrors["a1"])
+    }
+
+    func testLiveRespondReloadsAuthoritativeItem() async throws {
+        let doneItem = Self.itemJSON()
+            .replacingOccurrences(of: "\"pending\"", with: "\"completed\"")
+            .replacingOccurrences(of: "\"allowCancel\":true", with: "\"allowCancel\":false")
+        let store = Self.model(responses: Self.responsesJSON(), itemFetcher: { _ in Data(doneItem.utf8) })
+        await store.load()
+        XCTAssertEqual(store.items.first?.state, .pending)
+        store.respond(id: "a1", response: "Approve")
+        for _ in 0 ..< 50 {
+            if store.items.first?.state == .completed { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        // Authoritative server state, not a fabricated responder.
+        XCTAssertEqual(store.items.first?.state, .completed)
+        for _ in 0 ..< 50 {
+            if store.responsesByItem["a1"]?.isEmpty == false { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertTrue(store.responsesByItem["a1"]?.allSatisfy { $0.responder?.id != nil } == true)
+    }
+
+    // MARK: graph transport
+
+    private struct StubHTTP: ApprovalHTTP {
+        let handler: @Sendable (String, URL) -> ApprovalHTTPResponse
+        func send(_ method: String, url: URL, headers: [String: String], body: Data?) throws -> ApprovalHTTPResponse {
+            handler(method, url)
+        }
+    }
+
+    private func graph(status: Int, body: String) -> ApprovalGraph {
+        // swiftlint:disable:next force_unwrapping
+        let data = Data(body.utf8)
+        return ApprovalGraph(http: StubHTTP(handler: { _, _ in ApprovalHTTPResponse(status: status, data: data) })) {
+            "token"
+        }
+    }
+
+    private func failureMessage(_ error: Error) -> String? {
+        if case CoreCallError.failed(let m) = error { return m }
+        return nil
+    }
+
+    func testAuthFailureSplitsExpiredConsentRole() {
+        // Expired token: 401 + InvalidAuthenticationToken.
+        let expired = graph(status: 401, body:
+            "{\"error\":{\"code\":\"InvalidAuthenticationToken\",\"message\":\"Access token has expired.\"}}")
+        XCTAssertThrowsError(try expired.execute(.list)) {
+            XCTAssertTrue(self.failureMessage($0)?.contains("expired") == true, "\($0)")
+        }
+        // Missing scope on a 401 stays the consent story (trial probe).
+        let consent = graph(status: 401, body:
+            "{\"error\":{\"code\":\"AuthenticationFailed\",\"message\":\"required scope(s) or role(s) not present\"}}")
+        XCTAssertThrowsError(try consent.execute(.list)) {
+            XCTAssertTrue(self.failureMessage($0)?.contains("admin consent") == true, "\($0)")
+        }
+        // Missing role on a 403 is distinct from missing consent.
+        let role = graph(status: 403, body:
+            "{\"error\":{\"code\":\"Authorization_RequestDenied\",\"message\":\"Insufficient privileges.\"}}")
+        XCTAssertThrowsError(try role.execute(.list)) {
+            XCTAssertTrue(self.failureMessage($0)?.contains("lacks permission") == true, "\($0)")
+        }
+        // Other 403s stay the consent story.
+        let other = graph(status: 403, body: "{\"error\":{\"code\":\"Unknown\",\"message\":\"Denied.\"}}")
+        XCTAssertThrowsError(try other.execute(.list)) {
+            XCTAssertTrue(self.failureMessage($0)?.contains("admin consent") == true, "\($0)")
+        }
+    }
+
+    func testListFollowsValidatedNextLinks() throws {
+        let page1 = "{\"value\":[" + Self.itemJSON() + "],\"@odata.nextLink\":\"https://graph.microsoft.com/beta/x?$skiptoken=1\"}"
+        let page2 = "{\"value\":[" + Self.itemJSON().replacingOccurrences(of: "\"a1\"", with: "\"a2\"") + "]}"
+        var calls = 0
+        let stub = StubHTTP(handler: { _, _ in
+            calls += 1
+            // swiftlint:disable:next force_unwrapping
+            return ApprovalHTTPResponse(status: 200, data: Data((calls == 1 ? page1 : page2).utf8))
+        })
+        let graph = ApprovalGraph(http: stub) { "token" }
+        let data = try graph.execute(.list)
+        let items = try ApprovalStore.decodeList(data)
+        XCTAssertEqual(calls, 2)
+        XCTAssertEqual(items.map(\.id), ["a1", "a2"])
+    }
+
+    func testListRefusesUnsafeNextLink() {
+        let page1 = "{\"value\":[" + Self.itemJSON() + "],\"@odata.nextLink\":\"https://evil.example/x\"}"
+        let stub = StubHTTP(handler: { _, _ in
+            // swiftlint:disable:next force_unwrapping
+            ApprovalHTTPResponse(status: 200, data: Data(page1.utf8))
+        })
+        let graph = ApprovalGraph(http: stub) { "token" }
+        XCTAssertThrowsError(try graph.execute(.list)) {
+            XCTAssertTrue(self.failureMessage($0)?.contains("refusing unsafe result page") == true, "\($0)")
+        }
     }
 
     func testDecidedItemLocksActions() async {

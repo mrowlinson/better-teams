@@ -18,6 +18,21 @@ enum PopOutPresenter {
     }
 }
 
+extension NSWindow {
+    /// Frame autosave that never touches the real domain in demo or
+    /// evidence (message §10): live windows keep their per-account
+    /// autosaves; demo/evidence windows always open centered.
+    func setIsolatedAutosaveName(_ name: String, options: LaunchOptions) {
+        if !options.demo && !options.evidence { setFrameAutosaveName(name) }
+    }
+
+    /// A saved frame exists for `name` (demo/evidence never do).
+    static func hasIsolatedSavedFrame(_ name: String, options: LaunchOptions) -> Bool {
+        guard !options.demo && !options.evidence else { return false }
+        return UserDefaults.standard.string(forKey: "NSWindow Frame \(name)") != nil
+    }
+}
+
 /// One titled, resizable window per key, hosted like every other pane.
 @MainActor
 class PopOutWindowController: NSWindowController, NSWindowDelegate {
@@ -32,10 +47,10 @@ class PopOutWindowController: NSWindowController, NSWindowDelegate {
         window.contentMinSize = NSSize(width: 340, height: 300)
         window.isRestorable = false
         window.tabbingMode = .disallowed
-        window.setFrameAutosaveName(autosave)
+        window.setIsolatedAutosaveName(autosave, options: m.options)
         super.init(window: window)
         window.delegate = self
-        if UserDefaults.standard.string(forKey: "NSWindow Frame \(autosave)") == nil { window.center() }
+        if !NSWindow.hasIsolatedSavedFrame(autosave, options: m.options) { window.center() }
     }
 
     @available(*, unavailable)

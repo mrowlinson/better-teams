@@ -59,7 +59,7 @@ enum CallEvidence {
             m.navigator?.select(section: .calls)
             m.presentSheet(SheetRequest(CallsCommands.phoneSheet, in: .calls))
             Task { @MainActor in
-                guard await waitFor({ wc.window?.attachedSheet != nil }) else { return }
+                guard await EvidenceWait.waitFor({ wc.window?.attachedSheet != nil }) else { return }
                 EvidenceHarness.primaryWindow = wc.window?.attachedSheet
             }
         }
@@ -67,7 +67,7 @@ enum CallEvidence {
             // Evidence: the Clear Call History confirmation alert, once the
             // main window is up (R7: re-check per main-queue turn, no sleep).
             Task { @MainActor in
-                guard await waitFor({ wc.window?.isVisible == true }) else { return }
+                guard await EvidenceWait.waitFor({ wc.window?.isVisible == true }) else { return }
                 CallsSection.clearHistory(m)
             }
         }
@@ -89,7 +89,7 @@ enum CallEvidence {
             // ?scroll=0…1 scrolls the pane (tall panes; Notifications is ~2.5 screens).
             if let f = route.query["scroll"].flatMap(Double.init), let w = SettingsWindowController.shared.window {
                 Task { @MainActor in
-                    guard await waitFor({ w.isVisible }) else { return }
+                    guard await EvidenceWait.waitFor({ w.isVisible }) else { return }
                     scrollPane(in: w.contentView, to: f)
                 }
             }
@@ -239,48 +239,49 @@ enum CallEvidence {
             muted: s.controls.muted, cameraOn: s.controls.cameraOn, sharing: s.sharing)
         // Meeting video: remote tiles + self view (+ share).
         let count = s.meetingVideo.map { $0.tiles.count + 1 + (s.sharing ? 1 : 0) } ?? tiles.count
-        let g = TileGridLayout.grid(count: count, in: CGSize(width: max(0, stage.width - 32),
-                                                                  height: max(0, stage.height - 32)),
-                                    spacing: 8, aspect: 16.0 / 9.0)
+        let video = s.meetingVideo
+        // The layout the stage actually resolves (message §10): the same
+        // typed inputs `MeetingVideoStage` passes to `layout.resolve` —
+        // a grid is only reported for the grid, never for a spotlight.
+        let layout = videoLayout(sessionLayout: s.layout,
+                                 pinnedID: video?.pinnedID,
+                                 shareUp: video?.shareVideo != nil,
+                                 demoPresenting: video?.demoPresenting ?? false,
+                                 tileCount: count, stage: stage)
+        // Someone else's share (message §10): presenter, demo feed, or
+        // none — `sharing` below is the local leg only.
+        let remoteShare = video.flatMap { $0.presenter?.name }
+            ?? (video?.demoPresenting == true ? "demo" : "none")
         var out = " call[presentation=\(s.presentation.rawValue) joined=\(s.joined) connected=\(s.connected)"
             + " attached=\(s.stage.parent.map { String(describing: type(of: $0)) } ?? "none")"
-            + " stage=\(Int(stage.width))x\(Int(stage.height)) tiles=\(count) grid=\(g.columns)x\(g.rows)"
-            + " tile=\(Int(g.tile.width))x\(Int(g.tile.height)) indicator=\(s.indicatorText)"
+            + " stage=\(Int(stage.width))x\(Int(stage.height)) tiles=\(count)\(layout)"
+            + " indicator=\(s.indicatorText)"
             + " subtitle=\(s.statusLine) muted=\(s.controls.muted) sharing=\(s.sharing)"
-            + " popover=\(s.devices.isShown)"
+            + " remoteShare=\(remoteShare) popover=\(s.devices.isShown)"
         if let w = s.window?.window {
             let c = w.contentLayoutRect.size
             out += " window=\(Int(w.frame.width))x\(Int(w.frame.height)) content=\(Int(c.width))x\(Int(c.height))"
-            if let root = w.contentView?.superview {
-                out += " items[" + itemViewers(root).joined(separator: " ") + "]"
+            if let tb = w.toolbar {
+                out += " items[" + EvidenceGeometry.toolbarViewers(tb).named.joined(separator: " ") + "]"
             }
         }
         return out + "]"
     }
 
-    private static func itemViewers(_ v: NSView) -> [String] {
-        var found: [(String, CGRect)] = []
-        func walk(_ v: NSView) {
-            if String(describing: type(of: v)).contains("ItemViewer"), v.responds(to: NSSelectorFromString("item")),
-               let item = v.value(forKey: "item") as? NSToolbarItem, !item.isHidden {
-                let r = v.convert(v.bounds, to: nil)
-                if r.width > 0 { found.append((item.itemIdentifier.rawValue, r)) }
-            }
-            v.subviews.forEach(walk)
+    /// The stage's tile layout in numbers (test seam, pure): spotlight
+    /// names its focus tile; only the grid reports grid/tile geometry.
+    static func videoLayout(sessionLayout: MeetingLayoutMode, pinnedID: String?,
+                            shareUp: Bool, demoPresenting: Bool,
+                            tileCount: Int, stage: CGSize) -> String {
+        if sessionLayout.resolve(pinnedID: pinnedID, shareUp: shareUp, demoPresenting: demoPresenting) {
+            let focus = pinnedID ?? (shareUp || demoPresenting ? "share" : "speaker")
+            return " layout=spotlight focus=\(focus)"
         }
-        walk(v)
-        return found.sorted { $0.1.minX < $1.1.minX }.map { "\($0.0)@\(Int($0.1.minX))+\(Int($0.1.width))" }
-    }
-
-    /// Re-checks `ok` once per main-queue turn (the harness's settle idiom,
-    /// no sleeps, R7) until it holds or 3 s pass.
-    private static func waitFor(_ ok: @MainActor () -> Bool) async -> Bool {
-        let deadline = Date().addingTimeInterval(3)
-        while Date() < deadline {
-            if ok() { return true }
-            await withCheckedContinuation { c in DispatchQueue.main.async { c.resume() } }
-        }
-        return ok()
+        let g = TileGridLayout.grid(count: tileCount, in: CGSize(width: max(0, stage.width - 32),
+                                                                 height: max(0, stage.height - 32)),
+                                    spacing: 8, aspect: 16.0 / 9.0)
+        return " layout=grid grid=\(g.columns)x\(g.rows)"
+            + " tile=\(Int(g.tile.width))x\(Int(g.tile.height))"
     }
 
     static func focus(_ w: NSWindow?, over wc: ShellWindowController) {

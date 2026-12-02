@@ -79,7 +79,7 @@ final class ApprovalsSection: SectionProvider {
         case ApprovalsCommands.refresh:
             approvals.refresh()
         case ApprovalsCommands.approve, ApprovalsCommands.reject:
-            guard let item = Self.selectedItem(m), !item.isDecided else { return false }
+            guard let item = Self.selectedItem(m), !item.isDecided, !approvals.acting else { return false }
             let prompts = item.responsePrompts
             let response = c == ApprovalsCommands.approve
                 ? (prompts.first ?? "Approve")
@@ -98,7 +98,9 @@ final class ApprovalsSection: SectionProvider {
             return CommandValidation(enabled: true)
         case ApprovalsCommands.approve, ApprovalsCommands.reject:
             guard m.nav.section == section, m.nav.search == nil,
-                  let item = Self.selectedItem(m), !item.isDecided else { return .disabled }
+                  let item = Self.selectedItem(m),
+                  let approvals = m.app?.approvals,
+                  !item.isDecided, !approvals.acting else { return .disabled }
             let prompts = item.responsePrompts
             let title = c == ApprovalsCommands.approve
                 ? (prompts.first ?? "Approve") : (prompts.dropFirst().first ?? "Reject")
