@@ -59,8 +59,8 @@ public struct ChatMembersAddResponse: Decodable, Sendable {
 extension RustCore {
     /// Rename one group chat (blank clears the name). Blocking FFI.
     public static func renameChat(chatID: String, topic: String) throws -> ChatManageResponse {
-        try chatID.withCString { c in
-            try topic.withCString { t in try call(ostmac_chat_rename(c, t), as: ChatManageResponse.self) }
+        try chatID.withCheckedCString { c in
+            try topic.withCheckedCString { t in try call(ostmac_chat_rename(c, t), as: ChatManageResponse.self) }
         }
     }
 
@@ -71,9 +71,9 @@ extension RustCore {
     /// empty list (a false success for the caller).
     public static func addChatMembers(chatID: String, users: [String], history: ChatHistoryShare) throws -> [ChatMemberAddResult] {
         let json = String(decoding: try JSONEncoder().encode(users), as: UTF8.self)
-        let data: Data = try chatID.withCString { c in
-            try json.withCString { u in
-                try history.mode.withCString { m in
+        let data: Data = try chatID.withCheckedCString { c in
+            try json.withCheckedCString { u in
+                try history.mode.withCheckedCString { m in
                     guard let raw = ostmac_chat_members_add(c, u, m, history.days) else {
                         throw CoreCallError.failed("null from core")
                     }
@@ -96,12 +96,20 @@ extension RustCore {
     /// full success. Matching is case-insensitive (AAD ids, UPNs and
     /// emails all compare case-insensitively).
     static func reconcileAddResults(_ results: [ChatMemberAddResult]?, for users: [String]) -> [ChatMemberAddResult] {
-        let base = results ?? []
-        guard !base.isEmpty else {
+        // Exactly one outcome per canonical user: duplicate answers for
+        // one user collapse (first wins) so the caller never
+        // double-counts; missing refs fail loudly as unknown.
+        var seen = Set<String>()
+        var out: [ChatMemberAddResult] = []
+        for r in results ?? [] {
+            let key = r.user.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !key.isEmpty, seen.insert(key).inserted else { continue }
+            out.append(r)
+        }
+        guard !out.isEmpty else {
             return users.map { ChatMemberAddResult(user: $0, ok: false, error: "unknown") }
         }
-        var out = base
-        for u in users where !base.contains(where: { $0.user.caseInsensitiveCompare(u) == .orderedSame }) {
+        for u in users where !out.contains(where: { $0.user.caseInsensitiveCompare(u) == .orderedSame }) {
             out.append(ChatMemberAddResult(user: u, ok: false, error: "unknown"))
         }
         return out
@@ -109,8 +117,8 @@ extension RustCore {
 
     /// Remove one other person (MRI / UPN / AAD id) from a group chat.
     public static func removeChatMember(chatID: String, user: String) throws -> ChatManageResponse {
-        try chatID.withCString { c in
-            try user.withCString { u in try call(ostmac_chat_member_remove(c, u), as: ChatManageResponse.self) }
+        try chatID.withCheckedCString { c in
+            try user.withCheckedCString { u in try call(ostmac_chat_member_remove(c, u), as: ChatManageResponse.self) }
         }
     }
 }
@@ -239,6 +247,14 @@ extension ChatListViewModel {
         }
         let refs = GroupChat.userRefs(for: people)
         guard !refs.isEmpty else { return [] }
+        // Reject (don't silently drop) a partial set: anyone picked
+        // without a usable ref would otherwise vanish from the request
+        // while the UI shows them added to the pick list.
+        let unresolvable = people.filter { PersonChat.userRef(for: $0) == nil }.count
+        guard unresolvable == 0 else {
+            manageError = "Couldn't add people: \(unresolvable == 1 ? "1 person has" : "\(unresolvable) people have") no usable address."
+            return refs
+        }
         let service = manage
         manageError = nil
         let results: [ChatMemberAddResult]
@@ -266,8 +282,26 @@ extension ChatListViewModel {
                 manageError = (manageError ?? "") + " \(unknown == 1 ? "One person" : "\(unknown) people") had no result."
             }
         }
+        // Bind the mutation to this chat: a roster reused from another
+        // chat reloads to this one first (live refetch, demo reseed)
+        // instead of mutating the wrong roster.
+        if let roster, roster.chatID != chatID {
+            await roster.load(chatID: chatID)
+        }
+        // A chat that stopped being manageable mid-call must not take
+        // the mutation.
+        guard ChatManageRule.canManage(chat(id: chatID)) else {
+            manageError = "Couldn't add people: this chat can't be managed."
+            return refs
+        }
         if service.isDemo {
-            let added = people.filter { p in GroupChat.userRefs(for: [p]).allSatisfy { !failed.contains($0) } }
+            // Only people with at least one requested ref, all of which
+            // succeeded: the empty-ref vacuous truth must not mark a
+            // no-ref person added.
+            let added = people.filter { p in
+                let r = GroupChat.userRefs(for: [p])
+                return !r.isEmpty && r.allSatisfy { !failed.contains($0) }
+            }
             roster?.applyAdded(added.map {
                 ChatMember(mri: "8:orgid:\($0.userId ?? $0.id)", userId: $0.userId,
                            displayName: $0.displayName, email: $0.email)
@@ -280,8 +314,18 @@ extension ChatListViewModel {
 
     /// Remove one other person from a group chat, then refresh the roster
     /// (demo removes them in memory). Failure publishes `manageError`.
-    public func removeMember(chatID: String, member: ChatMember, roster: ChatRosterStore?) async -> Bool {
+    /// The stated non-self rule is enforced here, not just in the UI
+    /// gate: removing yourself is Leave, never Remove.
+    public func removeMember(chatID: String, member: ChatMember, roster: ChatRosterStore?,
+                             ownUserID: String? = nil) async -> Bool {
         guard ChatManageRule.canManage(chat(id: chatID)) else { return false }
+        if let own = RosterOwnership.normalized(ownUserID),
+           RosterOwnership.normalized(member.mri) == own
+            || RosterOwnership.normalized(member.userId) == own
+        {
+            manageError = "You can't remove yourself from the chat."
+            return false
+        }
         let service = manage
         let mri = member.mri
         manageError = nil
@@ -289,6 +333,13 @@ extension ChatListViewModel {
             try await Task.blocking { try service.removeMember(chatID, mri) }.value
         } catch {
             manageError = "Couldn't remove \(member.displayName.isEmpty ? "the person" : member.displayName): \(Self.message(for: error))"
+            return false
+        }
+        if let roster, roster.chatID != chatID {
+            await roster.load(chatID: chatID)
+        }
+        guard ChatManageRule.canManage(chat(id: chatID)) else {
+            manageError = "Couldn't remove \(member.displayName.isEmpty ? "the person" : member.displayName): this chat can't be managed."
             return false
         }
         if service.isDemo {

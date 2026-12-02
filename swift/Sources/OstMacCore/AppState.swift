@@ -1879,6 +1879,9 @@ public final class AppState: ObservableObject {
         feed.resetDedupe()
         openChatID = nil
         ownerMRI = nil
+        // Park the outgoing chat's unsent rows under the outgoing
+        // account before the re-stamp (same chat + account restores).
+        conv.stashPending()
         // review-acc1 A1: re-stamp the main conversation's explicit
         // account (its gated runner binds every op to this id).
         conv.accountID = id
@@ -3260,6 +3263,14 @@ public final class AppState: ObservableObject {
             newChatError = "No one to add."
             return nil
         }
+        // Reject (don't silently drop) a partial set: anyone picked
+        // without a usable ref would otherwise vanish while a 1:1 opens
+        // with whoever was left.
+        let unresolvable = people.filter { PersonChat.userRef(for: $0) == nil }.count
+        guard unresolvable == 0 else {
+            newChatError = "Couldn't start the chat: \(unresolvable == 1 ? "1 person has" : "\(unresolvable) people have") no usable address."
+            return nil
+        }
         if refs.count == 1, cleanTopic == nil, let person = people.first(where: { PersonChat.userRef(for: $0) != nil }) {
             guard let id = await resolveOneToOneChatID(for: person) else { return nil }
             jump(chatID: id, chatName: person.displayName)
@@ -3319,7 +3330,13 @@ public final class AppState: ObservableObject {
         }
         let target: CallTarget
         do {
-            target = try await CallTargetResolver.resolve(people: people, demo: isDemo)
+            let resolved = try await CallTargetResolver.resolveReporting(people: people, demo: isDemo)
+            guard resolved.dropped.isEmpty else {
+                let n = resolved.dropped.count
+                startCallError = "Couldn't start the call: \(n == 1 ? "1 person has" : "\(n) people have") no usable address."
+                return nil
+            }
+            target = resolved.target
         } catch CallTargetResolver.Failure.noOne {
             startCallError = "No one to call."
             return nil
@@ -3410,7 +3427,8 @@ public final class AppState: ObservableObject {
             let demo = isDemo
             // Separate tasks: tabs and roster fetch concurrently, as
             // the two view `.task`s they replace did.
-            Task { await tabs.load(chatID: id, demo: demo) }
+            let tabOwner = demo ? nil : accounts.activeID
+            Task { await tabs.load(chatID: id, demo: demo, accountID: tabOwner) }
             Task { await roster.load(chatID: id) }
         }
         // d2-send: opening a chat delivers its past-due queue items into
@@ -4516,10 +4534,11 @@ public final class AppState: ObservableObject {
         guard !isDemo, signedIn == true, !shutDown,
               let owner = accounts.activeID,
               !profileGate.isDesynchronized else { return }
-        guard let item = scheduled.items.first(where: { $0.id == id }) else { return }
-        // Only the owning account's items, and only this chat's queue
-        // (the sheet lists one chat; cross-chat ids never dispatch).
-        guard item.accountID == owner else { return }
+        // Claim through the store (not a bare list read): an item the
+        // timer batch already holds — or a second Send Now — finds
+        // nothing instead of double-dispatching. Foreign-owned and
+        // unknown ids never dispatch.
+        guard let item = scheduled.claimSingle(id: id, accountID: owner) else { return }
         Task { @MainActor [weak self] in
             guard let self else { return }
             await self.deliverScheduled(item, owner: owner)
@@ -4544,7 +4563,13 @@ public final class AppState: ObservableObject {
         guard Self.shouldDeliverScheduled(
             itemOwner: item.accountID, owner: owner, active: accounts.activeID,
             session: accountSessionID, signedIn: signedIn == true,
-            shutDown: shutDown, desync: profileGate.isDesynchronized, isDemo: isDemo) else { return }
+            shutDown: shutDown, desync: profileGate.isDesynchronized, isDemo: isDemo) else {
+            // Parked without dispatching: release the live token so the
+            // owner's next tick reclaims it verify-first. The row stays
+            // `.attempting` in the owner's file.
+            scheduled.releaseClaim(id: item.id)
+            return
+        }
         // msg-b02 B04: scheduled dispatch via the ambient coordinator —
         // feed pause inside the claim, verified restoration + restart.
         let ambient = makeAmbientRunner()
@@ -4594,7 +4619,9 @@ public final class AppState: ObservableObject {
         }
         // Rebound since claim (switch): settle the owner's file
         // directly. The live `scheduled` now serves another account
-        // and must not be touched.
+        // and must not be touched — except to release the live token
+        // the claim registered there, so the owner's next tick can
+        // reclaim the row if this settle missed it.
         let ownerStore = ScheduledSendStore(path: scheduled.path, accountID: owner)
         switch outcome {
         case .sent:
@@ -4604,6 +4631,7 @@ public final class AppState: ObservableObject {
         case .unknown(let err):
             ownerStore.noteFailure(id: item.id, message: "send status unknown: \(err)")
         }
+        scheduled.releaseClaim(id: item.id)
     }
 
     /// Bind the calendar store to the active account before any refresh

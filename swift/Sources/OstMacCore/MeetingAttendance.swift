@@ -81,7 +81,7 @@ public struct CoreMeetingAttendanceTransport: MeetingAttendanceTransport {
     }
 
     public func attendance(meetingID: String) throws -> [AttendanceEntry] {
-        let r = try meetingID.withCString {
+        let r = try meetingID.withCheckedCString {
             try RustCore.call(ostmac_meeting_attendance($0), as: Response.self)
         }
         guard r.ok, let entries = r.entries else {

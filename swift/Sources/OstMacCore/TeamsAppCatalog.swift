@@ -228,7 +228,7 @@ extension RustCore {
     /// Store search (blocking FFI + network). Read-only.
     public static func appSearch(profile: String?, query: String) throws -> TeamsAppSearchResponse {
         try withProfile(profile) { p in
-            try query.withCString { try call(ostmac_app_search_for(p, $0), as: TeamsAppSearchResponse.self) }
+            try query.withCheckedCString { try call(ostmac_app_search_for(p, $0), as: TeamsAppSearchResponse.self) }
         }
     }
 
@@ -237,8 +237,8 @@ extension RustCore {
     public static func teamAppDefinitions(profile: String?, teamID: String?, ids: [String]) throws -> TeamsAppSearchResponse {
         let json = String(data: (try? JSONEncoder().encode(ids)) ?? Data("[]".utf8), encoding: .utf8) ?? "[]"
         return try withProfile(profile) { p in
-            try (teamID ?? "").withCString { t in
-                try json.withCString { try call(ostmac_team_app_definitions_for(p, t, $0), as: TeamsAppSearchResponse.self) }
+            try (teamID ?? "").withCheckedCString { t in
+                try json.withCheckedCString { try call(ostmac_team_app_definitions_for(p, t, $0), as: TeamsAppSearchResponse.self) }
             }
         }
     }
@@ -246,14 +246,14 @@ extension RustCore {
     /// SharePoint site URLs (blocking FFI + network). Read-only.
     public static func appSites(profile: String?, groupID: String?) throws -> TeamsAppSites {
         try withProfile(profile) { p in
-            try (groupID ?? "").withCString { try call(ostmac_app_sites_for(p, $0), as: TeamsAppSites.self) }
+            try (groupID ?? "").withCheckedCString { try call(ostmac_app_sites_for(p, $0), as: TeamsAppSites.self) }
         }
     }
 
     /// Installs an app for the user. REMOTE WRITE: callers confirm first.
     public static func appInstall(profile: String?, appID: String) throws {
         _ = try withProfile(profile) { p in
-            try appID.withCString { try call(ostmac_app_install_for(p, $0), as: TeamsAppOK.self) }
+            try appID.withCheckedCString { try call(ostmac_app_install_for(p, $0), as: TeamsAppOK.self) }
         }
     }
 
@@ -266,7 +266,7 @@ extension RustCore {
     /// network on a cache miss: call off the main thread).
     public static func tokenForScope(profile: String?, scopes: String) throws -> TeamsAppToken {
         try withProfile(profile) { p in
-            try scopes.withCString { try call(ostmac_token_for_scope_for(p, $0), as: TeamsAppToken.self) }
+            try scopes.withCheckedCString { try call(ostmac_token_for_scope_for(p, $0), as: TeamsAppToken.self) }
         }
     }
 
@@ -275,9 +275,9 @@ extension RustCore {
     public static func naaToken(profile: String?, clientID: String, scopes: String,
                                 origin: String) throws -> TeamsAppToken {
         try withProfile(profile) { p in
-            try clientID.withCString { c in
-                try scopes.withCString { s in
-                    try origin.withCString { o in
+            try clientID.withCheckedCString { c in
+                try scopes.withCheckedCString { s in
+                    try origin.withCheckedCString { o in
                         try call(ostmac_naa_token_for(p, c, s, o), as: TeamsAppToken.self)
                     }
                 }
@@ -285,9 +285,11 @@ extension RustCore {
         }
     }
 
-    private static func withProfile<T>(_ profile: String?, _ body: (UnsafePointer<CChar>?) throws -> T) rethrows -> T {
+    // `throws` (not `rethrows`): the NUL check itself can throw even
+    // when the caller's body never does.
+    private static func withProfile<T>(_ profile: String?, _ body: (UnsafePointer<CChar>?) throws -> T) throws -> T {
         guard let profile else { return try body(nil) }
-        return try profile.withCString { try body($0) }
+        return try profile.withCheckedCString { try body($0) }
     }
 }
 

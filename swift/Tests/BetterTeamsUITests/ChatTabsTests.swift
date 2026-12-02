@@ -46,6 +46,22 @@ final class ChatTabsTests: XCTestCase {
         XCTAssertEqual(ChatTabCatalog.route(for: tabs[3], hasManifest: false), .web(URL(string: "https://example.com/r")!))
     }
 
+    func testBlankOrMalformedContentNeverHosts() {
+        // msg-p2d H12: a manifest match plus blank/malformed content is
+        // not a hosted app — no credential-capable host for unloadable
+        // addresses. Red pre-fix (any non-template string hosted).
+        func tab(content: String?) -> ChannelTab {
+            ChannelTab(id: "t", name: "T", appID: "a", contentURL: content)
+        }
+        for content: String? in [nil, "", "   ", "not a url", "ftp://x/y", "https://teams.microsoft.com/l/entity/wb"] {
+            let r = ChatTabCatalog.route(for: tab(content: content), hasManifest: true)
+            if case .hosted = r { XCTFail("hosted for \(content ?? "nil")") }
+        }
+        XCTAssertTrue(ChatTabCatalog.isHostableContent("https://app.example.com/x"))
+        XCTAssertFalse(ChatTabCatalog.isHostableContent(""))
+        XCTAssertFalse(ChatTabCatalog.isHostableContent("javascript:alert(1)"))
+    }
+
     func testFoldKeepsSelectedVisibleAndOverflowsRest() {
         let tabs = (1...5).map { ChannelTab(id: "t\($0)", name: "Tab \($0)", appID: "3p") }
         let layout = ChatTabLayout(kind: .meeting, tabs: tabs)

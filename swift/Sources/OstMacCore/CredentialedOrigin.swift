@@ -24,11 +24,18 @@ import Foundation
 /// redirect (or a related-domain response) could widen ambient credentials;
 /// token and upload sessions must carry nothing but their explicit headers.
 public enum CredentialedSession {
+    /// Bounded request deadline (60 s): reads never hang past it, and
+    /// the sync bridges layer their own timeout on top. The resource
+    /// deadline stays at the system default: a large single-shot upload
+    /// may legitimately run longer than any fixed cap.
+    public static let requestTimeout: TimeInterval = 60
+
     public static func configuration() -> URLSessionConfiguration {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.httpCookieAcceptPolicy = .never
         cfg.httpCookieStorage = nil
         cfg.urlCredentialStorage = nil
+        cfg.timeoutIntervalForRequest = requestTimeout
         return cfg
     }
 }

@@ -26,19 +26,26 @@ public protocol TeamsAuthFetcher: Sendable {
 }
 
 public struct URLSessionAuthFetcher: TeamsAuthFetcher {
+    // Intentionally reused process-lifetime transport: one delegate-backed
+    // session for all API reads, not one per read. Ephemeral (never
+    // .shared): no ambient cookies or credential storage, and the
+    // delegate revalidates every redirect (S1 + P2-B02: writes never
+    // follow cross-origin, reads only to service-valid targets on fresh
+    // credential-free requests). The session retains its delegate for
+    // its lifetime.
+    private static let sharedSession = URLSession(
+        configuration: CredentialedSession.configuration(),
+        delegate: CredentialedRedirectDelegate(
+            services: [.graph, .teams, .csa, .chat]),
+        delegateQueue: nil)
+
+    /// The reused transport (tests inject stub fetchers instead).
+    public static let shared = URLSessionAuthFetcher(session: sharedSession)
+
     private let session: URLSession
 
-    public init() {
-        // Own ephemeral session (never .shared): no ambient cookies or
-        // credential storage, and the delegate revalidates every redirect
-        // (S1 + P2-B02: writes never follow cross-origin, reads only to
-        // service-valid targets on fresh credential-free requests).
-        // The session retains its delegate for its lifetime.
-        session = URLSession(
-            configuration: CredentialedSession.configuration(),
-            delegate: CredentialedRedirectDelegate(
-                services: [.graph, .teams, .csa, .chat]),
-            delegateQueue: nil)
+    public init(session: URLSession? = nil) {
+        self.session = session ?? Self.sharedSession
     }
 
     public func send(
@@ -251,11 +258,21 @@ public enum TeamsAuthClient {
 
         /// One resumable-upload fragment to a pre-authenticated session
         /// URL: no Bearer [REDACTED] (Graph rejects authed fragment PUTs).
-        /// `start`/`end` are inclusive.
+        /// `start`/`end` are inclusive. The range must agree with the
+        /// chunk: a short/long fragment against its Content-Range would
+        /// corrupt the session, so disagreement throws before any send.
         public func driveSessionPut(
             uploadURL: String, chunk: Data, start: UInt64, end: UInt64,
             total: UInt64
         ) async throws -> AuthHTTPResponse {
+            guard start <= end, end < total,
+                  UInt64(chunk.count) == end - start + 1
+            else {
+                throw TeamsAuthError.http(
+                    "upload: Content-Range bytes \(start)-\(end)/\(total) " +
+                        "disagrees with a \(chunk.count)-byte chunk"
+                )
+            }
             let url = try CredentialedOrigin.validatedTransport(uploadURL)
             return try await checked(
                 fetcher.send(

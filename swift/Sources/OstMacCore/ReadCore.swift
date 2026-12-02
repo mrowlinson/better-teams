@@ -18,15 +18,22 @@ protocol ReadFetcher: Sendable {
 }
 
 /// URLSession-backed sync GET (semaphore bridge; production use).
-/// Own ephemeral session (never .shared): no ambient cookies or credential
-/// storage, and the delegate revalidates every redirect before a
-/// credential is forwarded (S1 + P2-B02).
+/// One intentionally reused ephemeral session (never .shared): no ambient
+/// cookies or credential storage, and the delegate revalidates every
+/// redirect before a credential is forwarded (S1 + P2-B02). A fresh
+/// delegate-backed session per read leaked sockets without bound.
 struct URLSessionReadFetcher: ReadFetcher {
-    private let session: URLSession = URLSession(
+    private static let sharedSession = URLSession(
         configuration: CredentialedSession.configuration(),
         delegate: CredentialedRedirectDelegate(
             services: [.graph, .csa, .chat]),
         delegateQueue: nil)
+
+    private let session: URLSession
+
+    init(session: URLSession? = nil) {
+        self.session = session ?? Self.sharedSession
+    }
 
     func get(url: URL, headers: [String: String]) throws -> ReadHTTPResponse {
         var req = URLRequest(url: url)
@@ -51,9 +58,24 @@ struct URLSessionReadFetcher: ReadFetcher {
 /// pool thread was such a waiter, the ops they waited on could not start
 /// or resume, and every Swift read in the app (chat list, conversation
 /// open) stalled until some blocking call elsewhere returned.
+///
+/// The wait is bounded (`timeout`, default 120 s): a wedged op fails
+/// the caller instead of parking its thread forever. This bounds the
+/// caller's wait, not the work — cancel the work (or bound it with a
+/// transport deadline) separately.
 enum SyncBridge {
     private final class Box<T>: @unchecked Sendable {
         var value: Result<T, Error>?
+    }
+
+    /// A wait deadline that expired while the bridged op still held the
+    /// caller's thread. Distinct from an op failure: the op keeps
+    /// running; only the wait ended.
+    public struct SyncBridgeTimeout: Error, Sendable, Equatable {
+        public let timeout: TimeInterval
+        public init(timeout: TimeInterval) {
+            self.timeout = timeout
+        }
     }
 
     /// Task executor on a concurrent GCD queue (threads outside the pool).
@@ -70,8 +92,14 @@ enum SyncBridge {
 
     static let executor = QueueExecutor()
 
+    /// Bounded wait (default 120 s): a wedged op throws
+    /// `SyncBridgeTimeout` instead of parking the caller's thread
+    /// forever. The op itself keeps running to completion (its result
+    /// is dropped); pair this with the underlying transport deadline
+    /// (URLSession request timeout) for the actual work bound.
     static func run<T: Sendable>(
-        _ op: @Sendable @escaping () async throws -> T
+        _ op: @Sendable @escaping () async throws -> T,
+        timeout: TimeInterval = 120
     ) throws -> T {
         let box = Box<T>()
         let sem = DispatchSemaphore(value: 0)
@@ -83,7 +111,9 @@ enum SyncBridge {
             }
             sem.signal()
         }
-        sem.wait()
+        guard sem.wait(timeout: .now() + timeout) == .success else {
+            throw SyncBridgeTimeout(timeout: timeout)
+        }
         return try box.value!.get()
     }
 }
@@ -210,7 +240,7 @@ public enum CoreReads {
         )
         return ReadContext(
             store: store, http: URLSessionReadFetcher(),
-            refresher: URLSessionTokenFetcher(), now: { TokenStatus.nowSecs() },
+            refresher: URLSessionTokenFetcher.shared, now: { TokenStatus.nowSecs() },
             meetingChatSettings: .shared
         )
     }

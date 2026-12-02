@@ -22,12 +22,17 @@ public enum GroupChat {
     }
 
     /// Untitled group name: first names joined ("Ava, Tom and Megan"),
-    /// as Teams labels topic-less groups.
+    /// as Teams labels topic-less groups. Duplicate display names
+    /// collapse (case-insensitive, pick order kept): picking the same
+    /// person twice must not print them twice.
     public static func defaultName(for people: [TeamMember]) -> String {
+        var seen = Set<String>()
         let names = people.map { p -> String in
             let full = p.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
             return full.split(separator: " ").first.map(String.init) ?? full
-        }.filter { !$0.isEmpty }
+        }.filter {
+            !$0.isEmpty && seen.insert($0.lowercased()).inserted
+        }
         switch names.count {
         case 0: return "Group chat"
         case 1: return names[0]

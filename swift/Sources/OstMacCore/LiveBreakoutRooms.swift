@@ -263,9 +263,9 @@ public struct CoreLiveBreakoutTransport: LiveBreakoutTransport {
     }
 
     private func call<R: Decodable>(op: String, coords: BreakoutCoords, args: String, as: R.Type) throws -> R {
-        try op.withCString { o in
-            try coords.jsonString.withCString { c in
-                try args.withCString { a in
+        try op.withCheckedCString { o in
+            try coords.jsonString.withCheckedCString { c in
+                try args.withCheckedCString { a in
                     try RustCore.call(ostmac_breakout_call(o, c, a), as: R.self)
                 }
             }
@@ -396,9 +396,9 @@ public enum BreakoutRequestPreview {
     }
 
     public static func preview(op: String, coords: BreakoutCoords, argsJSON: String) throws -> Preview {
-        try op.withCString { o in
-            try coords.jsonString.withCString { c in
-                try argsJSON.withCString { a in
+        try op.withCheckedCString { o in
+            try coords.jsonString.withCheckedCString { c in
+                try argsJSON.withCheckedCString { a in
                     try RustCore.call(ostmac_breakout_request(o, c, a), as: Preview.self)
                 }
             }

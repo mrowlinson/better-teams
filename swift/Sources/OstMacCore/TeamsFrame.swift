@@ -142,11 +142,14 @@ public enum TeamsFrameConfig {
 
     /// Escape decision matrix (pure; the coordinator executes it).
     /// Allowed → pass. Non-allowlisted top-level nav → yank (cancel +
-    /// Open-in-Browser offer). Non-allowlisted subframe (app iframes,
-    /// CDNs) → log + allow (yanking iframes would break apps).
+    /// Open-in-Browser offer). Non-allowlisted HTTPS subframe (app
+    /// iframes, CDNs) → log + allow (yanking iframes would break apps).
+    /// Any other subframe scheme (javascript:, data:, file:, …) → yank:
+    /// only web origins may load, never opaque/app schemes.
     public static func escapeDecision(url: URL, isMainFrame: Bool) -> TeamsFrameEscapeDecision {
         if isAllowed(url) { return .allow }
-        return isMainFrame ? .yank : .allowLogged
+        if isMainFrame { return .yank }
+        return url.scheme?.lowercased() == "https" ? .allowLogged : .yank
     }
 
     /// Popup intercept: only target-less opens (window.open / _blank,
@@ -678,10 +681,16 @@ public final class TeamsFrameStore: ObservableObject {
         }
     }
 
-    /// Catalog URL entry: validate lightly, load in the SAME frame.
+    /// Catalog URL entry: policy-checked at storage, load in the SAME
+    /// frame. Only an allowlisted page may be stored — a merely
+    /// parseable URL (javascript:, file:, off-list host) never reaches
+    /// the registry, not just the load path.
     public func loadCustomURL(_ raw: String) {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, URL(string: trimmed) != nil else {
+        guard !trimmed.isEmpty,
+              let url = URL(string: trimmed),
+              TeamsFrameConfig.isAllowed(url)
+        else {
             // Redacted template: the raw string is user-typed input.
             print("[teams-frame] BAD CUSTOM URL: \(Log.pathTemplate(raw))")
             return
@@ -714,7 +723,11 @@ public final class TeamsFrameStore: ObservableObject {
         // first-appear deep link survives its own account's bind.
         if !launchURLApplied {
             launchURLApplied = true
-            if let launch = launchURL, launch != TeamsFrameConfig.defaultURL {
+            // Command-line launch URL: same storage-time policy as the
+            // catalog entry — a non-allowlisted flag value never becomes
+            // the frame URL.
+            if let launch = launchURL, launch != TeamsFrameConfig.defaultURL,
+               let url = URL(string: launch), TeamsFrameConfig.isAllowed(url) {
                 customURLString = launch
             }
         }

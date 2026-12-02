@@ -15,7 +15,7 @@ public enum TranscriptsCore {
 
     /// One transcripts search window.
     public static func search(query: String, limit: Int32 = 50) throws -> TranscriptsSearchResponse {
-        try query.withCString { ptr in
+        try query.withCheckedCString { ptr in
             try RustCore.call(
                 ostmac_transcripts_search(ptr, limit),
                 as: TranscriptsSearchResponse.self)

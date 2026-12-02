@@ -44,8 +44,8 @@ public struct RustLobbyControl: MeetingLobbyControl {
 
 extension RustCore {
     static func callLobbyAdmit(id: String, name: String) throws -> LobbyActionResult {
-        try id.withCString { i in
-            try name.withCString { n in try call(ostmac_call_lobby_admit(i, n), as: LobbyActionResult.self) }
+        try id.withCheckedCString { i in
+            try name.withCheckedCString { n in try call(ostmac_call_lobby_admit(i, n), as: LobbyActionResult.self) }
         }
     }
 
@@ -54,8 +54,8 @@ extension RustCore {
     }
 
     static func callLobbyDeny(id: String, name: String) throws -> LobbyActionResult {
-        try id.withCString { i in
-            try name.withCString { n in try call(ostmac_call_lobby_deny(i, n), as: LobbyActionResult.self) }
+        try id.withCheckedCString { i in
+            try name.withCheckedCString { n in try call(ostmac_call_lobby_deny(i, n), as: LobbyActionResult.self) }
         }
     }
 }

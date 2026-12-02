@@ -51,7 +51,7 @@ public struct CoreMeetingRecapTransport: MeetingRecapTransport {
     }
 
     public func sources(threadID: String) throws -> MeetingRecapSources {
-        let r = try threadID.withCString { try RustCore.call(ostmac_meeting_recap_sources($0), as: SourcesResponse.self) }
+        let r = try threadID.withCheckedCString { try RustCore.call(ostmac_meeting_recap_sources($0), as: SourcesResponse.self) }
         return Self.sources(from: r)
     }
 
@@ -69,11 +69,11 @@ public struct CoreMeetingRecapTransport: MeetingRecapTransport {
     }
 
     public func recording(_ target: MeetingFileTarget) throws -> RecordingItem {
-        try target.json.withCString { try RustCore.call(ostmac_meeting_recap_recording($0), as: RecordingResponse.self) }.item
+        try target.json.withCheckedCString { try RustCore.call(ostmac_meeting_recap_recording($0), as: RecordingResponse.self) }.item
     }
 
     public func transcript(_ target: MeetingFileTarget) throws -> Data? {
-        let r = try target.json.withCString {
+        let r = try target.json.withCheckedCString {
             try RustCore.call(ostmac_meeting_recap_transcript($0), as: TranscriptResponse.self)
         }
         // Absent is nil; found without content is a protocol error,
@@ -86,13 +86,13 @@ public struct CoreMeetingRecapTransport: MeetingRecapTransport {
     }
 
     public func notesText(_ notes: MeetingNotesRef) throws -> String? {
-        let r = try notes.json.withCString { try RustCore.call(ostmac_meeting_recap_notes($0), as: NotesResponse.self) }
+        let r = try notes.json.withCheckedCString { try RustCore.call(ostmac_meeting_recap_notes($0), as: NotesResponse.self) }
         return r.html.map { LoopNotesText.plain(fromHTML: $0) }
     }
 
     public func intelligentRecap(threadID: String, fileURL: String?) throws -> MeetingAIRecap? {
-        let r = try threadID.withCString { t in
-            try (fileURL ?? "").withCString { f in
+        let r = try threadID.withCheckedCString { t in
+            try (fileURL ?? "").withCheckedCString { f in
                 try RustCore.call(ostmac_meeting_recap_ai(t, f), as: AIResponse.self)
             }
         }

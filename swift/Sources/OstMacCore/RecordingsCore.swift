@@ -15,7 +15,7 @@ public enum RecordingsCore {
 
     /// One recordings search window.
     public static func search(query: String, limit: Int32 = 50) throws -> RecordingsSearchResponse {
-        try query.withCString { ptr in
+        try query.withCheckedCString { ptr in
             try RustCore.call(
                 ostmac_recordings_search(ptr, limit),
                 as: RecordingsSearchResponse.self)

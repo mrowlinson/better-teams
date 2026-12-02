@@ -357,7 +357,13 @@ extension FramePage: WKDownloadDelegate {
             let leaf = n == 1 ? (ext.isEmpty ? base : "\(base).\(ext)")
                               : (ext.isEmpty ? "\(base) \(n)" : "\(base) \(n).\(ext)")
             let dest = dir.appendingPathComponent(leaf)
-            let fd = dest.path.withCString { open($0, O_CREAT | O_EXCL | O_WRONLY, 0o600) }
+            // NUL in the path fails closed (no file ever created).
+            let fd: Int32
+            do {
+                fd = try dest.path.withCheckedCString { open($0, O_CREAT | O_EXCL | O_WRONLY, 0o600) }
+            } catch {
+                return nil
+            }
             guard fd >= 0 else {
                 if errno == EEXIST { continue }
                 return nil
@@ -656,6 +662,15 @@ public final class FrameHost {
             return
         }
         let l = nativeLaunch(launch)
+        // Storage-time policy: an unloadable expanded address never
+        // takes the credential-capable native host. Site-placeholder
+        // templates still pending lookup are rehosted after `ensureSites`.
+        if hostedURL(l).absoluteString == "about:blank", !TeamsJSPolicy.needsSite(l) {
+            leaveNativeHost(key)
+            failures[launch.appID.lowercased()] = "The app's content address is invalid."
+            register(key, url: URL(string: "about:blank")!, title: title)
+            return
+        }
         if let cur = hosted[key.raw], pages[key.raw] != nil, cur == l {
             // Unchanged launch: keep the resident bridge, still refresh
             // the title.
@@ -953,6 +968,13 @@ public final class FrameHost {
     /// Rebuilds a page's view in place, natively on `l`'s transport.
     private func rehost(_ key: FrameKey, native l: TeamsAppLaunch) {
         guard let p = pages[key.raw] else { return }
+        // Same storage-time policy as registration: never rehost an
+        // unloadable address into the credential-capable native host.
+        if hostedURL(l).absoluteString == "about:blank", !TeamsJSPolicy.needsSite(l) {
+            failures[l.appID.lowercased()] = "The app's content address is invalid."
+            fail(key, why: "invalid content address")
+            return
+        }
         hostChecks[key.raw] = nil
         blankChecks[key.raw] = nil
         hosted[key.raw] = l

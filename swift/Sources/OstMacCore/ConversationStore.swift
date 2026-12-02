@@ -276,6 +276,9 @@ public final class ConversationStore: ObservableObject {
         // reload keeps its rows: they seed the arrival journal so the
         // fresh page merges over them instead of dropping them (D5).
         let changed = self.chatID != chatID
+        // The outgoing chat's unsent rows park first (restored only by
+        // the same chat under the same account).
+        if changed { stashPending() }
         self.chatID = chatID
         if changed {
             self.chatName = chatName
@@ -325,6 +328,10 @@ public final class ConversationStore: ObservableObject {
             // name). Same-chat reloads keep the flag they had.
             if changed { didLoad = false }
         }
+        // Parked unsent rows for this exact (account, chat) come back
+        // now, so retry metadata survives a switch/close/reopen; rows
+        // the server settled meanwhile stay skipped (no duplicates).
+        restoreParked()
         let seekID = seek
         let hop = coreHop
         Task {
@@ -552,11 +559,62 @@ public final class ConversationStore: ObservableObject {
         arrivalJournal.append(row)
     }
 
+    /// Parked unsent work across a context switch, keyed by account +
+    /// chat. `clearThreadState` drops delivery metadata by design; the
+    /// park keeps the user's own unsent rows (pending/failed bubbles +
+    /// their requests) so returning to the same chat under the same
+    /// account restores retry — never another chat, never another
+    /// account. Memory-only (a relaunch starts clean); entries land only
+    /// for chats that actually had unsent work.
+    private struct ParkedSend {
+        var rows: [ChatMessage]
+        var outgoing: [String: OutgoingSend]
+        var failed: Set<String>
+    }
+
+    private var parkedSends: [String: ParkedSend] = [:]
+
+    private static func parkKey(account: String?, chat: String) -> String {
+        "\(account ?? "")\u{1F}\(chat)"
+    }
+
+    /// Park this chat's unsent rows + retry metadata. Callers invoke it
+    /// while `chatID`/`accountID` still name the outgoing chat (open
+    /// before reassigning, close before nil-ing, switch before the new
+    /// account binds).
+    public func stashPending() {
+        guard let chat = chatID, !chat.isEmpty else { return }
+        let local = messages.filter { SendReconcile.isLocalRow($0) || failedIDs.contains($0.id) }
+        guard !local.isEmpty || !outgoing.isEmpty || !failedIDs.isEmpty else { return }
+        parkedSends[Self.parkKey(account: accountID, chat: chat)] = ParkedSend(
+            rows: local, outgoing: outgoing, failed: failedIDs)
+    }
+
+    /// Restore this chat's parked unsent rows (same account + chat
+    /// only): rows the server settled meanwhile (same id or same client
+    /// message id) are skipped, never duplicated. Consumes the entry.
+    private func restoreParked() {
+        guard let chat = chatID, !chat.isEmpty else { return }
+        guard let p = parkedSends.removeValue(forKey: Self.parkKey(account: accountID, chat: chat)) else { return }
+        let ids = Set(messages.map(\.id))
+        let cmids = Set(messages.compactMap(\.clientMessageID))
+        for row in p.rows {
+            if ids.contains(row.id) { continue }
+            if let c = row.clientMessageID, !c.isEmpty, cmids.contains(c) { continue }
+            messages.append(row)
+        }
+        let have = Set(messages.map(\.id))
+        for (k, v) in p.outgoing where have.contains(k) { outgoing[k] = v }
+        failedIDs.formUnion(p.failed.intersection(have))
+    }
+
     /// D6: drop per-thread delivery/view metadata on context change
     /// (chat switch, close, account switch). Stale failed/pending rows,
     /// undo/forward state, fades, journals and poll budgets must never
     /// leak into the next thread. Session diagnostics (seek counters,
     /// `lastMissedID`) and generations survive — they are not per-thread.
+    /// (Unsent rows themselves survive via `stashPending`/`restoreParked`
+    /// when the same chat reopens under the same account.)
     private func clearThreadState() {
         failedIDs = []; deleteFailedIDs = []
         outgoing = [:]
@@ -740,8 +798,10 @@ public final class ConversationStore: ObservableObject {
     /// Close the thread (selection cleared, chat left): drop the id,
     /// bubbles, and pending state. The generation bump cancels in-flight
     /// opens, so stale completions can't repopulate a dead thread.
+    /// Unsent rows park (same chat + account reopens restore retry).
     public func close() {
         persistHistory()
+        stashPending()
         openGeneration += 1
         chatID = nil
         chatName = nil
@@ -756,6 +816,8 @@ public final class ConversationStore: ObservableObject {
         // D6: failed/pending rows, undo/forward state, fades, journals,
         // poll budgets and D7/D8 mutation claims die with the thread
         // (never leak into the next open) — all inside clearThreadState.
+        // The unsent rows themselves were parked above and return only
+        // with the same chat under the same account.
         clearThreadState()
         replyTarget = nil
         jumpTargetID = nil
@@ -984,9 +1046,16 @@ public final class ConversationStore: ObservableObject {
     }
 
     /// Pure prepend: older page first, existing ids win on overlap.
+    /// Duplicates inside the page itself collapse too (first wins): an
+    /// in-page repeat must not survive beside its twin.
     public static func prepend(_ older: [ChatMessage], to list: [ChatMessage]) -> [ChatMessage] {
-        let known = Set(list.map(\.id))
-        return older.filter { !known.contains($0.id) } + list
+        var seen = Set(list.map(\.id))
+        var out: [ChatMessage] = []
+        out.reserveCapacity(older.count)
+        for m in older where seen.insert(m.id).inserted {
+            out.append(m)
+        }
+        return out + list
     }
 
     /// View helper: open once when the host set chatID but never loaded.
@@ -1122,8 +1191,10 @@ public final class ConversationStore: ObservableObject {
     }
 
     /// One-line quote preview: collapsed whitespace, 120 chars + `…`.
-    /// Pure so the bubble, chip, and tests share it.
+    /// Pure so the bubble, chip, and tests share it. Non-positive bounds
+    /// yield no preview (a negative offset would trap).
     public static func quotePreview(_ text: String, max: Int = 120) -> String {
+        guard max > 0 else { return "" }
         let oneLine = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
         guard oneLine.count > max else { return oneLine }
         let end = oneLine.index(oneLine.startIndex, offsetBy: max)

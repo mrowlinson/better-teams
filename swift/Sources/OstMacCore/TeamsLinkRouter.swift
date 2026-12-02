@@ -39,10 +39,20 @@ public enum TeamsLinkRouter {
     public static let fileHosts = ["sharepoint.com", "sharepoint.us", "sharepoint-df.com", "onedrive.com",
                                    "onedrive.live.com", "1drv.ms", "office.com", "office.net", "officeapps.live.com"]
 
+    /// Canonical DNS host for matching: lowercase with one trailing
+    /// root dot stripped (`teams.microsoft.com.` is the same host).
+    /// Shared with the join parser and the tab catalog so all three
+    /// agree on hosts, case and sovereign coverage.
+    public static func canonicalHost(_ h: String) -> String {
+        var host = h.lowercased()
+        if host.hasSuffix("."), host.count > 1 { host.removeLast() }
+        return host
+    }
+
     public static func family(_ url: URL) -> Family {
         let scheme = url.scheme?.lowercased() ?? ""
         if scheme == "msteams" || scheme == "msteams-beta" { return .teams }
-        guard scheme == "https" || scheme == "http", let host = url.host?.lowercased() else { return .other }
+        guard scheme == "https" || scheme == "http", let host = url.host.map(canonicalHost) else { return .other }
         if hostMatches(host, ChatTabCatalog.teamsHosts) { return .teams }
         if hostMatches(host, outlookHosts) { return .outlook }
         if hostMatches(host, fileHosts) { return .files }
@@ -65,8 +75,14 @@ public enum TeamsLinkRouter {
         let parts = (c?.percentEncodedPath ?? "").split(separator: "/")
             .map { String($0).removingPercentEncoding ?? String($0) }
         let query = c?.queryItems ?? []
+        // The `path` query fallback (OWA `?path=/calendar/view/...`)
+        // matches an exact path segment, not a substring: a value like
+        // `/my-calendars/x` is not the calendar surface.
         let calendarPath = parts.contains { $0.lowercased() == "calendar" }
-            || query.contains { $0.name.lowercased() == "path" && ($0.value ?? "").lowercased().contains("calendar") }
+            || query.contains {
+                $0.name.lowercased() == "path"
+                    && ($0.value ?? "").split(separator: "/").contains { $0.lowercased() == "calendar" }
+            }
         guard calendarPath else { return nil }
         if let i = parts.firstIndex(where: { ["item", "read"].contains($0.lowercased()) }),
            parts.count > i + 1, !parts[i + 1].isEmpty {
@@ -114,10 +130,13 @@ public enum TeamsLinkRouter {
 
     /// An explicit "Open in Browser" command: the page itself in the
     /// default browser, except a Teams address (the Teams web app), which
-    /// always takes the native route.
+    /// always takes the native route. Only web schemes reach the
+    /// browser; anything else (javascript:, file:, app schemes) is
+    /// refused rather than handed to the system.
     @discardableResult
     public nonisolated static func openInBrowser(_ url: URL, window: AnyObject? = nil) -> Bool {
         if family(url) == .teams { return open(url, window: window) }
+        guard let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http" else { return false }
         return systemOpener(url)
     }
 
@@ -125,7 +144,15 @@ public enum TeamsLinkRouter {
     @MainActor
     public static func route(_ url: URL, window: AnyObject? = nil) -> Outcome {
         if family(url) == .other {
-            _ = systemOpener(url)
+            // A declined system open is reported, not papered over: the
+            // caller sees `.refused` (with the error UI) instead of a
+            // `.system` that never opened anything.
+            guard systemOpener(url) else {
+                refusedCount += 1
+                lastRefused = url
+                refusalHandler?(url, window)
+                return .refused
+            }
             return .system
         }
         if nativeHandler?(url, window) == true { return .native }

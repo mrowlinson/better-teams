@@ -27,7 +27,7 @@ public enum RustCore {
     /// Switch the core's active account profile. Every profile-agnostic
     /// path (clients, trouter, legacy entry points) follows it.
     public static func profileSet(_ profile: String) throws -> ProfileResponse {
-        try profile.withCString { ptr in
+        try profile.withCheckedCString { ptr in
             try call(ostmac_profile_set(ptr), as: ProfileResponse.self)
         }
     }
@@ -44,14 +44,14 @@ public enum RustCore {
         try SyncBridge.run {
             try await DeviceAuth.deviceStart(
                 profile: profile, store: DeviceAuth.productionStore(),
-                fetcher: URLSessionTokenFetcher()
+                fetcher: URLSessionTokenFetcher.shared
             )
         }
     }
 
     /// Browser-capture start for one account profile.
     public static func browserStart(profile: String) throws -> AuthCodeStart {
-        try profile.withCString { ptr in
+        try profile.withCheckedCString { ptr in
             try call(ostmac_authcode_start_for(ptr), as: AuthCodeStart.self)
         }
     }
@@ -64,7 +64,7 @@ public enum RustCore {
 
     /// Refresh one account profile's tokens (no active switch).
     public static func refresh(profile: String) throws -> RefreshResponse {
-        try profile.withCString { ptr in
+        try profile.withCheckedCString { ptr in
             try call(ostmac_refresh_for(ptr), as: RefreshResponse.self)
         }
     }
@@ -92,7 +92,7 @@ public enum RustCore {
         // was actually signed out (P2-B03).
         let outgoing = TomlConfig.normalize(profile)
         do {
-            let resp = try outgoing.withCString { ptr in
+            let resp = try outgoing.withCheckedCString { ptr in
                 try call(ostmac_sign_out_for(ptr), as: SignOutResponse.self)
             }
             try clearSignOutState(
@@ -121,7 +121,7 @@ public enum RustCore {
         return try SyncBridge.run {
             try await DeviceAuth.devicePoll(
                 session: session, store: DeviceAuth.productionStore(),
-                fetcher: URLSessionTokenFetcher()
+                fetcher: URLSessionTokenFetcher.shared
             )
         }
     }
@@ -164,8 +164,8 @@ public enum RustCore {
     public static func browserComplete(session: String, callback: String) throws -> AuthCodeComplete {
         // Tokens land (profile untracked here): drop all Swift slots.
         defer { CoreReads.whoamiCacheClearAll(); CoreReads.teamsCacheClear() }
-        return try session.withCString { sPtr in
-            try callback.withCString { cPtr in
+        return try session.withCheckedCString { sPtr in
+            try callback.withCheckedCString { cPtr in
                 try call(ostmac_authcode_complete(sPtr, cPtr), as: AuthCodeComplete.self)
             }
         }
@@ -173,7 +173,7 @@ public enum RustCore {
 
     /// Drop one pending browser session (cancel path; never throws fatally).
     public static func browserCancel(session: String) throws -> AuthCodeCancel {
-        try session.withCString { ptr in
+        try session.withCheckedCString { ptr in
             try call(ostmac_authcode_cancel(ptr), as: AuthCodeCancel.self)
         }
     }
@@ -207,8 +207,8 @@ public enum RustCore {
     public static func channelCreate(
         teamID: String, name: String, description: String? = nil
     ) throws -> ChannelCreateResponse {
-        try teamID.withCString { idPtr in
-            try name.withCString { namePtr in
+        try teamID.withCheckedCString { idPtr in
+            try name.withCheckedCString { namePtr in
                 try withOptionalCString(description) { descPtr in
                     try call(
                         ostmac_channel_create(idPtr, namePtr, descPtr),
@@ -225,8 +225,8 @@ public enum RustCore {
         teamID: String, channelID: String, name: String?, description: String?
     ) throws {
         struct Ack: Decodable { let ok: Bool }
-        try teamID.withCString { teamPtr in
-            try channelID.withCString { chanPtr in
+        try teamID.withCheckedCString { teamPtr in
+            try channelID.withCheckedCString { chanPtr in
                 try withOptionalCString(name) { namePtr in
                     try withOptionalCString(description) { descPtr in
                         _ = try call(
@@ -242,8 +242,8 @@ public enum RustCore {
     /// off the main thread.
     public static func channelDelete(teamID: String, channelID: String) throws {
         struct Ack: Decodable { let ok: Bool }
-        try teamID.withCString { teamPtr in
-            try channelID.withCString { chanPtr in
+        try teamID.withCheckedCString { teamPtr in
+            try channelID.withCheckedCString { chanPtr in
                 _ = try call(ostmac_channel_delete(teamPtr, chanPtr), as: Ack.self)
             }
         }
@@ -256,8 +256,8 @@ public enum RustCore {
         teamID: String, name: String, description: String? = nil,
         membershipType: String? = nil
     ) throws -> ChannelCreateResponse {
-        try teamID.withCString { idPtr in
-            try name.withCString { namePtr in
+        try teamID.withCheckedCString { idPtr in
+            try name.withCheckedCString { namePtr in
                 try withOptionalCString(description) { descPtr in
                     try withOptionalCString(membershipType) { typePtr in
                         try call(
@@ -274,8 +274,8 @@ public enum RustCore {
     /// (network): call off the main thread.
     public static func channelArchive(teamID: String, channelID: String) throws {
         struct Ack: Decodable { let ok: Bool }
-        try teamID.withCString { teamPtr in
-            try channelID.withCString { chanPtr in
+        try teamID.withCheckedCString { teamPtr in
+            try channelID.withCheckedCString { chanPtr in
                 _ = try call(ostmac_channel_archive(teamPtr, chanPtr), as: Ack.self)
             }
         }
@@ -285,8 +285,8 @@ public enum RustCore {
     /// the main thread.
     public static func channelUnarchive(teamID: String, channelID: String) throws {
         struct Ack: Decodable { let ok: Bool }
-        try teamID.withCString { teamPtr in
-            try channelID.withCString { chanPtr in
+        try teamID.withCheckedCString { teamPtr in
+            try channelID.withCheckedCString { chanPtr in
                 _ = try call(ostmac_channel_unarchive(teamPtr, chanPtr), as: Ack.self)
             }
         }
@@ -295,8 +295,8 @@ public enum RustCore {
     /// One private/shared channel's members. Blocking FFI (network):
     /// call off the main thread.
     public static func channelMembers(teamID: String, channelID: String) throws -> ChannelMembersResponse {
-        try teamID.withCString { teamPtr in
-            try channelID.withCString { chanPtr in
+        try teamID.withCheckedCString { teamPtr in
+            try channelID.withCheckedCString { chanPtr in
                 try call(ostmac_channel_members(teamPtr, chanPtr), as: ChannelMembersResponse.self)
             }
         }
@@ -307,9 +307,9 @@ public enum RustCore {
     public static func channelMemberAdd(
         teamID: String, channelID: String, user: String, owner: Bool = false
     ) throws -> ChannelMemberAddResponse {
-        try teamID.withCString { teamPtr in
-            try channelID.withCString { chanPtr in
-                try user.withCString { userPtr in
+        try teamID.withCheckedCString { teamPtr in
+            try channelID.withCheckedCString { chanPtr in
+                try user.withCheckedCString { userPtr in
                     try call(
                         ostmac_channel_member_add(teamPtr, chanPtr, userPtr, owner ? 1 : 0),
                         as: ChannelMemberAddResponse.self)
@@ -322,9 +322,9 @@ public enum RustCore {
     /// FFI (network): call off the main thread.
     public static func channelMemberRemove(teamID: String, channelID: String, memberID: String) throws {
         struct Ack: Decodable { let ok: Bool }
-        try teamID.withCString { teamPtr in
-            try channelID.withCString { chanPtr in
-                try memberID.withCString { memberPtr in
+        try teamID.withCheckedCString { teamPtr in
+            try channelID.withCheckedCString { chanPtr in
+                try memberID.withCheckedCString { memberPtr in
                     _ = try call(
                         ostmac_channel_member_remove(teamPtr, chanPtr, memberPtr), as: Ack.self)
                 }
@@ -343,7 +343,7 @@ public enum RustCore {
     /// One team's member permissions + General channel id (read-only;
     /// null fields = unknown). Blocking network: call off the main thread.
     public static func teamSettings(teamID: String) throws -> TeamMemberSettings {
-        try teamID.withCString { ptr in
+        try teamID.withCheckedCString { ptr in
             try call(ostmac_team_settings(ptr), as: TeamMemberSettings.self)
         }
     }
@@ -352,8 +352,8 @@ public enum RustCore {
     /// null fields = unknown). Blocking network: call off the main thread.
     /// TEAMMOD.
     public static func channelModeration(teamID: String, channelID: String) throws -> ChannelModeration {
-        try teamID.withCString { teamPtr in
-            try channelID.withCString { chanPtr in
+        try teamID.withCheckedCString { teamPtr in
+            try channelID.withCheckedCString { chanPtr in
                 try call(ostmac_channel_moderation(teamPtr, chanPtr), as: ChannelModeration.self)
             }
         }
@@ -367,8 +367,8 @@ public enum RustCore {
         teamID: String, channelID: String, posts: String?, replies: String?
     ) throws {
         struct Ack: Decodable { let ok: Bool }
-        try teamID.withCString { teamPtr in
-            try channelID.withCString { chanPtr in
+        try teamID.withCheckedCString { teamPtr in
+            try channelID.withCheckedCString { chanPtr in
                 try withOptionalCString(posts) { postsPtr in
                     try withOptionalCString(replies) { repliesPtr in
                         _ = try call(
@@ -383,7 +383,7 @@ public enum RustCore {
     /// One team's privacy (backing-group visibility, read-only; null =
     /// unknown). Blocking network: call off the main thread. TEAMMOD.
     public static func teamVisibility(teamID: String) throws -> TeamVisibilityResponse {
-        try teamID.withCString { ptr in
+        try teamID.withCheckedCString { ptr in
             try call(ostmac_team_visibility(ptr), as: TeamVisibilityResponse.self)
         }
     }
@@ -391,7 +391,7 @@ public enum RustCore {
     /// Flip one team's privacy (middle-tier/Graph PATCH + read-back).
     /// Blocking network: call off the main thread. TEAMMOD.
     public static func teamVisibilityUpdate(teamID: String, makePrivate: Bool) throws -> TeamVisibilityResponse {
-        try teamID.withCString { ptr in
+        try teamID.withCheckedCString { ptr in
             try call(ostmac_team_visibility_update(ptr, makePrivate ? 1 : 0),
                      as: TeamVisibilityResponse.self)
         }
@@ -402,7 +402,7 @@ public enum RustCore {
     /// off the main thread. TEAM-ADMIN.
     public static func teamUpdate(teamID: String, name: String?, description: String?) throws {
         struct Ack: Decodable { let ok: Bool }
-        try teamID.withCString { teamPtr in
+        try teamID.withCheckedCString { teamPtr in
             try withOptionalCString(name) { namePtr in
                 try withOptionalCString(description) { descPtr in
                     _ = try call(ostmac_team_update(teamPtr, namePtr, descPtr), as: Ack.self)
@@ -415,8 +415,8 @@ public enum RustCore {
     /// call off the main thread. TEAM-ADMIN.
     public static func teamPhoto(teamID: String, base64: String) throws {
         struct Ack: Decodable { let ok: Bool }
-        try teamID.withCString { teamPtr in
-            try base64.withCString { photoPtr in
+        try teamID.withCheckedCString { teamPtr in
+            try base64.withCheckedCString { photoPtr in
                 _ = try call(ostmac_team_photo(teamPtr, photoPtr), as: Ack.self)
             }
         }
@@ -426,7 +426,7 @@ public enum RustCore {
     /// Blocking network: call off the main thread. TEAM-ADMIN.
     public static func teamArchive(teamID: String) throws {
         struct Ack: Decodable { let ok: Bool }
-        try teamID.withCString { ptr in
+        try teamID.withCheckedCString { ptr in
             _ = try call(ostmac_team_archive(ptr), as: Ack.self)
         }
     }
@@ -435,7 +435,7 @@ public enum RustCore {
     /// thread. TEAM-ADMIN.
     public static func teamUnarchive(teamID: String) throws {
         struct Ack: Decodable { let ok: Bool }
-        try teamID.withCString { ptr in
+        try teamID.withCheckedCString { ptr in
             _ = try call(ostmac_team_unarchive(ptr), as: Ack.self)
         }
     }
@@ -444,7 +444,7 @@ public enum RustCore {
     /// Blocking network: call off the main thread. TEAM-ADMIN.
     public static func teamDelete(teamID: String) throws {
         struct Ack: Decodable { let ok: Bool }
-        try teamID.withCString { ptr in
+        try teamID.withCheckedCString { ptr in
             _ = try call(ostmac_team_delete(ptr), as: Ack.self)
         }
     }
@@ -465,20 +465,20 @@ public enum RustCore {
     /// UPN (om-lt5-person11: person-pick opens 1:1). Blocking FFI
     /// (network): call off the main thread.
     public static func chatCreateOneToOne(user: String) throws -> ChatCreateResponse {
-        try user.withCString { ptr in
+        try user.withCheckedCString { ptr in
             try call(ostmac_chat_create_one_to_one(ptr), as: ChatCreateResponse.self)
         }
     }
 
     public static func teamMembers(teamID: String) throws -> TeamMembersResponse {
-        try teamID.withCString { ptr in
+        try teamID.withCheckedCString { ptr in
             try call(ostmac_team_members(ptr), as: TeamMembersResponse.self)
         }
     }
 
     public static func teamMemberAdd(teamID: String, user: String, owner: Bool = false) throws -> TeamMemberAddResponse {
-        try teamID.withCString { teamPtr in
-            try user.withCString { userPtr in
+        try teamID.withCheckedCString { teamPtr in
+            try user.withCheckedCString { userPtr in
                 try call(ostmac_team_member_add(teamPtr, userPtr, owner ? 1 : 0), as: TeamMemberAddResponse.self)
             }
         }
@@ -486,7 +486,7 @@ public enum RustCore {
 
     /// Join one team by id (self-enroll, blocking FFI: call off main thread).
     public static func teamJoin(teamID: String) throws -> TeamJoinResponse {
-        try teamID.withCString { ptr in
+        try teamID.withCheckedCString { ptr in
             try call(ostmac_team_join(ptr), as: TeamJoinResponse.self)
         }
     }
@@ -494,7 +494,7 @@ public enum RustCore {
     /// Search public (joinable) teams by name (blocking FFI + network:
     /// call off the main thread). Joined teams are included.
     public static func teamSearch(query: String, limit: Int32 = 25) throws -> PublicTeamsResponse {
-        try query.withCString { ptr in
+        try query.withCheckedCString { ptr in
             try call(ostmac_team_search(ptr, limit), as: PublicTeamsResponse.self)
         }
     }
@@ -505,7 +505,7 @@ public enum RustCore {
     public static func teamCreate(
         name: String, description: String? = nil
     ) throws -> TeamCreateResponse {
-        try name.withCString { namePtr in
+        try name.withCheckedCString { namePtr in
             try withOptionalCString(description) { descPtr in
                 try call(
                     ostmac_team_create(namePtr, descPtr),
@@ -517,7 +517,7 @@ public enum RustCore {
     /// One channel's pinned tabs, read-only (blocking FFI + network:
     /// call off the main thread).
     public static func tabs(channelID: String) throws -> TabsResponse {
-        try channelID.withCString { ptr in
+        try channelID.withCheckedCString { ptr in
             try call(ostmac_tabs(ptr), as: TabsResponse.self)
         }
     }
@@ -525,8 +525,8 @@ public enum RustCore {
     /// Add a channel tab (blocking FFI + network: call off main thread).
     /// `appID` nil selects the website app; `url` nil sends no configuration.
     public static func channelTabAdd(channelID: String, name: String, appID: String? = nil, url: String? = nil) throws -> TabManageResponse {
-        try channelID.withCString { channelPtr in
-            try name.withCString { namePtr in
+        try channelID.withCheckedCString { channelPtr in
+            try name.withCheckedCString { namePtr in
                 try withOptionalCString(appID) { appPtr in
                     try withOptionalCString(url) { urlPtr in
                         try call(
@@ -540,9 +540,9 @@ public enum RustCore {
 
     /// Rename a channel tab (blocking FFI + network: call off main thread).
     public static func channelTabRename(channelID: String, tabID: String, name: String) throws -> TabManageResponse {
-        try channelID.withCString { channelPtr in
-            try tabID.withCString { tabPtr in
-                try name.withCString { namePtr in
+        try channelID.withCheckedCString { channelPtr in
+            try tabID.withCheckedCString { tabPtr in
+                try name.withCheckedCString { namePtr in
                     try call(
                         ostmac_channel_tab_rename(channelPtr, tabPtr, namePtr),
                         as: TabManageResponse.self)
@@ -553,8 +553,8 @@ public enum RustCore {
 
     /// Remove a channel tab (blocking FFI + network: call off main thread).
     public static func channelTabRemove(channelID: String, tabID: String) throws -> TabRemoveResponse {
-        try channelID.withCString { channelPtr in
-            try tabID.withCString { tabPtr in
+        try channelID.withCheckedCString { channelPtr in
+            try tabID.withCheckedCString { tabPtr in
                 try call(
                     ostmac_channel_tab_remove(channelPtr, tabPtr),
                     as: TabRemoveResponse.self)
@@ -563,8 +563,8 @@ public enum RustCore {
     }
 
     public static func teamMemberRemove(teamID: String, memberID: String) throws -> TeamMemberRemoveResponse {
-        try teamID.withCString { teamPtr in
-            try memberID.withCString { memberPtr in
+        try teamID.withCheckedCString { teamPtr in
+            try memberID.withCheckedCString { memberPtr in
                 try call(ostmac_team_member_remove(teamPtr, memberPtr), as: TeamMemberRemoveResponse.self)
             }
         }
@@ -620,7 +620,7 @@ public enum RustCore {
         let key = messagesKey(chatID: chatID, limit: limit, profile: claimed)
         let before = CoreLocal.activeProfileID()
         return try messagesCoalescer.run(key: key) {
-            let resp: MessagesResponse = try chatID.withCString { ptr in
+            let resp: MessagesResponse = try chatID.withCheckedCString { ptr in
                 try call(ostmac_messages(ptr, limit), as: MessagesResponse.self)
             }
             try verifyActiveProfileStable(before: before)
@@ -638,8 +638,8 @@ public enum RustCore {
             chatID: chatID, pageToken: pageToken, limit: limit, profile: claimed)
         let before = CoreLocal.activeProfileID()
         return try messagesCoalescer.run(key: key) {
-            let resp: MessagesResponse = try chatID.withCString { idPtr in
-                try pageToken.withCString { tokPtr in
+            let resp: MessagesResponse = try chatID.withCheckedCString { idPtr in
+                try pageToken.withCheckedCString { tokPtr in
                     try call(ostmac_messages_page(idPtr, tokPtr, limit), as: MessagesResponse.self)
                 }
             }
@@ -652,14 +652,14 @@ public enum RustCore {
     /// call off the main thread). `next_from` (nil when exhausted)
     /// chains the next window via `from`.
     public static func search(query: String, from: Int32 = 0, size: Int32 = 25) throws -> SearchResponse {
-        try query.withCString { ptr in
+        try query.withCheckedCString { ptr in
             try call(ostmac_search(ptr, from, size), as: SearchResponse.self)
         }
     }
 
     public static func send(chatID: String, text: String) throws -> SendResponse {
-        try chatID.withCString { idPtr in
-            try text.withCString { textPtr in
+        try chatID.withCheckedCString { idPtr in
+            try text.withCheckedCString { textPtr in
                 try call(ostmac_send(idPtr, textPtr), as: SendResponse.self)
             }
         }
@@ -669,9 +669,9 @@ public enum RustCore {
     /// it, so one logical send is one server message). The answer names
     /// the server id when the chat service returned it.
     public static func sendIdem(chatID: String, text: String, clientMessageID: String) throws -> SendResponse {
-        try chatID.withCString { idPtr in
-            try text.withCString { textPtr in
-                try clientMessageID.withCString { cPtr in
+        try chatID.withCheckedCString { idPtr in
+            try text.withCheckedCString { textPtr in
+                try clientMessageID.withCheckedCString { cPtr in
                     try call(ostmac_send_idem(idPtr, textPtr, cPtr), as: SendResponse.self)
                 }
             }
@@ -683,12 +683,12 @@ public enum RustCore {
         chatID: String, parentID: String, parentSender: String, parentText: String,
         text: String, clientMessageID: String
     ) throws -> SendResponse {
-        try chatID.withCString { idPtr in
-            try parentID.withCString { parentPtr in
-                try parentSender.withCString { senderPtr in
-                    try parentText.withCString { snippetPtr in
-                        try text.withCString { textPtr in
-                            try clientMessageID.withCString { cPtr in
+        try chatID.withCheckedCString { idPtr in
+            try parentID.withCheckedCString { parentPtr in
+                try parentSender.withCheckedCString { senderPtr in
+                    try parentText.withCheckedCString { snippetPtr in
+                        try text.withCheckedCString { textPtr in
+                            try clientMessageID.withCheckedCString { cPtr in
                                 try call(
                                     ostmac_reply_idem(idPtr, parentPtr, senderPtr, snippetPtr, textPtr, cPtr),
                                     as: SendResponse.self)
@@ -706,10 +706,10 @@ public enum RustCore {
     public static func stickerSend(
         chatID: String, pngPath: String, label: String, clientMessageID: String
     ) throws -> SendResponse {
-        try chatID.withCString { idPtr in
-            try pngPath.withCString { pathPtr in
-                try label.withCString { labelPtr in
-                    try clientMessageID.withCString { cPtr in
+        try chatID.withCheckedCString { idPtr in
+            try pngPath.withCheckedCString { pathPtr in
+                try label.withCheckedCString { labelPtr in
+                    try clientMessageID.withCheckedCString { cPtr in
                         try call(ostmac_sticker_send(idPtr, pathPtr, labelPtr, cPtr), as: SendResponse.self)
                     }
                 }
@@ -721,10 +721,10 @@ public enum RustCore {
     public static func threadReplyIdem(
         channelID: String, rootID: String, text: String, clientMessageID: String
     ) throws -> SendResponse {
-        try channelID.withCString { idPtr in
-            try rootID.withCString { rootPtr in
-                try text.withCString { textPtr in
-                    try clientMessageID.withCString { cPtr in
+        try channelID.withCheckedCString { idPtr in
+            try rootID.withCheckedCString { rootPtr in
+                try text.withCheckedCString { textPtr in
+                    try clientMessageID.withCheckedCString { cPtr in
                         try call(ostmac_thread_reply_idem(idPtr, rootPtr, textPtr, cPtr), as: SendResponse.self)
                     }
                 }
@@ -739,12 +739,12 @@ public enum RustCore {
         chatID: String, text: String, clientMessageID: String,
         importance: String, subject: String, mentionsJSON: String
     ) throws -> SendResponse {
-        try chatID.withCString { idPtr in
-            try text.withCString { textPtr in
-                try clientMessageID.withCString { cPtr in
-                    try importance.withCString { impPtr in
-                        try subject.withCString { subPtr in
-                            try mentionsJSON.withCString { menPtr in
+        try chatID.withCheckedCString { idPtr in
+            try text.withCheckedCString { textPtr in
+                try clientMessageID.withCheckedCString { cPtr in
+                    try importance.withCheckedCString { impPtr in
+                        try subject.withCheckedCString { subPtr in
+                            try mentionsJSON.withCheckedCString { menPtr in
                                 try call(
                                     ostmac_send_idem_opts(idPtr, textPtr, cPtr, impPtr, subPtr, menPtr),
                                     as: SendResponse.self)
@@ -763,15 +763,15 @@ public enum RustCore {
         text: String, clientMessageID: String,
         importance: String, subject: String, mentionsJSON: String
     ) throws -> SendResponse {
-        try chatID.withCString { idPtr in
-            try parentID.withCString { parentPtr in
-                try parentSender.withCString { senderPtr in
-                    try parentText.withCString { snippetPtr in
-                        try text.withCString { textPtr in
-                            try clientMessageID.withCString { cPtr in
-                                try importance.withCString { impPtr in
-                                    try subject.withCString { subPtr in
-                                        try mentionsJSON.withCString { menPtr in
+        try chatID.withCheckedCString { idPtr in
+            try parentID.withCheckedCString { parentPtr in
+                try parentSender.withCheckedCString { senderPtr in
+                    try parentText.withCheckedCString { snippetPtr in
+                        try text.withCheckedCString { textPtr in
+                            try clientMessageID.withCheckedCString { cPtr in
+                                try importance.withCheckedCString { impPtr in
+                                    try subject.withCheckedCString { subPtr in
+                                        try mentionsJSON.withCheckedCString { menPtr in
                                             try call(
                                                 ostmac_reply_idem_opts(idPtr, parentPtr, senderPtr, snippetPtr,
                                                                        textPtr, cPtr, impPtr, subPtr, menPtr),
@@ -793,13 +793,13 @@ public enum RustCore {
         channelID: String, rootID: String, text: String, clientMessageID: String,
         importance: String, subject: String, mentionsJSON: String
     ) throws -> SendResponse {
-        try channelID.withCString { idPtr in
-            try rootID.withCString { rootPtr in
-                try text.withCString { textPtr in
-                    try clientMessageID.withCString { cPtr in
-                        try importance.withCString { impPtr in
-                            try subject.withCString { subPtr in
-                                try mentionsJSON.withCString { menPtr in
+        try channelID.withCheckedCString { idPtr in
+            try rootID.withCheckedCString { rootPtr in
+                try text.withCheckedCString { textPtr in
+                    try clientMessageID.withCheckedCString { cPtr in
+                        try importance.withCheckedCString { impPtr in
+                            try subject.withCheckedCString { subPtr in
+                                try mentionsJSON.withCheckedCString { menPtr in
                                     try call(
                                         ostmac_thread_reply_idem_opts(idPtr, rootPtr, textPtr, cPtr,
                                                                       impPtr, subPtr, menPtr),
@@ -819,12 +819,12 @@ public enum RustCore {
         chatID: String, badge: String, recipient: String, note: String,
         sender: String, clientMessageID: String
     ) throws -> SendResponse {
-        try chatID.withCString { idPtr in
-            try badge.withCString { bPtr in
-                try recipient.withCString { rPtr in
-                    try note.withCString { nPtr in
-                        try sender.withCString { sPtr in
-                            try clientMessageID.withCString { cPtr in
+        try chatID.withCheckedCString { idPtr in
+            try badge.withCheckedCString { bPtr in
+                try recipient.withCheckedCString { rPtr in
+                    try note.withCheckedCString { nPtr in
+                        try sender.withCheckedCString { sPtr in
+                            try clientMessageID.withCheckedCString { cPtr in
                                 try call(
                                     ostmac_send_praise_idem(idPtr, bPtr, rPtr, nPtr, sPtr, cPtr),
                                     as: SendResponse.self)
@@ -839,8 +839,8 @@ public enum RustCore {
     /// LOOPBUILD: E1 shapes for one component URL + text. Pure core
     /// (no network): safe anywhere, powers the composer preview.
     public static func loopShapes(componentURL: String, text: String) throws -> LoopShapesResponse {
-        try componentURL.withCString { uPtr in
-            try text.withCString { tPtr in
+        try componentURL.withCheckedCString { uPtr in
+            try text.withCheckedCString { tPtr in
                 try call(ostmac_loop_shapes(uPtr, tPtr), as: LoopShapesResponse.self)
             }
         }
@@ -851,10 +851,10 @@ public enum RustCore {
     public static func sendLoopIdem(
         chatID: String, componentURL: String, text: String, clientMessageID: String
     ) throws -> SendResponse {
-        try chatID.withCString { idPtr in
-            try componentURL.withCString { uPtr in
-                try text.withCString { tPtr in
-                    try clientMessageID.withCString { cPtr in
+        try chatID.withCheckedCString { idPtr in
+            try componentURL.withCheckedCString { uPtr in
+                try text.withCheckedCString { tPtr in
+                    try clientMessageID.withCheckedCString { cPtr in
                         try call(
                             ostmac_loop_send_idem(idPtr, uPtr, tPtr, cPtr),
                             as: SendResponse.self)
@@ -867,9 +867,9 @@ public enum RustCore {
     /// LOOPBUILD: Loop page HTML snapshot (S1). Blocking FFI
     /// (network): call off the main thread.
     public static func loopPageRead(host: String, drive: String, item: String) throws -> LoopPageResponse {
-        try host.withCString { hPtr in
-            try drive.withCString { dPtr in
-                try item.withCString { iPtr in
+        try host.withCheckedCString { hPtr in
+            try drive.withCheckedCString { dPtr in
+                try item.withCheckedCString { iPtr in
                     try call(ostmac_loop_page_read(hPtr, dPtr, iPtr), as: LoopPageResponse.self)
                 }
             }
@@ -879,8 +879,8 @@ public enum RustCore {
     /// §106 verify: the newest page of `chatID` searched for the client
     /// message id (nil message = not posted, as far as that page shows).
     public static func findClientMessage(chatID: String, clientMessageID: String) throws -> FindClientMessageResponse {
-        try chatID.withCString { idPtr in
-            try clientMessageID.withCString { cPtr in
+        try chatID.withCheckedCString { idPtr in
+            try clientMessageID.withCheckedCString { cPtr in
                 try call(ostmac_find_client_message(idPtr, cPtr), as: FindClientMessageResponse.self)
             }
         }
@@ -889,9 +889,9 @@ public enum RustCore {
     /// Add one emoji reaction to a message (om-reactions).
     /// Blocking FFI (network): call off the main thread.
     public static func react(chatID: String, messageID: String, emoji: String) throws -> SendResponse {
-        try chatID.withCString { idPtr in
-            try messageID.withCString { midPtr in
-                try emoji.withCString { ePtr in
+        try chatID.withCheckedCString { idPtr in
+            try messageID.withCheckedCString { midPtr in
+                try emoji.withCheckedCString { ePtr in
                     try call(ostmac_react(idPtr, midPtr, ePtr), as: SendResponse.self)
                 }
             }
@@ -900,9 +900,9 @@ public enum RustCore {
 
     /// Edit one own message via core (blocking FFI: call off main thread).
     public static func edit(chatID: String, messageID: String, text: String) throws -> EditResponse {
-        try chatID.withCString { idPtr in
-            try messageID.withCString { midPtr in
-                try text.withCString { textPtr in
+        try chatID.withCheckedCString { idPtr in
+            try messageID.withCheckedCString { midPtr in
+                try text.withCheckedCString { textPtr in
                     try call(ostmac_edit(idPtr, midPtr, textPtr), as: EditResponse.self)
                 }
             }
@@ -912,9 +912,9 @@ public enum RustCore {
     /// Remove one emoji reaction from a message (om-reactions).
     /// Blocking FFI (network): call off the main thread.
     public static func removeReaction(chatID: String, messageID: String, emoji: String) throws -> SendResponse {
-        try chatID.withCString { idPtr in
-            try messageID.withCString { midPtr in
-                try emoji.withCString { ePtr in
+        try chatID.withCheckedCString { idPtr in
+            try messageID.withCheckedCString { midPtr in
+                try emoji.withCheckedCString { ePtr in
                     try call(ostmac_react_remove(idPtr, midPtr, ePtr), as: SendResponse.self)
                 }
             }
@@ -928,11 +928,11 @@ public enum RustCore {
         chatID: String, parentID: String,
         parentSender: String, parentText: String, text: String
     ) throws -> SendResponse {
-        try chatID.withCString { idPtr in
-            try parentID.withCString { parentPtr in
-                try parentSender.withCString { senderPtr in
-                    try parentText.withCString { snippetPtr in
-                        try text.withCString { textPtr in
+        try chatID.withCheckedCString { idPtr in
+            try parentID.withCheckedCString { parentPtr in
+                try parentSender.withCheckedCString { senderPtr in
+                    try parentText.withCheckedCString { snippetPtr in
+                        try text.withCheckedCString { textPtr in
                             try call(
                                 ostmac_reply(idPtr, parentPtr, senderPtr, snippetPtr, textPtr),
                                 as: SendResponse.self)
@@ -947,9 +947,9 @@ public enum RustCore {
     /// chain under `rootID`, not as a new top-level post. Channel ids
     /// only (core rejects chats). Blocking FFI (network): off main.
     public static func threadReply(channelID: String, rootID: String, text: String) throws -> SendResponse {
-        try channelID.withCString { idPtr in
-            try rootID.withCString { rootPtr in
-                try text.withCString { textPtr in
+        try channelID.withCheckedCString { idPtr in
+            try rootID.withCheckedCString { rootPtr in
+                try text.withCheckedCString { textPtr in
                     try call(ostmac_thread_reply(idPtr, rootPtr, textPtr), as: SendResponse.self)
                 }
             }
@@ -959,7 +959,7 @@ public enum RustCore {
     /// One chat's roster with owner roles (core-a). Blocking FFI
     /// (network): call off the main thread.
     public static func chatMembers(chatID: String) throws -> ChatMembersResponse {
-        try chatID.withCString { ptr in
+        try chatID.withCheckedCString { ptr in
             try call(ostmac_chat_members(ptr), as: ChatMembersResponse.self)
         }
     }
@@ -970,7 +970,7 @@ public enum RustCore {
     public static func chatCreateGroup(users: [String], topic: String?) throws -> ChatCreateResponse {
         let data = try JSONEncoder().encode(users)
         let json = String(decoding: data, as: UTF8.self)
-        return try json.withCString { usersPtr in
+        return try json.withCheckedCString { usersPtr in
             try withOptionalCString(topic) { topicPtr in
                 try call(ostmac_chat_create_group(usersPtr, topicPtr), as: ChatCreateResponse.self)
             }
@@ -979,8 +979,8 @@ public enum RustCore {
 
     /// Delete one own message via core (blocking FFI: call off main thread).
     public static func deleteMessage(chatID: String, messageID: String) throws -> DeleteResponse {
-        try chatID.withCString { idPtr in
-            try messageID.withCString { midPtr in
+        try chatID.withCheckedCString { idPtr in
+            try messageID.withCheckedCString { midPtr in
                 try call(ostmac_delete(idPtr, midPtr), as: DeleteResponse.self)
             }
         }
@@ -988,7 +988,7 @@ public enum RustCore {
 
     /// Leave one group chat via core (blocking FFI: call off main thread).
     public static func leaveChat(chatID: String) throws -> LeaveResponse {
-        try chatID.withCString { ptr in
+        try chatID.withCheckedCString { ptr in
             try call(ostmac_leave(ptr), as: LeaveResponse.self)
         }
     }
@@ -996,8 +996,8 @@ public enum RustCore {
     /// Mark one conversation read up to a message (blocking FFI: call off
     /// the main thread). Empty ids throw via core's arg envelope.
     public static func markRead(chatID: String, messageID: String) throws -> MarkReadResponse {
-        try chatID.withCString { idPtr in
-            try messageID.withCString { midPtr in
+        try chatID.withCheckedCString { idPtr in
+            try messageID.withCheckedCString { midPtr in
                 try call(ostmac_mark_read(idPtr, midPtr), as: MarkReadResponse.self)
             }
         }
@@ -1005,40 +1005,57 @@ public enum RustCore {
 
     /// Peer read positions for one thread (blocking FFI: call off main).
     public static func receipts(threadID: String) throws -> ReceiptsResponse {
-        try threadID.withCString { ptr in
+        try threadID.withCheckedCString { ptr in
             try call(ostmac_receipts(ptr), as: ReceiptsResponse.self)
         }
+    }
+
+    /// Decoded-bytes cap for core base64 media returns (M15): the
+    /// encoded length is checked BEFORE expansion, so a hostile or
+    /// runaway payload throws instead of bloating to 4/3 its size.
+    public static let maxMediaBytes = 64 * 1024 * 1024
+
+    /// Base64 → bytes with a pre-expansion cap (pure, tested): at most
+    /// `maxBytes` decoded (exactly `4*ceil(n/3)` chars), else throw.
+    /// The post-decode count re-checks (whitespace/utf8 edge cases).
+    static func validatedMediaBytes(_ base64: String, maxBytes: Int) throws -> Data {
+        guard base64.utf8.count <= 4 * ((maxBytes + 2) / 3) else {
+            throw CoreCallError.failed("media: core return exceeds cap")
+        }
+        guard let data = Data(base64Encoded: base64), data.count <= maxBytes else {
+            throw CoreCallError.failed(dataIsBad(base64) ? "media: bad base64 from core" : "media: core return exceeds cap")
+        }
+        return data
+    }
+
+    /// True when the payload is undecodable at all (vs merely oversize).
+    private static func dataIsBad(_ base64: String) -> Bool {
+        Data(base64Encoded: base64) == nil
     }
 
     /// One fetched inline image: decoded bytes + content type, if any.
     /// Blocking FFI (network): call off the main thread.
     public static func mediaFetch(url: String) throws -> (data: Data, contentType: String?) {
-        let resp: MediaResponse = try url.withCString { ptr in
+        let resp: MediaResponse = try url.withCheckedCString { ptr in
             try call(ostmac_media_fetch(ptr), as: MediaResponse.self)
         }
-        guard let data = Data(base64Encoded: resp.data_base64) else {
-            throw CoreCallError.failed("media: bad base64 from core")
-        }
-        return (data, resp.content_type)
+        return (try validatedMediaBytes(resp.data_base64, maxBytes: maxMediaBytes), resp.content_type)
     }
 
     /// FIXPACK F7: the first `maxBytes` of an https image URL (HTTP Range,
     /// core deadline `timeoutMs`): an image-header probe. A prefix, never
     /// cached as the file. Blocking FFI (network): call off the main thread.
     public static func mediaHead(url: String, maxBytes: UInt32, timeoutMs: UInt32) throws -> Data {
-        let resp: MediaResponse = try url.withCString { ptr in
+        let resp: MediaResponse = try url.withCheckedCString { ptr in
             try call(ostmac_media_head(ptr, maxBytes, timeoutMs), as: MediaResponse.self)
         }
-        guard let data = Data(base64Encoded: resp.data_base64) else {
-            throw CoreCallError.failed("media: bad base64 from core")
-        }
-        return data
+        return try validatedMediaBytes(resp.data_base64, maxBytes: Int(maxBytes))
     }
 
     /// OneDrive file search, one $top window (blocking FFI + network:
     /// call off the main thread). Rows reuse the Shared tab shape.
     public static func fileSearch(query: String, limit: Int32 = 25) throws -> FileSearchResponse {
-        try query.withCString { ptr in
+        try query.withCheckedCString { ptr in
             try call(ostmac_file_search(ptr, limit), as: FileSearchResponse.self)
         }
     }
@@ -1046,7 +1063,7 @@ public enum RustCore {
     /// Directory people search, one $top window (blocking FFI + network:
     /// call off the main thread). Rows reuse the roster shape.
     public static func peopleSearch(query: String, limit: Int32 = 25) throws -> PeopleSearchResponse {
-        try query.withCString { ptr in
+        try query.withCheckedCString { ptr in
             try call(ostmac_people_search(ptr, limit), as: PeopleSearchResponse.self)
         }
     }
@@ -1054,15 +1071,15 @@ public enum RustCore {
     /// One chat's pinned tabs (Graph `/chats/{id}/tabs`, read-only).
     /// Blocking FFI + network: call off the main thread.
     public static func chatTabs(chatID: String) throws -> TabsResponse {
-        try chatID.withCString { ptr in
+        try chatID.withCheckedCString { ptr in
             try call(ostmac_chat_tabs(ptr), as: TabsResponse.self)
         }
     }
 
     /// Add a chat tab (blocking FFI + network: call off main thread).
     public static func chatTabAdd(chatID: String, name: String, appID: String? = nil, url: String? = nil) throws -> TabManageResponse {
-        try chatID.withCString { chatPtr in
-            try name.withCString { namePtr in
+        try chatID.withCheckedCString { chatPtr in
+            try name.withCheckedCString { namePtr in
                 try withOptionalCString(appID) { appPtr in
                     try withOptionalCString(url) { urlPtr in
                         try call(
@@ -1076,9 +1093,9 @@ public enum RustCore {
 
     /// Rename a chat tab (blocking FFI + network: call off main thread).
     public static func chatTabRename(chatID: String, tabID: String, name: String) throws -> TabManageResponse {
-        try chatID.withCString { chatPtr in
-            try tabID.withCString { tabPtr in
-                try name.withCString { namePtr in
+        try chatID.withCheckedCString { chatPtr in
+            try tabID.withCheckedCString { tabPtr in
+                try name.withCheckedCString { namePtr in
                     try call(
                         ostmac_chat_tab_rename(chatPtr, tabPtr, namePtr),
                         as: TabManageResponse.self)
@@ -1089,8 +1106,8 @@ public enum RustCore {
 
     /// Remove a chat tab (blocking FFI + network: call off main thread).
     public static func chatTabRemove(chatID: String, tabID: String) throws -> TabRemoveResponse {
-        try chatID.withCString { chatPtr in
-            try tabID.withCString { tabPtr in
+        try chatID.withCheckedCString { chatPtr in
+            try tabID.withCheckedCString { tabPtr in
                 try call(
                     ostmac_chat_tab_remove(chatPtr, tabPtr),
                     as: TabRemoveResponse.self)
@@ -1114,28 +1131,28 @@ public enum RustCore {
 
     /// Open one Azure board (blocking FFI + network: call off main thread).
     public static func whiteboardShow(boardID: String) throws -> WhiteboardBoardResponse {
-        try boardID.withCString { ptr in
+        try boardID.withCheckedCString { ptr in
             try call(ostmac_whiteboard_show(ptr), as: WhiteboardBoardResponse.self)
         }
     }
 
     /// Mint a share link on one Azure board (blocking FFI + network: call off main thread).
     public static func whiteboardShare(boardID: String) throws -> WhiteboardShareResponse {
-        try boardID.withCString { ptr in
+        try boardID.withCheckedCString { ptr in
             try call(ostmac_whiteboard_share(ptr), as: WhiteboardShareResponse.self)
         }
     }
 
     /// My permissions on one Azure board (blocking FFI + network: call off main thread).
     public static func whiteboardMyPerms(boardID: String) throws -> WhiteboardPermsResponse {
-        try boardID.withCString { ptr in
+        try boardID.withCheckedCString { ptr in
             try call(ostmac_whiteboard_my_perms(ptr), as: WhiteboardPermsResponse.self)
         }
     }
 
     /// One legacy content page, op counts only (blocking FFI + network: call off main thread).
     public static func whiteboardContent(boardID: String, cursor: String? = nil) throws -> WhiteboardContentResponse {
-        try boardID.withCString { idPtr in
+        try boardID.withCheckedCString { idPtr in
             try withOptionalCString(cursor) { curPtr in
                 try call(
                     ostmac_whiteboard_content(idPtr, curPtr),
@@ -1150,10 +1167,10 @@ public enum RustCore {
         siteURL: String, driveID: String, itemID: String,
         authHeader: String, displayName: String? = nil
     ) throws -> WhiteboardJoinResponse {
-        try siteURL.withCString { sitePtr in
-            try driveID.withCString { drivePtr in
-                try itemID.withCString { itemPtr in
-                    try authHeader.withCString { authPtr in
+        try siteURL.withCheckedCString { sitePtr in
+            try driveID.withCheckedCString { drivePtr in
+                try itemID.withCheckedCString { itemPtr in
+                    try authHeader.withCheckedCString { authPtr in
                         try withOptionalCString(displayName) { namePtr in
                             try call(
                                 ostmac_whiteboard_join(sitePtr, drivePtr, itemPtr, authPtr, namePtr),
@@ -1182,8 +1199,8 @@ public enum RustCore {
 
     /// Tenant Fluid toggle probe (blocking FFI + network: call off main thread).
     public static func whiteboardFluidEnabled(siteURL: String, driveID: String) throws -> WhiteboardFluidResponse {
-        try siteURL.withCString { sitePtr in
-            try driveID.withCString { drivePtr in
+        try siteURL.withCheckedCString { sitePtr in
+            try driveID.withCheckedCString { drivePtr in
                 try call(
                     ostmac_whiteboard_fluid_enabled(sitePtr, drivePtr),
                     as: WhiteboardFluidResponse.self)
@@ -1192,7 +1209,7 @@ public enum RustCore {
     }
 
     public static func sharedFiles(chatID: String, limit: Int32 = 20, includeFolders: Bool = false, teamID: String? = nil) throws -> SharedFilesResponse {
-        try chatID.withCString { ptr in
+        try chatID.withCheckedCString { ptr in
             try withOptionalCString(teamID) { team in
                 if team != nil {
                     try call(ostmac_files_opts_team(ptr, limit, includeFolders ? 1 : 0, team), as: SharedFilesResponse.self)
@@ -1209,8 +1226,8 @@ public enum RustCore {
     /// file's `attachment_id` is the body's `<attachment id>`). Blocking
     /// FFI (network): call off main.
     public static func messageFiles(chatID: String, messageID: String) throws -> SharedFilesResponse {
-        try chatID.withCString { c in
-            try messageID.withCString { m in
+        try chatID.withCheckedCString { c in
+            try messageID.withCheckedCString { m in
                 try call(ostmac_message_files(c, m), as: SharedFilesResponse.self)
             }
         }
@@ -1219,7 +1236,7 @@ public enum RustCore {
     /// A chat's server-side pinned messages (OstMac §84; chat-service
     /// thread first, Graph fallback). Blocking FFI (network): off main.
     public static func chatPinnedMessages(chatID: String) throws -> ServerPinsResponse {
-        try chatID.withCString { ptr in
+        try chatID.withCheckedCString { ptr in
             try call(ostmac_chat_pinned_messages(ptr), as: ServerPinsResponse.self)
         }
     }
@@ -1227,8 +1244,8 @@ public enum RustCore {
     /// Unpin one Graph-sourced pin (Graph DELETE). Blocking FFI
     /// (network): off main.
     public static func chatUnpinMessage(chatID: String, pinID: String) throws {
-        try chatID.withCString { c in
-            try pinID.withCString { p in
+        try chatID.withCheckedCString { c in
+            try pinID.withCheckedCString { p in
                 _ = try call(ostmac_chat_unpin_message(c, p), as: ServerUnpinResponse.self)
             }
         }
@@ -1237,8 +1254,8 @@ public enum RustCore {
     /// Pin one message for everyone (C6: thread `pinnedItems` PUT).
     /// Blocking FFI (network): call off main.
     public static func pinChatMessage(chatID: String, messageID: String) throws {
-        try chatID.withCString { c in
-            try messageID.withCString { m in
+        try chatID.withCheckedCString { c in
+            try messageID.withCheckedCString { m in
                 _ = try call(ostmac_chat_pin_message(c, m), as: ServerUnpinResponse.self)
             }
         }
@@ -1247,8 +1264,8 @@ public enum RustCore {
     /// Unpin one message for everyone (C6: thread `pinnedItems` PUT
     /// minus the message). Blocking FFI (network): call off main.
     public static func unpinThreadMessage(chatID: String, messageID: String) throws {
-        try chatID.withCString { c in
-            try messageID.withCString { m in
+        try chatID.withCheckedCString { c in
+            try messageID.withCheckedCString { m in
                 _ = try call(ostmac_chat_unpin_thread_message(c, m), as: ServerUnpinResponse.self)
             }
         }
@@ -1257,8 +1274,8 @@ public enum RustCore {
     /// One folder's children by drive+item id (om-i5-folders): files AND
     /// subfolders, unfiltered. Blocking FFI (network): call off main.
     public static func sharedChildren(driveID: String, itemID: String, limit: Int32 = 50) throws -> SharedFileChildrenResponse {
-        try driveID.withCString { dPtr in
-            try itemID.withCString { iPtr in
+        try driveID.withCheckedCString { dPtr in
+            try itemID.withCheckedCString { iPtr in
                 try call(ostmac_files_children(dPtr, iPtr, limit), as: SharedFileChildrenResponse.self)
             }
         }
@@ -1272,8 +1289,8 @@ public enum RustCore {
     }
 
     public static func sharedUpload(chatID: String, path: String) throws -> SharedFileUploadResponse {
-        try chatID.withCString { idPtr in
-            try path.withCString { pathPtr in
+        try chatID.withCheckedCString { idPtr in
+            try path.withCheckedCString { pathPtr in
                 try call(ostmac_files_upload(idPtr, pathPtr), as: SharedFileUploadResponse.self)
             }
         }
@@ -1284,9 +1301,9 @@ public enum RustCore {
     public static func sharedUploadIdem(
         chatID: String, path: String, clientMessageID: String, verifyFirst: Bool
     ) throws -> SharedFileUploadResponse {
-        try chatID.withCString { idPtr in
-            try path.withCString { pathPtr in
-                try clientMessageID.withCString { cPtr in
+        try chatID.withCheckedCString { idPtr in
+            try path.withCheckedCString { pathPtr in
+                try clientMessageID.withCheckedCString { cPtr in
                     try call(ostmac_files_upload_idem(idPtr, pathPtr, cPtr, verifyFirst ? 1 : 0),
                              as: SharedFileUploadResponse.self)
                 }
@@ -1302,9 +1319,9 @@ public enum RustCore {
     }
 
     public static func sharedDownload(driveID: String, itemID: String, dest: String) throws -> SharedFileDownloadResponse {
-        try driveID.withCString { dPtr in
-            try itemID.withCString { iPtr in
-                try dest.withCString { destPtr in
+        try driveID.withCheckedCString { dPtr in
+            try itemID.withCheckedCString { iPtr in
+                try dest.withCheckedCString { destPtr in
                     try call(ostmac_files_download(dPtr, iPtr, destPtr), as: SharedFileDownloadResponse.self)
                 }
             }
@@ -1315,9 +1332,9 @@ public enum RustCore {
     /// scope "organization" (default) or "anonymous". Blocking FFI
     /// (network): call off the main thread.
     public static func sharedLink(driveID: String, itemID: String, scope: String = "organization") throws -> SharedFileLinkResponse {
-        try driveID.withCString { dPtr in
-            try itemID.withCString { iPtr in
-                try scope.withCString { sPtr in
+        try driveID.withCheckedCString { dPtr in
+            try itemID.withCheckedCString { iPtr in
+                try scope.withCheckedCString { sPtr in
                     try call(ostmac_files_link(dPtr, iPtr, sPtr), as: SharedFileLinkResponse.self)
                 }
             }
@@ -1325,9 +1342,9 @@ public enum RustCore {
     }
 
     public static func sharedRename(driveID: String, itemID: String, newName: String) throws -> SharedFileManageResponse {
-        try driveID.withCString { dPtr in
-            try itemID.withCString { iPtr in
-                try newName.withCString { nPtr in
+        try driveID.withCheckedCString { dPtr in
+            try itemID.withCheckedCString { iPtr in
+                try newName.withCheckedCString { nPtr in
                     try call(ostmac_files_rename(dPtr, iPtr, nPtr), as: SharedFileManageResponse.self)
                 }
             }
@@ -1337,8 +1354,8 @@ public enum RustCore {
     /// Version history for one driveItem, newest first (blocking FFI +
     /// network: call off the main thread).
     public static func fileVersions(driveID: String, itemID: String) throws -> FileVersionsResponse {
-        try driveID.withCString { dPtr in
-            try itemID.withCString { iPtr in
+        try driveID.withCheckedCString { dPtr in
+            try itemID.withCheckedCString { iPtr in
                 try call(ostmac_file_versions(dPtr, iPtr), as: FileVersionsResponse.self)
             }
         }
@@ -1348,9 +1365,9 @@ public enum RustCore {
     public static func fileVersionRestore(
         driveID: String, itemID: String, versionID: String
     ) throws -> FileVersionRestoreResponse {
-        try driveID.withCString { dPtr in
-            try itemID.withCString { iPtr in
-                try versionID.withCString { vPtr in
+        try driveID.withCheckedCString { dPtr in
+            try itemID.withCheckedCString { iPtr in
+                try versionID.withCheckedCString { vPtr in
                     try call(
                         ostmac_file_version_restore(dPtr, iPtr, vPtr),
                         as: FileVersionRestoreResponse.self)
@@ -1360,9 +1377,9 @@ public enum RustCore {
     }
 
     public static func sharedMove(driveID: String, itemID: String, destFolderID: String) throws -> SharedFileManageResponse {
-        try driveID.withCString { dPtr in
-            try itemID.withCString { iPtr in
-                try destFolderID.withCString { fPtr in
+        try driveID.withCheckedCString { dPtr in
+            try itemID.withCheckedCString { iPtr in
+                try destFolderID.withCheckedCString { fPtr in
                     try call(ostmac_files_move(dPtr, iPtr, fPtr), as: SharedFileManageResponse.self)
                 }
             }
@@ -1373,10 +1390,10 @@ public enum RustCore {
     public static func fileVersionDownload(
         driveID: String, itemID: String, versionID: String, dest: String
     ) throws -> SharedFileDownloadResponse {
-        try driveID.withCString { dPtr in
-            try itemID.withCString { iPtr in
-                try versionID.withCString { vPtr in
-                    try dest.withCString { destPtr in
+        try driveID.withCheckedCString { dPtr in
+            try itemID.withCheckedCString { iPtr in
+                try versionID.withCheckedCString { vPtr in
+                    try dest.withCheckedCString { destPtr in
                         try call(
                             ostmac_file_version_download(dPtr, iPtr, vPtr, destPtr),
                             as: SharedFileDownloadResponse.self)
@@ -1387,11 +1404,11 @@ public enum RustCore {
     }
 
     public static func sharedCopy(driveID: String, itemID: String, destFolderID: String, newName: String?) throws -> SharedFileCopyResponse {
-        try driveID.withCString { dPtr in
-            try itemID.withCString { iPtr in
-                try destFolderID.withCString { fPtr in
+        try driveID.withCheckedCString { dPtr in
+            try itemID.withCheckedCString { iPtr in
+                try destFolderID.withCheckedCString { fPtr in
                     if let name = newName, !name.isEmpty {
-                        try name.withCString { nPtr in
+                        try name.withCheckedCString { nPtr in
                             try call(ostmac_files_copy(dPtr, iPtr, fPtr, nPtr), as: SharedFileCopyResponse.self)
                         }
                     } else {
@@ -1403,8 +1420,8 @@ public enum RustCore {
     }
 
     public static func sharedDelete(driveID: String, itemID: String) throws -> SharedFileDeleteResponse {
-        try driveID.withCString { dPtr in
-            try itemID.withCString { iPtr in
+        try driveID.withCheckedCString { dPtr in
+            try itemID.withCheckedCString { iPtr in
                 try call(ostmac_files_delete(dPtr, iPtr), as: SharedFileDeleteResponse.self)
             }
         }
@@ -1413,9 +1430,9 @@ public enum RustCore {
     /// Create a subfolder under `parentID` ("root" = drive root, resolved
     /// server-side). Blocking FFI (network): call off the main thread.
     public static func sharedMkdir(driveID: String, parentID: String, name: String) throws -> SharedFileManageResponse {
-        try driveID.withCString { dPtr in
-            try parentID.withCString { pPtr in
-                try name.withCString { nPtr in
+        try driveID.withCheckedCString { dPtr in
+            try parentID.withCheckedCString { pPtr in
+                try name.withCheckedCString { nPtr in
                     try call(ostmac_files_mkdir(dPtr, pPtr, nPtr), as: SharedFileManageResponse.self)
                 }
             }
@@ -1442,7 +1459,7 @@ public enum RustCore {
     }
 
     public static func resolveMri(mri: String) throws -> ResolveMriResponse {
-        try mri.withCString { ptr in
+        try mri.withCheckedCString { ptr in
             try call(ostmac_resolve_mri(ptr), as: ResolveMriResponse.self)
         }
     }
@@ -1452,14 +1469,14 @@ public enum RustCore {
     }
 
     public static func reminderTasks(listID: String, limit: Int32 = 50) throws -> ReminderTasksResponse {
-        try listID.withCString { ptr in
+        try listID.withCheckedCString { ptr in
             try call(ostmac_reminder_tasks(ptr, limit), as: ReminderTasksResponse.self)
         }
     }
 
     public static func reminderAdd(listID: String, title: String) throws -> ReminderTaskResult {
-        try listID.withCString { idPtr in
-            try title.withCString { titlePtr in
+        try listID.withCheckedCString { idPtr in
+            try title.withCheckedCString { titlePtr in
                 try call(ostmac_reminder_add(idPtr, titlePtr), as: ReminderTaskResult.self)
             }
         }
@@ -1472,7 +1489,7 @@ public enum RustCore {
     }
 
     public static func noteSections(notebookID: String, groupID: String? = nil) throws -> NoteSectionsResponse {
-        try notebookID.withCString { nbPtr in
+        try notebookID.withCheckedCString { nbPtr in
             try withOptionalCString(groupID) { ptr in
                 try call(ostmac_note_sections(nbPtr, ptr), as: NoteSectionsResponse.self)
             }
@@ -1480,8 +1497,8 @@ public enum RustCore {
     }
 
     public static func reminderDone(listID: String, taskID: String) throws -> ReminderTaskResult {
-        try listID.withCString { idPtr in
-            try taskID.withCString { taskPtr in
+        try listID.withCheckedCString { idPtr in
+            try taskID.withCheckedCString { taskPtr in
                 try call(ostmac_reminder_done(idPtr, taskPtr), as: ReminderTaskResult.self)
             }
         }
@@ -1489,8 +1506,8 @@ public enum RustCore {
 
     /// Reopen one completed task (not started again).
     public static func reminderReopen(listID: String, taskID: String) throws -> ReminderTaskResult {
-        try listID.withCString { idPtr in
-            try taskID.withCString { taskPtr in
+        try listID.withCheckedCString { idPtr in
+            try taskID.withCheckedCString { taskPtr in
                 try call(ostmac_reminder_reopen(idPtr, taskPtr), as: ReminderTaskResult.self)
             }
         }
@@ -1509,7 +1526,7 @@ public enum RustCore {
     }
 
     public static func notePage(pageID: String, groupID: String? = nil) throws -> NotePageResponse {
-        try pageID.withCString { idPtr in
+        try pageID.withCheckedCString { idPtr in
             try withOptionalCString(groupID) { ptr in
                 try call(ostmac_note_page(idPtr, ptr), as: NotePageResponse.self)
             }
@@ -1517,8 +1534,8 @@ public enum RustCore {
     }
 
     public static func noteAppend(pageID: String, text: String, groupID: String? = nil) throws -> NoteAppendResponse {
-        try pageID.withCString { idPtr in
-            try text.withCString { textPtr in
+        try pageID.withCheckedCString { idPtr in
+            try text.withCheckedCString { textPtr in
                 try withOptionalCString(groupID) { ptr in
                     try call(ostmac_note_append(idPtr, textPtr, ptr), as: NoteAppendResponse.self)
                 }
@@ -1562,7 +1579,7 @@ public enum RustCore {
     }
 
     public static func callPlace(threadID: String, timeoutSecs: Int32 = 30) throws -> CallResult {
-        try threadID.withCString { ptr in
+        try threadID.withCheckedCString { ptr in
             try call(ostmac_call_place(ptr, timeoutSecs), as: CallResult.self)
         }
     }
@@ -1573,7 +1590,7 @@ public enum RustCore {
 
     /// Blocks up to `timeoutSecs` like callPlace; live media attaches on accept.
     public static func callPlaceLive(threadID: String, timeoutSecs: Int32 = 30) throws -> CallResult {
-        try threadID.withCString { ptr in
+        try threadID.withCheckedCString { ptr in
             try call(ostmac_call_place_live(ptr, timeoutSecs), as: CallResult.self)
         }
     }
@@ -1581,14 +1598,14 @@ public enum RustCore {
     /// Meeting join with live media, in the meeting's own call.
     public static func callJoinMeeting(_ request: MeetingJoinRequest, timeoutSecs: Int32 = 30) throws -> CallResult {
         let json = String(decoding: try JSONEncoder().encode(request), as: UTF8.self)
-        return try json.withCString { ptr in
+        return try json.withCheckedCString { ptr in
             try call(ostmac_call_join_meeting(ptr, timeoutSecs), as: CallResult.self)
         }
     }
 
     /// 1:1 video call with live media (VIDEO1).
     public static func callPlaceLiveVideo(threadID: String, timeoutSecs: Int32 = 30) throws -> CallResult {
-        try threadID.withCString { ptr in
+        try threadID.withCheckedCString { ptr in
             try call(ostmac_call_place_live_video(ptr, timeoutSecs), as: CallResult.self)
         }
     }
@@ -1659,8 +1676,24 @@ extension String {
     /// Swift string would silently truncate at the FFI boundary (C reads
     /// to the first NUL), corrupting user content with no error — so
     /// reject it here. `withOptionalCString`/`withOptCString` route
-    /// through this; media-surface sites call it directly.
-    func withCheckedCString<T>(
+    /// through this; media-surface sites call it directly. The one
+    /// checked convention for ALL user/service-derived strings crossing
+    /// the ABI (msg-p2d M15): every `withCString` on such a string must
+    /// be this instead.
+    public func withCheckedCString<T>(
+        _ body: (UnsafePointer<CChar>) throws -> T
+    ) throws -> T {
+        if utf8.contains(0) {
+            throw CoreCallError.failed("refusing string with embedded NUL")
+        }
+        return try withCString(body)
+    }
+}
+
+extension Substring {
+    /// Same NUL refusal for slices (a `Substring.withCString` would
+    /// otherwise miss the check after a mechanical conversion).
+    public func withCheckedCString<T>(
         _ body: (UnsafePointer<CChar>) throws -> T
     ) throws -> T {
         if utf8.contains(0) {

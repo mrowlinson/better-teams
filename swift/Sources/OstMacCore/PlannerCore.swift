@@ -9,27 +9,27 @@ import Foundation
 /// the main thread (see `PlannerViewModel`).
 public enum PlannerCore {
     public static func plans(groupID: String) throws -> PlannerPlansResponse {
-        try groupID.withCString { ptr in
+        try groupID.withCheckedCString { ptr in
             try RustCore.call(ostmac_planner_plans(ptr), as: PlannerPlansResponse.self)
         }
     }
 
     public static func buckets(planID: String) throws -> PlannerBucketsResponse {
-        try planID.withCString { ptr in
+        try planID.withCheckedCString { ptr in
             try RustCore.call(ostmac_planner_buckets(ptr), as: PlannerBucketsResponse.self)
         }
     }
 
     public static func tasks(planID: String, limit: Int32 = 100) throws -> PlannerTasksResponse {
-        try planID.withCString { ptr in
+        try planID.withCheckedCString { ptr in
             try RustCore.call(ostmac_planner_tasks(ptr, limit), as: PlannerTasksResponse.self)
         }
     }
 
     public static func add(planID: String, bucketID: String, title: String) throws -> PlannerTaskResult {
-        try planID.withCString { planPtr in
-            try bucketID.withCString { bucketPtr in
-                try title.withCString { titlePtr in
+        try planID.withCheckedCString { planPtr in
+            try bucketID.withCheckedCString { bucketPtr in
+                try title.withCheckedCString { titlePtr in
                     try RustCore.call(
                         ostmac_planner_add(planPtr, bucketPtr, titlePtr),
                         as: PlannerTaskResult.self)
@@ -39,8 +39,8 @@ public enum PlannerCore {
     }
 
     public static func done(taskID: String, etag: String) throws -> PlannerTaskResult {
-        try taskID.withCString { idPtr in
-            try etag.withCString { etagPtr in
+        try taskID.withCheckedCString { idPtr in
+            try etag.withCheckedCString { etagPtr in
                 try RustCore.call(
                     ostmac_planner_done(idPtr, etagPtr),
                     as: PlannerTaskResult.self)
@@ -51,9 +51,9 @@ public enum PlannerCore {
     /// Assign (`assign == true`) or unassign one user on one task.
     public static func assign(taskID: String, etag: String, userID: String,
                               assign: Bool) throws -> PlannerTaskResult {
-        try taskID.withCString { idPtr in
-            try etag.withCString { etagPtr in
-                try userID.withCString { userPtr in
+        try taskID.withCheckedCString { idPtr in
+            try etag.withCheckedCString { etagPtr in
+                try userID.withCheckedCString { userPtr in
                     try RustCore.call(
                         ostmac_planner_assign(idPtr, etagPtr, userPtr, assign ? 1 : 0),
                         as: PlannerTaskResult.self)
@@ -63,8 +63,8 @@ public enum PlannerCore {
     }
 
     public static func reopen(taskID: String, etag: String) throws -> PlannerTaskResult {
-        try taskID.withCString { idPtr in
-            try etag.withCString { etagPtr in
+        try taskID.withCheckedCString { idPtr in
+            try etag.withCheckedCString { etagPtr in
                 try RustCore.call(
                     ostmac_planner_reopen(idPtr, etagPtr),
                     as: PlannerTaskResult.self)
@@ -79,8 +79,8 @@ public enum PlannerCore {
         guard (1 ... 6).contains(category) else {
             throw CoreCallError.failed("Planner labels are 1 through 6.")
         }
-        return try taskID.withCString { idPtr in
-            try etag.withCString { etagPtr in
+        return try taskID.withCheckedCString { idPtr in
+            try etag.withCheckedCString { etagPtr in
                 try RustCore.call(
                     ostmac_planner_labels(idPtr, etagPtr, Int32(category), on ? 1 : 0),
                     as: PlannerTaskResult.self)
@@ -93,8 +93,8 @@ public enum PlannerCore {
         let obj = Dictionary(uniqueKeysWithValues: names.map { ("\( $0.key)", $0.value) })
         let data = try JSONSerialization.data(withJSONObject: obj)
         let json = String(decoding: data, as: UTF8.self)
-        return try planID.withCString { planPtr in
-            try json.withCString { jsonPtr in
+        return try planID.withCheckedCString { planPtr in
+            try json.withCheckedCString { jsonPtr in
                 try RustCore.call(
                     ostmac_planner_plan_categories(planPtr, jsonPtr),
                     as: PlannerPlanResult.self)
@@ -104,7 +104,7 @@ public enum PlannerCore {
 
     /// One task's details (checklist, description, references).
     public static func details(taskID: String) throws -> PlannerDetailsResponse {
-        try taskID.withCString { ptr in
+        try taskID.withCheckedCString { ptr in
             try RustCore.call(ostmac_planner_details(ptr), as: PlannerDetailsResponse.self)
         }
     }
@@ -112,10 +112,10 @@ public enum PlannerCore {
     /// Add/update (`remove == false`) or remove one checklist item
     /// (empty `itemID` creates).
     public static func checklist(taskID: String, etag: String, itemID: String, title: String, checked: Bool, remove: Bool) throws {
-        try taskID.withCString { idPtr in
-            try etag.withCString { etagPtr in
-                try itemID.withCString { itemPtr in
-                    try title.withCString { titlePtr in
+        try taskID.withCheckedCString { idPtr in
+            try etag.withCheckedCString { etagPtr in
+                try itemID.withCheckedCString { itemPtr in
+                    try title.withCheckedCString { titlePtr in
                         try RustCore.callVoid(ostmac_planner_checklist(
                             idPtr, etagPtr, itemPtr, titlePtr,
                             checked ? 1 : 0, remove ? 1 : 0))
@@ -127,9 +127,9 @@ public enum PlannerCore {
 
     /// Set a task's description.
     public static func description(taskID: String, etag: String, description: String) throws {
-        try taskID.withCString { idPtr in
-            try etag.withCString { etagPtr in
-                try description.withCString { descPtr in
+        try taskID.withCheckedCString { idPtr in
+            try etag.withCheckedCString { etagPtr in
+                try description.withCheckedCString { descPtr in
                     try RustCore.callVoid(ostmac_planner_description(idPtr, etagPtr, descPtr))
                 }
             }
@@ -138,10 +138,10 @@ public enum PlannerCore {
 
     /// Attach (`attach == true`) or detach one URL reference.
     public static func reference(taskID: String, etag: String, url: String, alias: String, attach: Bool) throws {
-        try taskID.withCString { idPtr in
-            try etag.withCString { etagPtr in
-                try url.withCString { urlPtr in
-                    try alias.withCString { aliasPtr in
+        try taskID.withCheckedCString { idPtr in
+            try etag.withCheckedCString { etagPtr in
+                try url.withCheckedCString { urlPtr in
+                    try alias.withCheckedCString { aliasPtr in
                         try RustCore.callVoid(ostmac_planner_reference(
                             idPtr, etagPtr, urlPtr, aliasPtr, attach ? 1 : 0))
                     }
@@ -152,8 +152,8 @@ public enum PlannerCore {
 
     /// Delete one task.
     public static func deleteTask(taskID: String, etag: String) throws {
-        try taskID.withCString { idPtr in
-            try etag.withCString { etagPtr in
+        try taskID.withCheckedCString { idPtr in
+            try etag.withCheckedCString { etagPtr in
                 try RustCore.callVoid(ostmac_planner_task_delete(idPtr, etagPtr))
             }
         }
@@ -161,8 +161,8 @@ public enum PlannerCore {
 
     /// Create one plan under a group (team).
     public static func createPlan(groupID: String, title: String) throws -> PlannerPlanResult {
-        try groupID.withCString { groupPtr in
-            try title.withCString { titlePtr in
+        try groupID.withCheckedCString { groupPtr in
+            try title.withCheckedCString { titlePtr in
                 try RustCore.call(
                     ostmac_planner_plan_create(groupPtr, titlePtr),
                     as: PlannerPlanResult.self)
@@ -172,15 +172,15 @@ public enum PlannerCore {
 
     /// Delete one plan.
     public static func deletePlan(planID: String) throws {
-        try planID.withCString { ptr in
+        try planID.withCheckedCString { ptr in
             try RustCore.callVoid(ostmac_planner_plan_delete(ptr))
         }
     }
 
     /// Create one bucket in a plan.
     public static func createBucket(planID: String, name: String) throws -> PlannerBucketResult {
-        try planID.withCString { planPtr in
-            try name.withCString { namePtr in
+        try planID.withCheckedCString { planPtr in
+            try name.withCheckedCString { namePtr in
                 try RustCore.call(
                     ostmac_planner_bucket_create(planPtr, namePtr),
                     as: PlannerBucketResult.self)
@@ -190,9 +190,9 @@ public enum PlannerCore {
 
     /// Post one Planner comment (group thread reply).
     public static func comment(groupID: String, threadID: String, text: String) throws {
-        try groupID.withCString { groupPtr in
-            try threadID.withCString { threadPtr in
-                try text.withCString { textPtr in
+        try groupID.withCheckedCString { groupPtr in
+            try threadID.withCheckedCString { threadPtr in
+                try text.withCheckedCString { textPtr in
                     try RustCore.callVoid(ostmac_planner_comment(groupPtr, threadPtr, textPtr))
                 }
             }
@@ -201,8 +201,8 @@ public enum PlannerCore {
 
     /// Read a plan thread's posts (Planner comments).
     public static func comments(groupID: String, threadID: String) throws -> PlannerCommentsResponse {
-        try groupID.withCString { groupPtr in
-            try threadID.withCString { threadPtr in
+        try groupID.withCheckedCString { groupPtr in
+            try threadID.withCheckedCString { threadPtr in
                 try RustCore.call(
                     ostmac_planner_comments(groupPtr, threadPtr),
                     as: PlannerCommentsResponse.self)

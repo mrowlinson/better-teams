@@ -220,9 +220,21 @@ public final class HealthStore: ObservableObject {
         guard raceGate.enter() else { throw HealthTimeout.timeout(seconds) }
         return try await withCheckedThrowingContinuation { cont in
             let once = RaceOnce()
+            // The loser is cancelled when the winner is known: a fast
+            // worker no longer leaves its full-duration timer sleeping
+            // (the gate still bounds abandoned workers process-wide).
+            let timer = Task.blocking {
+                try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+                if once.claim() {
+                    // Timeout won; the worker stays abandoned (still
+                    // holding its slot) until it returns.
+                    cont.resume(throwing: HealthTimeout.timeout(seconds))
+                }
+            }
             Task.blocking {
                 let result = Result { try work() }
                 if once.claim() {
+                    timer.cancel()
                     raceGate.leave()
                     switch result {
                     case let .success(value): cont.resume(returning: value)
@@ -232,14 +244,6 @@ public final class HealthStore: ObservableObject {
                     // Lost: abandoned until this thread returns; the
                     // slot frees with it.
                     raceGate.leave()
-                }
-            }
-            Task.blocking {
-                try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
-                if once.claim() {
-                    // Timeout won; the worker stays abandoned (still
-                    // holding its slot) until it returns.
-                    cont.resume(throwing: HealthTimeout.timeout(seconds))
                 }
             }
         }

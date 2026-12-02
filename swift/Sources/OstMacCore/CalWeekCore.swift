@@ -19,10 +19,10 @@ extension RustCore {
         subject: String, start: String, end: String,
         timeZone: String, online: Bool
     ) throws -> CalEventResult {
-        try subject.withCString { sPtr in
-            try start.withCString { stPtr in
-                try end.withCString { ePtr in
-                    try timeZone.withCString { tzPtr in
+        try subject.withCheckedCString { sPtr in
+            try start.withCheckedCString { stPtr in
+                try end.withCheckedCString { ePtr in
+                    try timeZone.withCheckedCString { tzPtr in
                         try call(
                             ostmac_cal_schedule(
                                 sPtr, stPtr, ePtr, tzPtr, online ? 1 : 0),
@@ -35,7 +35,7 @@ extension RustCore {
 
     /// Cancel one meeting (`ostmac_cal_cancel`).
     public static func calCancel(eventID: String) throws -> CalCancelResult {
-        try eventID.withCString { ptr in
+        try eventID.withCheckedCString { ptr in
             try call(ostmac_cal_cancel(ptr), as: CalCancelResult.self)
         }
     }
@@ -45,8 +45,8 @@ extension RustCore {
     public static func meetingResolveID(
         meetingID: String, passcode: String
     ) throws -> MeetingIDResolution {
-        let raw: UnsafeMutablePointer<CChar>? = meetingID.withCString { idPtr in
-            passcode.withCString { passPtr in
+        let raw: UnsafeMutablePointer<CChar>? = try meetingID.withCheckedCString { idPtr in
+            try passcode.withCheckedCString { passPtr in
                 ostmac_meeting_resolve_id(idPtr, passPtr)
             }
         }

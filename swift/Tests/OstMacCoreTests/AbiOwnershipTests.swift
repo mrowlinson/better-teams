@@ -41,6 +41,23 @@ final class AbiOwnershipTests: XCTestCase {
         XCTAssertEqual(readBack, "ab")
     }
 
+    // MARK: - base64 pre-expansion caps (msg-p2d M15)
+
+    func testValidatedMediaBytesAdmitsExactCap() throws {
+        // 3 bytes -> exactly 4 chars; the bound admits the edge.
+        let data = try RustCore.validatedMediaBytes("AQID", maxBytes: 3)
+        XCTAssertEqual(data, Data([1, 2, 3]))
+        // Padded form of 1 byte under a 1-byte cap.
+        XCTAssertEqual(try RustCore.validatedMediaBytes("QQ==", maxBytes: 1), Data([65]))
+    }
+
+    func testValidatedMediaBytesRejectsOversizeBeforeExpansion() {
+        // 12 chars decode to 9 bytes; both over a 3-byte cap.
+        XCTAssertThrowsError(try RustCore.validatedMediaBytes("AQIDBAUGBwgJ", maxBytes: 3))
+        // Garbage is still reported as bad base64, not as oversize.
+        XCTAssertThrowsError(try RustCore.validatedMediaBytes("!!!", maxBytes: 3))
+    }
+
     // MARK: - Linked poll contract (B4)
 
     private func drainIncoming() throws {

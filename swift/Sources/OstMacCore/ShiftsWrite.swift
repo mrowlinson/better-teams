@@ -276,8 +276,8 @@ public struct ShiftsWriter: Sendable {
 extension RustCore {
     /// One team's change requests of one kind (`swap`/`offer`/`timeoff`).
     public static func shiftRequests(teamID: String, kind: String) throws -> [ShiftChangeRequest] {
-        let resp: ShiftRequestsResponse = try teamID.withCString { t in
-            try kind.withCString { k in
+        let resp: ShiftRequestsResponse = try teamID.withCheckedCString { t in
+            try kind.withCheckedCString { k in
                 try call(ostmac_schedule_requests(t, k), as: ShiftRequestsResponse.self)
             }
         }
@@ -293,8 +293,8 @@ extension RustCore {
     public static func swapCreate(teamID: String, senderShiftID: String,
                                   receiverUserID: String? = nil,
                                   message: String? = nil) throws -> String {
-        try teamID.withCString { t in
-            try senderShiftID.withCString { s in
+        try teamID.withCheckedCString { t in
+            try senderShiftID.withCheckedCString { s in
                 let resp: ShiftWriteIDResponse = try shiftOptionalCString(receiverUserID) { r in
                     try shiftOptionalCString(message) { m in
                         try call(ostmac_schedule_swap_create(t, s, r, m),
@@ -310,8 +310,8 @@ extension RustCore {
     public static func offerCreate(teamID: String, senderShiftID: String,
                                    receiverUserID: String? = nil,
                                    message: String? = nil) throws -> String {
-        try teamID.withCString { t in
-            try senderShiftID.withCString { s in
+        try teamID.withCheckedCString { t in
+            try senderShiftID.withCheckedCString { s in
                 let resp: ShiftWriteIDResponse = try shiftOptionalCString(receiverUserID) { r in
                     try shiftOptionalCString(message) { m in
                         try call(ostmac_schedule_offer_create(t, s, r, m),
@@ -327,10 +327,10 @@ extension RustCore {
     public static func timeOffRequestCreate(teamID: String, reasonID: String,
                                             start: String, end: String,
                                             message: String? = nil) throws -> String {
-        try teamID.withCString { t in
-            try reasonID.withCString { r in
-                try start.withCString { s in
-                    try end.withCString { e in
+        try teamID.withCheckedCString { t in
+            try reasonID.withCheckedCString { r in
+                try start.withCheckedCString { s in
+                    try end.withCheckedCString { e in
                         let resp: ShiftWriteIDResponse = try shiftOptionalCString(message) { m in
                             try call(ostmac_schedule_timeoff_request_create(t, r, s, e, m),
                                      as: ShiftWriteIDResponse.self)
@@ -347,9 +347,9 @@ extension RustCore {
                                           approve: Bool,
                                           message: String? = nil) throws {
         struct OkResponse: Decodable { let ok: Bool }
-        try teamID.withCString { t in
-            try kind.withCString { k in
-                try requestID.withCString { r in
+        try teamID.withCheckedCString { t in
+            try kind.withCheckedCString { k in
+                try requestID.withCheckedCString { r in
                     try shiftOptionalCString(message) { m in
                         let _: OkResponse = try call(
                             ostmac_schedule_request_decide(t, k, r, approve ? 1 : 0, m),
@@ -366,9 +366,9 @@ extension RustCore {
                                    start: String, end: String,
                                    displayName: String? = nil, theme: String? = nil,
                                    notes: String? = nil) throws -> String {
-        try teamID.withCString { t in
-            try start.withCString { s in
-                try end.withCString { e in
+        try teamID.withCheckedCString { t in
+            try start.withCheckedCString { s in
+                try end.withCheckedCString { e in
                     let resp: ShiftWriteIDResponse = try shiftOptionalCString(userID) { u in
                         try shiftOptionalCString(displayName) { n in
                             try shiftOptionalCString(theme) { th in
@@ -391,8 +391,8 @@ extension RustCore {
                                    displayName: String? = nil, theme: String? = nil,
                                    notes: String? = nil) throws {
         struct OkResponse: Decodable { let ok: Bool }
-        try teamID.withCString { t in
-            try shiftID.withCString { id in
+        try teamID.withCheckedCString { t in
+            try shiftID.withCheckedCString { id in
                 try shiftOptionalCString(start) { s in
                     try shiftOptionalCString(end) { e in
                         try shiftOptionalCString(displayName) { n in
@@ -413,8 +413,8 @@ extension RustCore {
     /// Delete one shift (manager).
     public static func shiftDelete(teamID: String, shiftID: String) throws {
         struct OkResponse: Decodable { let ok: Bool }
-        try teamID.withCString { t in
-            try shiftID.withCString { id in
+        try teamID.withCheckedCString { t in
+            try shiftID.withCheckedCString { id in
                 let _: OkResponse = try call(ostmac_schedule_shift_delete(t, id),
                                              as: OkResponse.self)
             }
@@ -426,11 +426,11 @@ extension RustCore {
     public static func timeOffCreate(teamID: String, userID: String,
                                      reasonID: String,
                                      start: String, end: String) throws -> String {
-        try teamID.withCString { t in
-            try userID.withCString { u in
-                try reasonID.withCString { r in
-                    try start.withCString { s in
-                        try end.withCString { e in
+        try teamID.withCheckedCString { t in
+            try userID.withCheckedCString { u in
+                try reasonID.withCheckedCString { r in
+                    try start.withCheckedCString { s in
+                        try end.withCheckedCString { e in
                             let resp: ShiftWriteIDResponse = try call(
                                 ostmac_schedule_timeoff_create(t, u, r, s, e),
                                 as: ShiftWriteIDResponse.self)
@@ -447,7 +447,7 @@ extension RustCore {
                                       start: String? = nil,
                                       end: String? = nil) throws {
         struct OkResponse: Decodable { let ok: Bool }
-        try teamID.withCString { t in
+        try teamID.withCheckedCString { t in
             try shiftOptionalCString(start) { s in
                 try shiftOptionalCString(end) { e in
                     let _: OkResponse = try call(
@@ -459,11 +459,12 @@ extension RustCore {
     }
 
     /// Optional C string: nil passes null; blank passes through (the
-    /// core treats blank as absent too).
+    /// core treats blank as absent too). `throws` (not `rethrows`):
+    /// the NUL check itself can throw.
     static func shiftOptionalCString<T>(_ value: String?,
-                                       _ body: (UnsafePointer<CChar>?) throws -> T) rethrows -> T {
+                                       _ body: (UnsafePointer<CChar>?) throws -> T) throws -> T {
         guard let value else { return try body(nil) }
-        return try value.withCString { try body($0) }
+        return try value.withCheckedCString { try body($0) }
     }
 }
 

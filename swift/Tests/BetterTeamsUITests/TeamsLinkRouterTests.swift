@@ -67,6 +67,39 @@ final class TeamsLinkRouterTests: XCTestCase {
         XCTAssertEqual(TeamsLinkRouter.outlookEventID(u("https://outlook.office365.com/owa/?itemid=AAMkFAKE&exvsurl=1&path=/calendar/item")), "AAMkFAKE")
         XCTAssertNil(TeamsLinkRouter.outlookEventID(u("https://outlook.office.com/mail/inbox")), "control: mail")
         XCTAssertNil(TeamsLinkRouter.outlookEventID(u("https://example.com/calendar/item/x")), "control: host")
+        // msg-p2d M13: exact path segment, not substring.
+        XCTAssertEqual(TeamsLinkRouter.outlookEventID(u("https://outlook.office.com/owa/?itemid=AAMkFAKE&path=/calendar/view/day")), "AAMkFAKE")
+        XCTAssertNil(TeamsLinkRouter.outlookEventID(u("https://outlook.office.com/owa/?itemid=AAMkFAKE&path=/my-calendars/x")),
+                     "substring calendar is not the calendar surface")
+    }
+
+    func testCanonicalHostModelAgrees() {
+        // msg-p2d M13: router, join parser and tab catalog share one
+        // host model (case, trailing dot, sovereign). Red pre-fix.
+        for raw in ["https://teams.microsoft.com./l/chat/0/0",
+                    "https://TEAMS.MICROSOFT.COM/l/chat/0/0",
+                    "https://teams.microsoft.us/l/chat/0/0"] {
+            XCTAssertEqual(TeamsLinkRouter.family(u(raw)), .teams, raw)
+        }
+        XCTAssertTrue(MeetLinkResolver.isMicrosoftTeamsHost("teams.microsoft.us"))
+        XCTAssertTrue(MeetLinkResolver.isMicrosoftTeamsHost("teams.microsoft.com."))
+        XCTAssertTrue(ChatTabCatalog.isTeamsHostName("TEAMS.MICROSOFT.COM."))
+        XCTAssertFalse(ChatTabCatalog.isTeamsHostName("teams.microsoft.com.evil.example"))
+        XCTAssertEqual(TeamsLinkRouter.canonicalHost("Teams.Live.Com."), "teams.live.com")
+    }
+
+    func testOpenInBrowserNarrowsSchemesAndReportsTruthfully() {
+        // msg-p2d M13: only web schemes reach the browser; a declined
+        // system open reports .refused, not .system. Red pre-fix.
+        let ctx = GuardSupport.demoModel()
+        for raw in ["javascript:alert(1)", "file:///tmp/a.txt", "ftp://x/y"] {
+            XCTAssertFalse(TeamsLinkRouter.openInBrowser(u(raw), window: ctx.model), raw)
+        }
+        XCTAssertTrue(openedBox.all.isEmpty, "narrowed schemes never reach the system")
+        let box: OpenedBox = openedBox
+        TeamsLinkRouter.systemOpener = { url in box.add(url); return false }
+        XCTAssertEqual(TeamsLinkRouter.route(u("https://example.com/nope"), window: ctx.model), .refused)
+        XCTAssertEqual(refused.map(\.absoluteString), ["https://example.com/nope"])
     }
 
     // MARK: one parse per Teams link kind

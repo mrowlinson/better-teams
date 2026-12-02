@@ -184,6 +184,14 @@ public final class ScheduledSendStore: ObservableObject {
     /// Stamped onto every enqueue; delivery fires one account only.
     public private(set) var accountID: String?
 
+    /// Live claim tokens (in-memory only): ids claimed by a dispatch pass
+    /// that has not settled yet. Separate from the persisted `.attempting`
+    /// state, which is crash-recovery state: a relaunch starts with an
+    /// empty set, so pre-crash `.attempting` rows are reclaimable
+    /// verify-first retries, while a pass still holding the live token is
+    /// never reclaimed, cancelled, or taken for edit mid-send.
+    private var activeClaims: Set<String> = []
+
     /// Load best-effort: a missing or corrupt file yields an empty queue
     /// (same fallback shape as RulesConfig.loadBestEffort). Ownerless
     /// entries in an owned store (or in the legacy shared file) move to
@@ -205,11 +213,16 @@ public final class ScheduledSendStore: ObservableObject {
         let strict = accountID != nil || self.path == Self.defaultPath
         // NOTE: self.path (the account's file), not the `path`
         // parameter it was derived from.
-        let loaded = Self.loadBestEffort(from: self.path)
-        let keeping = Self.loadBestEffort(from: Self.quarantinePath(siblingOf: self.path))
-        let split = Self.split(loaded, strict: strict, keeping: keeping)
+        let (liveLoaded, _) = Self.loadLiveFile(from: self.path)
+        let (quarLoaded, _) = Self.loadLiveFile(from: Self.quarantinePath(siblingOf: self.path))
+        let split = Self.split(liveLoaded, strict: strict, owner: accountID, keeping: quarLoaded)
         _items = Published(initialValue: split.live)
         _quarantined = Published(initialValue: split.quarantined)
+        if split.pruned {
+            // Quarantined/discarded rows leave the source file: without
+            // this rewrite they reload live on every launch.
+            save(split.live, to: self.path)
+        }
         persistQuarantine()
     }
 
@@ -263,6 +276,9 @@ public final class ScheduledSendStore: ObservableObject {
     public func rebind(accountID: String?) {
         guard accountID != self.accountID else { return }
         self.accountID = accountID
+        // Live claims belong to passes bound to the previous owner;
+        // they must not suppress the new owner's crash-retry reclaim.
+        activeClaims.removeAll()
         if let accountID {
             path = Self.queuePath(for: accountID, siblingOf: path)
             Self.migrateLegacyQueueFile(newPath: path, accountID: accountID)
@@ -271,10 +287,16 @@ public final class ScheduledSendStore: ObservableObject {
         }
         drainLegacyFileIfPresent()
         let strict = accountID != nil
-        let loaded = Self.loadBestEffort(from: self.path)
-        let keeping = Self.loadBestEffort(from: Self.quarantinePath(siblingOf: self.path))
+        let (liveLoaded, _) = Self.loadLiveFile(from: self.path)
+        let (quarLoaded, _) = Self.loadLiveFile(from: Self.quarantinePath(siblingOf: self.path))
+        let keeping = quarLoaded
             .filter { q in !quarantined.contains { $0.id == q.id } } + quarantined
-        (items, quarantined) = Self.split(loaded, strict: strict, keeping: keeping)
+        let split = Self.split(liveLoaded, strict: strict, owner: accountID, keeping: keeping)
+        items = split.live
+        quarantined = split.quarantined
+        if split.pruned {
+            save(items, to: path)
+        }
         persistQuarantine()
     }
 
@@ -304,23 +326,32 @@ public final class ScheduledSendStore: ObservableObject {
         }
     }
 
-    /// Split loaded entries: ownerless → quarantine when `strict`
-    /// (owned store or the legacy shared file), else keep. Previously
-    /// quarantined entries survive (`keeping`).
+    /// Split loaded entries when `strict` (owned store or the legacy
+    /// shared file): any row not owned by `owner` — ownerless rows and
+    /// rows stamped by a different account — moves to quarantine instead
+    /// of the live queue. Previously quarantined entries survive
+    /// (`keeping`). Duplicate ids collapse (first wins), so a doubled
+    /// write can never double-fire. `pruned` is true when any loaded row
+    /// did not stay live: the caller rewrites the source file so the
+    /// quarantined/discarded rows do not return on the next launch.
     private static func split(
-        _ loaded: [ScheduledItem], strict: Bool, keeping: [ScheduledItem] = []
-    ) -> (live: [ScheduledItem], quarantined: [ScheduledItem]) {
+        _ loaded: [ScheduledItem], strict: Bool, owner: String?,
+        keeping: [ScheduledItem] = []
+    ) -> (live: [ScheduledItem], quarantined: [ScheduledItem], pruned: Bool) {
         var live: [ScheduledItem] = []
         var quar = keeping
-        let known = Set(keeping.map(\.id))
-        for item in loaded where !known.contains(item.id) {
-            if strict, item.accountID == nil {
+        var pruned = false
+        var seen = Set(keeping.map(\.id))
+        for item in loaded {
+            guard seen.insert(item.id).inserted else { pruned = true; continue }
+            if strict, item.accountID != owner {
                 quar.append(item)
+                pruned = true
             } else {
                 live.append(item)
             }
         }
-        return (live, quar)
+        return (live, quar, pruned)
     }
 
     /// Drop one quarantined item (user reviewed; never sent).
@@ -351,9 +382,12 @@ public final class ScheduledSendStore: ObservableObject {
     }
 
     /// Drop one queued item without sending. Unknown ids are a no-op.
-    /// Persists immediately (a cancelled item stays cancelled).
+    /// Persists immediately (a cancelled item stays cancelled). Refuses
+    /// an id a dispatch pass still holds: killing a live claim would
+    /// orphan the in-flight outcome (the later settle must find its row).
     public func cancel(id: String) {
-        guard let i = items.firstIndex(where: { $0.id == id }) else { return }
+        guard !activeClaims.contains(id),
+              let i = items.firstIndex(where: { $0.id == id }) else { return }
         var next = items
         next.remove(at: i)
         guard save(next, to: path) else { return }
@@ -362,9 +396,12 @@ public final class ScheduledSendStore: ObservableObject {
 
     /// Pull one queued item back for editing: removes it (persisted) and
     /// returns it so the composer can restore the text to the draft.
-    /// Unknown ids yield nil.
+    /// Unknown ids yield nil, as do ids a dispatch pass still holds
+    /// (editing mid-flight would double-send: the in-flight post plus
+    /// the re-sent edit).
     public func takeForEdit(id: String) -> ScheduledItem? {
-        guard let i = items.firstIndex(where: { $0.id == id }) else { return nil }
+        guard !activeClaims.contains(id),
+              let i = items.firstIndex(where: { $0.id == id }) else { return nil }
         var next = items
         let item = next.remove(at: i)
         guard save(next, to: path) else { return nil }
@@ -377,19 +414,19 @@ public final class ScheduledSendStore: ObservableObject {
         items.filter { $0.chatID == chatID }.sorted { $0.fireAt < $1.fireAt }
     }
 
-    /// Claim every QUEUED item due at `now` (and matching `matching`),
-    /// oldest fire time first: marks them `.attempting` AND persists
-    /// BEFORE returning, so each item fires at most once no matter how
-    /// the ticks overlap, and a crash after the claim retries instead
-    /// of losing the send. The app's demo mode matches the open chat
-    /// only (non-open demo items wait for their chat to open instead
-    /// of being claimed into the void — there is no server to hold
-    /// them).
+    /// Claim every QUEUED item due at `now` for this store's owner (and
+    /// matching `matching`), oldest fire time first: marks them
+    /// `.attempting` AND persists BEFORE returning, so each item fires
+    /// at most once no matter how the ticks overlap, and a crash after
+    /// the claim retries instead of losing the send. The app's demo mode
+    /// matches the open chat only (non-open demo items wait for their
+    /// chat to open instead of being claimed into the void — there is no
+    /// server to hold them).
     public func claimDue(
         now: Date = Date(), matching: (ScheduledItem) -> Bool = { _ in true }
     ) -> [ScheduledItem] {
         let due = items.filter {
-            $0.state == .queued && $0.fireAt <= now && matching($0)
+            $0.state == .queued && $0.accountID == accountID && $0.fireAt <= now && matching($0)
         }.sorted { $0.fireAt < $1.fireAt }
         guard !due.isEmpty else { return [] }
         let ids = Set(due.map(\.id))
@@ -400,36 +437,45 @@ public final class ScheduledSendStore: ObservableObject {
         }
         guard save(next, to: path) else { return [] }
         items = next
+        activeClaims.formUnion(ids)
         // Return the marked (persisted) items, not the pre-mark snapshot.
         return next.filter { ids.contains($0.id) }.sorted { $0.fireAt < $1.fireAt }
     }
 
     /// Claim due items and deliver each through `sender` (tests/demo
-    /// inject a recorder that never touches core), then acknowledge
-    /// each (removes + persists). Returns the delivered items, oldest
-    /// first.
+    /// inject a recorder that never touches core): `true` acknowledges
+    /// the item (removes + persists), `false` parks it for the user
+    /// (`.needsAttention`, never silently retried or dropped). The old
+    /// Void-sender form acked regardless of delivery; the outcome is the
+    /// commit signal now. Returns the delivered items, oldest first.
     @discardableResult
     public func fireDue(
-        now: Date = Date(), sender: (ScheduledItem) -> Void
+        now: Date = Date(), sender: (ScheduledItem) -> Bool
     ) -> [ScheduledItem] {
         let due = claimDue(now: now)
         for item in due {
-            sender(item)
-            acknowledge(id: item.id)
+            if sender(item) {
+                acknowledge(id: item.id)
+            } else {
+                noteFailure(id: item.id, message: "delivery failed")
+            }
         }
         return due
     }
 
     /// Live delivery claim: every QUEUED item due at `now` for
-    /// `accountID`, plus every `.attempting` one (a crash between claim
-    /// and dispatch, retried verify-first) — oldest first. Marks
-    /// `.attempting` and persists before returning; a persistence
-    /// failure claims nothing (both sides stay queued for next tick).
-    /// Never claims another account's items, paused or signed out.
+    /// `accountID`, plus every `.attempting` one whose pass is gone (a
+    /// crash between claim and dispatch — a live pass still holding the
+    /// token is never reclaimed mid-send), retried verify-first — oldest
+    /// first. Marks `.attempting` and persists before returning; a
+    /// persistence failure claims nothing (both sides stay queued for
+    /// next tick). Never claims another account's items, paused or
+    /// signed out.
     public func claimForDelivery(now: Date, accountID: String) -> [ScheduledItem] {
         let due = items.filter {
             $0.accountID == accountID
-                && ($0.state == .queued || $0.state == .attempting)
+                && ($0.state == .queued
+                    || ($0.state == .attempting && !activeClaims.contains($0.id)))
                 && $0.fireAt <= now
         }.sorted { $0.fireAt < $1.fireAt }
         guard !due.isEmpty else { return [] }
@@ -441,14 +487,41 @@ public final class ScheduledSendStore: ObservableObject {
         }
         guard save(next, to: path) else { return [] }
         items = next
+        activeClaims.formUnion(ids)
         // Return the marked (persisted) items, not the pre-mark snapshot.
         return next.filter { ids.contains($0.id) }.sorted { $0.fireAt < $1.fireAt }
+    }
+
+    /// Claim one item by id for the owning account (the Send Now path):
+    /// marks `.attempting` + persists + holds the live token, so an
+    /// in-flight timer batch can neither reclaim it nor double it, and a
+    /// second Send Now finds nothing. Nil for unknown, foreign-owned, or
+    /// already-claimed ids.
+    public func claimSingle(id: String, accountID: String) -> ScheduledItem? {
+        guard let i = items.firstIndex(where: { $0.id == id }),
+              items[i].accountID == accountID,
+              !activeClaims.contains(id) else { return nil }
+        var next = items
+        next[i].state = .attempting
+        next[i].attempts += 1
+        guard save(next, to: path) else { return nil }
+        items = next
+        activeClaims.insert(id)
+        return next[i]
+    }
+
+    /// Release one live claim without settling (a dispatch pass that
+    /// parked before sending, or an owner-file settle done elsewhere):
+    /// the item stays `.attempting` for its owner's verify-first retry.
+    public func releaseClaim(id: String) {
+        activeClaims.remove(id)
     }
 
     /// Delivery landed: remove the item (persisted). Unknown ids are a
     /// no-op (e.g. an account switch rebound the store mid-flight; the
     /// next switch-back retries verify-first and settles it there).
     public func acknowledge(id: String) {
+        activeClaims.remove(id)
         guard items.contains(where: { $0.id == id }) else { return }
         let next = items.filter { $0.id != id }
         guard save(next, to: path) else { return }
@@ -461,6 +534,7 @@ public final class ScheduledSendStore: ObservableObject {
     /// persistence failure the item stays `.attempting` (next tick
     /// retries verify-first instead of losing the outcome).
     public func noteFailure(id: String, message: String) {
+        activeClaims.remove(id)
         guard let i = items.firstIndex(where: { $0.id == id }) else { return }
         var next = items
         next[i].state = .needsAttention
@@ -471,11 +545,27 @@ public final class ScheduledSendStore: ObservableObject {
 
     /// Load the queue file; missing or corrupt yields [] (never throws).
     nonisolated public static func loadBestEffort(from path: String) -> [ScheduledItem] {
+        loadLiveFile(from: path).items
+    }
+
+    /// Load one queue file, distinguishing the three outcomes a plain []
+    /// cannot: missing (no file — a fresh queue), corrupt (undecodable
+    /// bytes — moved aside to `<path>.corrupt` so the evidence survives
+    /// and the next launch starts clean), and loaded. Callers must not
+    /// treat corrupt like an authoritative empty: the rows are unknown,
+    /// not known-absent.
+    nonisolated static func loadLiveFile(from path: String) -> (items: [ScheduledItem], corrupt: Bool) {
         let url = URL(fileURLWithPath: NSString(string: path).expandingTildeInPath)
-        guard let data = try? Data(contentsOf: url),
-              let items = try? JSONDecoder().decode([ScheduledItem].self, from: data)
-        else { return [] }
-        return items
+        guard let data = try? Data(contentsOf: url) else { return ([], false) }
+        if let items = try? JSONDecoder().decode([ScheduledItem].self, from: data) {
+            return (items, false)
+        }
+        // Present but undecodable (torn write, foreign bytes): preserve
+        // the bytes beside the file and load empty.
+        let backup = url.appendingPathExtension("corrupt")
+        try? FileManager.default.removeItem(at: backup)
+        try? FileManager.default.moveItem(at: url, to: backup)
+        return ([], true)
     }
 
     /// Encode `items` to `filePath` (atomic write, parents created).

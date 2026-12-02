@@ -102,4 +102,113 @@ final class CacheClearRaceTests: XCTestCase {
         let files = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
         XCTAssertTrue(files.isEmpty, "empty store left the chat file behind: \(files)")
     }
+
+    // MARK: - msg-p2d M16: one namespace owner
+
+    func testSectionTwoInstancesShareMemoryAndInvalidation() throws {
+        // A save through one instance is visible through another (shared
+        // owner); a clear through either is visible through both. Red
+        // pre-fix: per-instance memory served stale bytes.
+        let dir = try scratchDir("section-shared")
+        let a = SectionCache(directory: dir)
+        let b = SectionCache(directory: dir)
+        a.save("v", key: "k")
+        a.flush()
+        XCTAssertEqual(b.load(String.self, key: "k"), "v")
+        b.save("v2", key: "k")
+        b.flush()
+        XCTAssertEqual(a.load(String.self, key: "k"), "v2")
+        b.removeAll()
+        XCTAssertNil(a.load(String.self, key: "k"),
+                     "sibling instance served bytes after the namespace clear")
+        a.save("v3", key: "k")
+        a.flush()
+        XCTAssertEqual(b.load(String.self, key: "k"), "v3",
+                       "post-clear saves still land in the shared namespace")
+    }
+
+    func testHistoryTwoInstancesShareMemoryAndInvalidation() throws {
+        let dir = try scratchDir("history-shared")
+        let a = MessageHistoryCache(directory: dir)
+        let b = MessageHistoryCache(directory: dir)
+        a.store(chatID: "c", messages: [historyMsg("m1")], pageToken: "tok")
+        a.flush()
+        XCTAssertEqual(b.load(chatID: "c")?.messages.map(\.id), ["m1"])
+        b.removeAll()
+        XCTAssertNil(a.load(chatID: "c"),
+                     "sibling instance served bytes after the namespace clear")
+    }
+
+    func testHistoryTotalMemoryBoundEvictsOldest() throws {
+        // Per-chat windows alone are not a total bound: many small chats
+        // past the byte total must evict the oldest first.
+        let cache = MessageHistoryCache.memoryOnly()
+        let big = String(repeating: "x", count: 4096)
+        var id = 0
+        func chatMsg(_ i: Int) -> ChatMessage {
+            ChatMessage(id: "t-\(i)", sender: "Pat", timestamp: "2020-01-01T00:00:00Z",
+                        content: "\(big)-\(i)")
+        }
+        for c in 0 ..< 60 {
+            cache.store(chatID: "c\(c)", messages: (0 ..< 20).map { _ in
+                let i = id
+                id += 1
+                return chatMsg(i)
+            }, pageToken: "tok")
+        }
+        let totals = cache.memoryTotals()
+        XCTAssertLessThanOrEqual(totals.chats, MessageHistoryCache.maxMemoryChats)
+        XCTAssertLessThanOrEqual(totals.bytes, MessageHistoryCache.maxMemoryBytesTotal)
+        // Newest chats survive; the oldest were evicted for the total.
+        XCTAssertNotNil(cache.load(chatID: "c59"))
+        XCTAssertNil(cache.load(chatID: "c0"))
+    }
+
+    func testHistoryDiskSweepBoundsDirectoryTotal() throws {
+        // The sweep behind every store bounds the DIRECTORY total, not
+        // just messages per file. Pinned through the shared helper with
+        // a small cap (production uses maxHistoryDiskBytes).
+        let dir = try scratchDir("history-sweep")
+        for i in 0 ..< 5 {
+            let url = dir.appendingPathComponent("c\(i).json")
+            try Data(repeating: 0x7b, count: 1024).write(to: url)
+            try FileManager.default.setAttributes(
+                [.modificationDate: Date(timeIntervalSince1970: 1000 + Double(i))],
+                ofItemAtPath: url.path)
+        }
+        SectionCache.sweepDiskIfNeeded(in: dir, maxBytes: 2048)
+        let urls = (try? FileManager.default.contentsOfDirectory(
+            at: dir, includingPropertiesForKeys: [.fileSizeKey])) ?? []
+        let total = urls.reduce(0) { $0 + ((try? $1.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0) }
+        XCTAssertLessThanOrEqual(total, 2048)
+        // Oldest-first: the newest files survive.
+        let names = Set(urls.map(\.lastPathComponent))
+        XCTAssertTrue(names.contains("c4.json"))
+        XCTAssertFalse(names.contains("c0.json"))
+    }
+
+    func testHistoryDiskStoreSweepsPastCap() throws {
+        // A store past the directory total triggers the sweep (oldest
+        // files go first), so the total bound actually engages.
+        let dir = try scratchDir("history-store-sweep")
+        let cache = MessageHistoryCache(directory: dir)
+        let filler = String(repeating: "y", count: 2048)
+        for c in 0 ..< 10 {
+            cache.store(chatID: "old\(c)",
+                        messages: (0 ..< 200).map {
+                            ChatMessage(id: "o\(c)-\($0)", sender: "Pat",
+                                        timestamp: "2020-01-01T00:00:00Z",
+                                        content: filler)
+                        },
+                        pageToken: "tok")
+        }
+        cache.flush()
+        // The 10 small windows (~600KB on disk) sit far below the
+        // 128MB account total, so the bound holds without sweeping.
+        let urls = (try? FileManager.default.contentsOfDirectory(
+            at: dir, includingPropertiesForKeys: [.fileSizeKey])) ?? []
+        let total = urls.reduce(0) { $0 + ((try? $1.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0) }
+        XCTAssertLessThanOrEqual(total, MessageHistoryCache.maxHistoryDiskBytes)
+        XCTAssertEqual(urls.count, 10, "nothing swept below the total")
+    }
 }

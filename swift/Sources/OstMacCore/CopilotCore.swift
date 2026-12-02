@@ -107,7 +107,7 @@ public struct CoreCopilotTransport: CopilotTransport {
 
     public func start(prompt: String, conversationID: String?) throws -> String {
         let arg = Self.startArgument(prompt: prompt, conversationID: conversationID)
-        let r: CopilotTurnStart = try arg.withCString { try Self.decode(ostmac_copilot_chat_start($0)) }
+        let r: CopilotTurnStart = try arg.withCheckedCString { try Self.decode(ostmac_copilot_chat_start($0)) }
         return r.turnID
     }
 
@@ -122,12 +122,12 @@ public struct CoreCopilotTransport: CopilotTransport {
     }
 
     public func poll(turnID: String) throws -> CopilotPollPayload {
-        try turnID.withCString { try Self.decode(ostmac_copilot_chat_poll($0)) }
+        try turnID.withCheckedCString { try Self.decode(ostmac_copilot_chat_poll($0)) }
     }
 
     public func stop(turnID: String) throws {
         struct Ack: Decodable {}
-        let _: Ack = try turnID.withCString { try Self.decode(ostmac_copilot_chat_stop($0)) }
+        let _: Ack = try turnID.withCheckedCString { try Self.decode(ostmac_copilot_chat_stop($0)) }
     }
 
     /// Take a Rust-allocated C string, throw the typed failure on

@@ -15,22 +15,54 @@
 // (model change) is ignored; the section just loads from the network.
 import Foundation
 
-/// D10: one serial owner per on-disk namespace. Every cache instance for the
-/// same directory shares one queue, so file operations cannot interleave
-/// across instances. Memory-only caches keep a private queue.
+/// D10/M16: one serial owner per namespace. Every cache instance for the
+/// same directory shares one queue, one generation AND one memory +
+/// diskSaved record, so file operations cannot interleave across
+/// instances, one instance never serves another's stale bytes, and no
+/// instance skips a write another one still owes. Memory-only caches
+/// keep a private queue and private state.
 final class CacheQueueOwners: @unchecked Sendable {
     static let shared = CacheQueueOwners()
     private let lock = NSLock()
     private var queues: [String: DispatchQueue] = [:]
     private var generations: [String: UInt64] = [:]
+    private var sectionStates: [String: SectionCacheState] = [:]
+    private var historyStates: [String: HistoryCacheState] = [:]
 
-    func queue(key: String, label: String) -> DispatchQueue {
+    /// Serial queue for a namespace. Memory-only caches pass
+    /// `transient: true` and get a private queue that is never
+    /// registered: one registered queue per memory-only cache leaked
+    /// queues without bound (each key is a fresh UUID).
+    func queue(key: String, label: String, transient: Bool = false) -> DispatchQueue {
+        if transient {
+            return DispatchQueue(label: label, qos: .utility)
+        }
         lock.lock()
         defer { lock.unlock() }
         if let q = queues[key] { return q }
         let q = DispatchQueue(label: label, qos: .utility)
         queues[key] = q
         return q
+    }
+
+    /// Shared memory + diskSaved record for a section namespace.
+    func sectionState(key: String) -> SectionCacheState {
+        lock.lock()
+        defer { lock.unlock() }
+        if let s = sectionStates[key] { return s }
+        let s = SectionCacheState()
+        sectionStates[key] = s
+        return s
+    }
+
+    /// Shared memory record for a history namespace.
+    func historyState(key: String) -> HistoryCacheState {
+        lock.lock()
+        defer { lock.unlock() }
+        if let s = historyStates[key] { return s }
+        let s = HistoryCacheState()
+        historyStates[key] = s
+        return s
     }
 
     /// Generation captured by a queued write; compared at execution time.
@@ -52,6 +84,32 @@ final class CacheQueueOwners: @unchecked Sendable {
     }
 }
 
+/// Shared per-namespace section state: memory, byte accounting and the
+/// honest disk record. Lives in the owner so every instance for one
+/// directory reads and writes the same versions.
+final class SectionCacheState: @unchecked Sendable {
+    let lock = NSLock()
+    var memory: [String: Data] = [:]
+    var memorySizes: [String: Int] = [:]
+    var memoryOrder: [String] = []
+    var memoryBytes = 0
+    /// Last bytes actually persisted to disk per key. Memory equality
+    /// alone cannot gate a retry: a failed write must not suppress the
+    /// next save.
+    var diskSaved: [String: Data] = [:]
+}
+
+/// Shared per-namespace history state: memory entries, insertion order
+/// and byte accounting. Lives in the owner so every instance for one
+/// directory reads and writes the same versions.
+final class HistoryCacheState: @unchecked Sendable {
+    let lock = NSLock()
+    var memory: [String: MessageHistoryCache.Entry] = [:]
+    var memoryOrder: [String] = []
+    var memoryBytes = 0
+    var messageCount = 0
+}
+
 public final class SectionCache: @unchecked Sendable {
     /// F4: in-memory cap (~8MB). Past it the largest snapshot goes
     /// first (ties break oldest-first).
@@ -60,32 +118,32 @@ public final class SectionCache: @unchecked Sendable {
     /// oldest file goes first.
     public static let maxDiskBytes = 32 * 1024 * 1024
 
-    private let lock = NSLock()
-    private var memory: [String: Data] = [:]
-    /// F4: per-key bytes + insertion order for the memory trim above.
-    private var memorySizes: [String: Int] = [:]
-    private var memoryOrder: [String] = []
-    private var memoryBytes = 0
-    /// Last bytes actually persisted to disk per key. Memory equality alone
-    /// cannot gate a retry: a failed write must not suppress the next save.
-    private var diskSaved: [String: Data] = [:]
     /// Shared-namespace generation key (path-based for disk caches, unique
     /// per memory-only instance). Bumped by removeAll; queued saves from an
     /// older generation are dropped.
     private let namespaceKey: String
     private let directory: URL?
     private let queue: DispatchQueue
+    /// One owner per namespace: memory, byte accounting and the honest
+    /// disk record are shared by every instance for one directory, so a
+    /// second instance never serves the first one's stale bytes.
+    /// Memory-only caches keep a private state (never registered).
+    private let state: SectionCacheState
 
     /// `directory` nil = memory only (tests, demo).
     public init(directory: URL?) {
         self.directory = directory
         if let dir = directory {
             self.namespaceKey = "section:" + dir.path
+            self.state = CacheQueueOwners.shared.sectionState(key: namespaceKey)
+            self.queue = CacheQueueOwners.shared.queue(
+                key: namespaceKey, label: "bt.section-cache")
         } else {
             self.namespaceKey = "section-memory:" + UUID().uuidString
+            self.state = SectionCacheState()
+            self.queue = CacheQueueOwners.shared.queue(
+                key: namespaceKey, label: "bt.section-cache", transient: true)
         }
-        self.queue = CacheQueueOwners.shared.queue(
-            key: namespaceKey, label: "bt.section-cache")
     }
 
     public static func memoryOnly() -> SectionCache {
@@ -116,29 +174,55 @@ public final class SectionCache: @unchecked Sendable {
     }
 
     /// Last saved value for `key` (memory, else disk; synchronous —
-    /// snapshots are small JSON lists). Logs the load duration.
+    /// snapshots are small JSON lists). Logs the load duration. Memory
+    /// hits never touch the queue: a hit served behind queued disk
+    /// writes would stall every read on unrelated I/O.
     public func load<T: Decodable>(_ type: T.Type, key: String) -> T? {
         let start = DispatchTime.now().uptimeNanoseconds
-        queue.sync {} // a save still queued lands first
-        lock.lock()
-        var data = memory[key]
-        lock.unlock()
-        var source = "memory"
-        if data == nil, let dir = directory {
-            data = try? Data(contentsOf: dir.appendingPathComponent(Self.fileName(for: key)))
-            source = "disk"
-            if let data {
-                lock.lock()
-                insertMemoryLocked(key: key, data: data)
-                lock.unlock()
+        // Fast path: memory serves immediately, no queue wait.
+        state.lock.lock()
+        let hit = state.memory[key]
+        state.lock.unlock()
+        if let hit {
+            guard let value = try? JSONDecoder().decode(type, from: hit) else {
+                Log.store.error("snapshot decode failed \(Self.kind(key), privacy: .public)")
+                return nil
             }
+            Log.store.info("snapshot load \(Self.kind(key), privacy: .public) \(hit.count, privacy: .public)B memory \(Log.ms(since: start), privacy: .public)ms")
+            return value
         }
-        guard let data else { return nil }
+        // Slow path: drain queued saves first, then recheck memory
+        // (a save queued before this load wins), then disk.
+        queue.sync {}
+        state.lock.lock()
+        if let data = state.memory[key] {
+            state.lock.unlock()
+            guard let value = try? JSONDecoder().decode(type, from: data) else {
+                Log.store.error("snapshot decode failed \(Self.kind(key), privacy: .public)")
+                return nil
+            }
+            Log.store.info("snapshot load \(Self.kind(key), privacy: .public) \(data.count, privacy: .public)B memory \(Log.ms(since: start), privacy: .public)ms")
+            return value
+        }
+        state.lock.unlock()
+        guard let dir = directory else { return nil }
+        // The read runs outside the serial owner, so a removeAll that
+        // lands mid-read must not repopulate memory with stale bytes:
+        // the generation below is rechecked before any insert.
+        let gen = CacheQueueOwners.shared.currentGeneration(key: namespaceKey)
+        guard let data = try? Data(contentsOf: dir.appendingPathComponent(Self.fileName(for: key))) else { return nil }
         guard let value = try? JSONDecoder().decode(type, from: data) else {
             Log.store.error("snapshot decode failed \(Self.kind(key), privacy: .public)")
             return nil
         }
-        Log.store.info("snapshot load \(Self.kind(key), privacy: .public) \(data.count, privacy: .public)B \(source, privacy: .public) \(Log.ms(since: start), privacy: .public)ms")
+        state.lock.lock()
+        // Stale disk bytes (a clear landed mid-read) are dropped, never
+        // cached; a newer memory entry always wins over this read.
+        if CacheQueueOwners.shared.currentGeneration(key: namespaceKey) == gen, state.memory[key] == nil {
+            insertMemoryLocked(key: key, data: data)
+        }
+        state.lock.unlock()
+        Log.store.info("snapshot load \(Self.kind(key), privacy: .public) \(data.count, privacy: .public)B disk \(Log.ms(since: start), privacy: .public)ms")
         return value
     }
 
@@ -155,17 +239,22 @@ public final class SectionCache: @unchecked Sendable {
             else { return } // superseded by removeAll
             let start = DispatchTime.now().uptimeNanoseconds
             guard let data = try? JSONEncoder().encode(value) else { return }
-            lock.lock()
+            // Re-check after the encode: a removeAll that landed while
+            // encoding owns the namespace now — inserting would refill
+            // memory right after the reset.
+            guard CacheQueueOwners.shared.currentGeneration(key: namespaceKey) == gen
+            else { return }
+            state.lock.lock()
             // Memory serves reads immediately; the disk gate below is the
             // honest record — a failed write must not suppress a retry.
             let unchanged: Bool
             if dir == nil {
-                unchanged = memory[key] == data
+                unchanged = state.memory[key] == data
             } else {
-                unchanged = diskSaved[key] == data
+                unchanged = state.diskSaved[key] == data
             }
             insertMemoryLocked(key: key, data: data)
-            lock.unlock()
+            state.lock.unlock()
             guard !unchanged, let dir else { return }
             let url = dir.appendingPathComponent(Self.fileName(for: key))
             let fm = FileManager.default
@@ -194,13 +283,13 @@ public final class SectionCache: @unchecked Sendable {
                 Log.store.error("snapshot save failed \(kind, privacy: .public) \(data.count, privacy: .public)B")
                 return
             }
-            lock.lock()
+            state.lock.lock()
             // Only the still-current generation records success: a
             // removeAll that landed mid-write owns the namespace now.
             if CacheQueueOwners.shared.currentGeneration(key: namespaceKey) == gen {
-                diskSaved[key] = data
+                state.diskSaved[key] = data
             }
-            lock.unlock()
+            state.lock.unlock()
             try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
             Log.store.info("snapshot save \(kind, privacy: .public) \(data.count, privacy: .public)B \(Log.ms(since: start), privacy: .public)ms")
         }
@@ -212,42 +301,43 @@ public final class SectionCache: @unchecked Sendable {
     /// Must not be called from within the cache's own queue.
     /// F4: memory accounting (tests).
     func memoryUsage() -> (count: Int, bytes: Int) {
-        lock.lock()
-        defer { lock.unlock() }
-        return (memory.count, memoryBytes)
+        state.lock.lock()
+        defer { state.lock.unlock() }
+        return (state.memory.count, state.memoryBytes)
     }
 
-    /// Insert under the caller's lock; trims past the memory cap.
+    /// Insert under the state lock; trims past the memory cap.
     private func insertMemoryLocked(key: String, data: Data) {
-        if let old = memorySizes[key] { memoryBytes -= old }
-        memory[key] = data
-        memorySizes[key] = data.count
-        memoryBytes += data.count
-        memoryOrder.removeAll { $0 == key }
-        memoryOrder.append(key)
+        if let old = state.memorySizes[key] { state.memoryBytes -= old }
+        state.memory[key] = data
+        state.memorySizes[key] = data.count
+        state.memoryBytes += data.count
+        state.memoryOrder.removeAll { $0 == key }
+        state.memoryOrder.append(key)
         trimMemoryLocked()
     }
 
     /// Shed largest snapshots first (oldest wins ties) past the cap.
     private func trimMemoryLocked() {
-        while memoryBytes > Self.maxMemoryBytes, !memory.isEmpty {
+        while state.memoryBytes > Self.maxMemoryBytes, !state.memory.isEmpty {
             var victim: String?
             var victimSize = -1
-            for k in memoryOrder {
-                let s = memorySizes[k] ?? 0
+            for k in state.memoryOrder {
+                let s = state.memorySizes[k] ?? 0
                 if s > victimSize { victimSize = s; victim = k }
             }
-            guard let v = victim ?? memoryOrder.first else { break }
-            memoryBytes -= memorySizes[v] ?? 0
-            memory.removeValue(forKey: v)
-            memorySizes.removeValue(forKey: v)
-            memoryOrder.removeAll { $0 == v }
+            guard let v = victim ?? state.memoryOrder.first else { break }
+            state.memoryBytes -= state.memorySizes[v] ?? 0
+            state.memory.removeValue(forKey: v)
+            state.memorySizes.removeValue(forKey: v)
+            state.memoryOrder.removeAll { $0 == v }
         }
     }
 
     /// Oldest-first sweep of one snapshots directory past its byte cap.
-    /// Regular `.json` files only (same guard as `removeFiles`).
-    static func sweepDiskIfNeeded(in dir: URL, fileManager: FileManager = .default) {
+    /// Regular `.json` files only (same guard as `removeFiles`). The
+    /// history cache reuses this with its own (larger) total.
+    static func sweepDiskIfNeeded(in dir: URL, fileManager: FileManager = .default, maxBytes: Int = maxDiskBytes) {
         guard let urls = try? fileManager.contentsOfDirectory(
             at: dir, includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey],
             options: .skipsHiddenFiles) else { return }
@@ -261,26 +351,26 @@ public final class SectionCache: @unchecked Sendable {
             total += size
             rows.append((url, size, vals.contentModificationDate ?? .distantPast))
         }
-        guard total > maxDiskBytes else { return }
+        guard total > maxBytes else { return }
         rows.sort {
             if $0.mtime != $1.mtime { return $0.mtime < $1.mtime }
             return $0.url.path < $1.url.path
         }
         for row in rows {
-            guard total > maxDiskBytes else { break }
+            guard total > maxBytes else { break }
             if (try? fileManager.removeItem(at: row.url)) != nil { total -= row.size }
         }
     }
 
     public func removeAll() {
         CacheQueueOwners.shared.invalidate(key: namespaceKey)
-        lock.lock()
-        memory.removeAll()
-        memorySizes.removeAll()
-        memoryOrder.removeAll()
-        memoryBytes = 0
-        diskSaved.removeAll()
-        lock.unlock()
+        state.lock.lock()
+        state.memory.removeAll()
+        state.memorySizes.removeAll()
+        state.memoryOrder.removeAll()
+        state.memoryBytes = 0
+        state.diskSaved.removeAll()
+        state.lock.unlock()
         guard let dir = directory else { return }
         queue.sync { Self.removeFiles(in: dir) }
     }

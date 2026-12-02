@@ -291,6 +291,21 @@ final class TeamsFrameTests: XCTestCase {
         store.destroy()
     }
 
+    func testLoadCustomURLRejectsNonAllowlisted() {
+        // msg-p2d H12: storage-time policy — a merely parseable URL
+        // (javascript:, file:, off-list host) never becomes the frame URL.
+        let store = TeamsFrameStore(defaults: freshDefaults())
+        for raw in ["javascript:alert(1)", "file:///etc/passwd",
+                    "https://evil.com/teams.microsoft.com",
+                    "http://teams.microsoft.com/l/entity/x"] {
+            store.loadCustomURL(raw)
+            XCTAssertNil(store.customURLString, raw)
+        }
+        store.loadCustomURL("https://teams.microsoft.com/l/entity/x")
+        XCTAssertEqual(store.customURLString, "https://teams.microsoft.com/l/entity/x")
+        store.destroy()
+    }
+
     // MARK: - Escape matrix
 
     func testEscapeDecisionMatrix() {
@@ -304,6 +319,13 @@ final class TeamsFrameTests: XCTestCase {
         XCTAssertEqual(
             TeamsFrameConfig.escapeDecision(url: URL(string: "about:blank")!, isMainFrame: true),
             .allow)
+        // msg-p2d H12: only HTTPS subframes ride allowLogged — opaque
+        // schemes yank even in a subframe.
+        for raw in ["javascript:alert(1)", "data:text/html,<b>x</b>", "file:///tmp/x.html"] {
+            let u = URL(string: raw)!
+            XCTAssertEqual(TeamsFrameConfig.escapeDecision(url: u, isMainFrame: false), .yank, raw)
+            XCTAssertEqual(TeamsFrameConfig.escapeDecision(url: u, isMainFrame: true), .yank, raw)
+        }
     }
 
     // MARK: - Popup / download seams

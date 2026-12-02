@@ -89,9 +89,12 @@ public enum RosterOwnership {
     }
 
     /// Lowercased id with any `8:orgid:` prefix dropped; blank → nil.
+    /// Lowercased BEFORE the prefix strip: the comparison is documented
+    /// case-insensitive, so `8:ORGID:ABC` and `8:orgid:abc` must meet.
     static func normalized(_ id: String?) -> String? {
         guard let raw = id?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
-        return (Mri.oid(from: raw) ?? raw).lowercased()
+        let lower = raw.lowercased()
+        return Mri.oid(from: lower) ?? lower
     }
 }
 
@@ -130,6 +133,12 @@ public final class ChatRosterStore: ObservableObject {
     private let demo: Bool
     private var generation = 0
 
+    /// Per-chat demo ledger: in-memory adds/removes keyed by chat, so a
+    /// `load` reseed never erases them (`load` seeds, then replays the
+    /// ledger for that chat). Live mode never touches it.
+    private var demoLedgerAdded: [String: [ChatMember]] = [:]
+    private var demoLedgerRemoved: [String: Set<String>] = [:]
+
     public nonisolated init(
         demo: Bool = false,
         fetcher: @escaping Fetcher = { try RustCore.chatMembers(chatID: $0) }
@@ -156,7 +165,10 @@ public final class ChatRosterStore: ObservableObject {
         if chatID != chat { members = [] }
         chatID = chat
         if demo {
-            members = DemoChatRoster.members(for: chat)
+            members = Self.applyLedger(
+                DemoChatRoster.members(for: chat),
+                added: demoLedgerAdded[chat] ?? [],
+                removed: demoLedgerRemoved[chat] ?? [])
             source = "demo"
             state = .loaded
             onMembersUpdated?()
@@ -180,9 +192,26 @@ public final class ChatRosterStore: ObservableObject {
     /// GAPL2 demo: people added in memory (no refetch). Members upsert
     /// by MRI (else user id): a re-add replaces the row instead of
     /// duplicating it. Bumps the generation so a stale in-flight load
-    /// cannot clobber the add.
+    /// cannot clobber the add. In demo the change also lands in the
+    /// per-chat ledger, so a later reseed replays it.
     public func applyAdded(_ added: [ChatMember]) {
         generation += 1
+        if demo, let chat = chatID {
+            var ledger = demoLedgerAdded[chat] ?? []
+            for a in added {
+                if let i = ledger.firstIndex(where: { Self.sameMember($0, a) }) {
+                    ledger[i] = a
+                } else {
+                    ledger.append(a)
+                }
+            }
+            demoLedgerAdded[chat] = ledger
+            var removed = demoLedgerRemoved[chat] ?? []
+            for a in added {
+                removed.remove(Self.ledgerKey(a))
+            }
+            demoLedgerRemoved[chat] = removed
+        }
         for a in added {
             if let i = members.firstIndex(where: { Self.sameMember($0, a) }) {
                 members[i] = a
@@ -192,6 +221,28 @@ public final class ChatRosterStore: ObservableObject {
         }
         members = Self.sorted(members)
         onMembersUpdated?()
+    }
+
+    /// Seed rows + ledger adds (upserted), minus ledger removes.
+    static func applyLedger(_ seed: [ChatMember], added: [ChatMember], removed: Set<String>) -> [ChatMember] {
+        var out = seed
+        for a in added {
+            if let i = out.firstIndex(where: { sameMember($0, a) }) {
+                out[i] = a
+            } else {
+                out.append(a)
+            }
+        }
+        out.removeAll { removed.contains(ledgerKey($0)) }
+        return sorted(out)
+    }
+
+    /// Ledger removal key: MRI, else user id (lowercased); empty when
+    /// the row carries no identity (never matches).
+    static func ledgerKey(_ m: ChatMember) -> String {
+        if !m.mri.isEmpty { return m.mri.lowercased() }
+        let u = m.userId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return u.lowercased()
     }
 
     /// Same roster identity: MRI match, else user-id match (blank ids
@@ -204,9 +255,18 @@ public final class ChatRosterStore: ObservableObject {
     }
 
     /// GAPL2 demo: one person removed in memory. Bumps the generation
-    /// so a stale in-flight load cannot resurrect the row.
+    /// so a stale in-flight load cannot resurrect the row. In demo the
+    /// removal also lands in the per-chat ledger (and drops any ledger
+    /// add for the same row).
     public func applyRemoved(mri: String) {
         generation += 1
+        if demo, let chat = chatID {
+            let key = mri.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !key.isEmpty {
+                demoLedgerAdded[chat]?.removeAll { Self.ledgerKey($0) == key }
+                demoLedgerRemoved[chat, default: []].insert(key)
+            }
+        }
         members.removeAll { $0.mri.caseInsensitiveCompare(mri) == .orderedSame }
         onMembersUpdated?()
     }

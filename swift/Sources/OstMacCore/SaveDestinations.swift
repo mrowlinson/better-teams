@@ -87,8 +87,14 @@ public enum SaveDestinations {
         var candidate = sanitizeLeaf(leaf)
         for _ in 0 ..< max(1, maxTries) {
             guard let url = containedURL(dir: dir, leaf: candidate) else { return nil }
-            let fd = url.path.withCString { ptr in
-                Darwin.open(ptr, O_CREAT | O_EXCL | O_WRONLY, 0o600)
+            // NUL in the path fails closed (no claim ever created).
+            let fd: Int32
+            do {
+                fd = try url.path.withCheckedCString { ptr in
+                    Darwin.open(ptr, O_CREAT | O_EXCL | O_WRONLY, 0o600)
+                }
+            } catch {
+                return nil
             }
             if fd >= 0 {
                 return (url, FileHandle(fileDescriptor: fd, closeOnDealloc: true))

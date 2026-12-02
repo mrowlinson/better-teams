@@ -44,9 +44,10 @@ final class ScheduledSendTests: XCTestCase {
         private let lock = NSLock()
         private var _items: [ScheduledItem] = []
 
-        func send(_ item: ScheduledItem) {
+        func send(_ item: ScheduledItem) -> Bool {
             lock.lock(); defer { lock.unlock() }
             _items.append(item)
+            return true
         }
 
         var items: [ScheduledItem] {

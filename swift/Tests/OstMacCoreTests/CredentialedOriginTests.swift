@@ -191,6 +191,36 @@ final class CredentialedOriginTests: XCTestCase {
                        "refused upload never reaches the transport")
     }
 
+    func testDriveSessionPutRejectsRangeLengthMismatch() async throws {
+        // msg-p2d M14: a short/long fragment against its Content-Range
+        // would corrupt the session — disagreement throws before any send.
+        let api = RecordingAPIFetcher()
+        let c = try await client(api: api)
+        let good = Data([1, 2, 3, 4])
+        await XCTAssertThrowsAsync(
+            { _ = try await c.driveSessionPut(
+                uploadURL: "https://fixture.upload.example/session",
+                chunk: good, start: 0, end: 2, total: 4) },
+            "short fragment")
+        await XCTAssertThrowsAsync(
+            { _ = try await c.driveSessionPut(
+                uploadURL: "https://fixture.upload.example/session",
+                chunk: good, start: 0, end: 4, total: 4) },
+            "end past total")
+        await XCTAssertThrowsAsync(
+            { _ = try await c.driveSessionPut(
+                uploadURL: "https://fixture.upload.example/session",
+                chunk: good, start: 3, end: 2, total: 8) },
+            "start past end")
+        XCTAssertEqual(api.calls.count, 0,
+                       "range-refused upload never reaches the transport")
+        _ = try await c.driveSessionPut(
+            uploadURL: "https://fixture.upload.example/session",
+            chunk: good, start: 0, end: 3, total: 8)
+        XCTAssertEqual(api.calls.count, 1)
+        XCTAssertEqual(api.calls.first?.headers["Content-Range"], "bytes 0-3/8")
+    }
+
     // MARK: - redirect revalidation (pure decision)
 
     func testRedirectKeepsCredentialsSameOrigin() {

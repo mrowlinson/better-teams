@@ -12,12 +12,13 @@ import Foundation
 public enum ChatKind: Equatable, Sendable {
     case oneOnOne, group, meeting, selfChat
 
-    /// `48:` = the self chat; `19:meeting_` = a meeting's chat; 1:1 chat
-    /// ids end `@unq.gbl.spaces`; other `19:` threads are groups.
+    /// `48:` = the self chat; meeting prefixes (all clouds, same list
+    /// the mute rule uses) = a meeting's chat; 1:1 chat ids end
+    /// `@unq.gbl.spaces`; other `19:` threads are groups.
     public static func of(chatID: String, isGroup: Bool) -> ChatKind {
         let id = chatID.trimmingCharacters(in: .whitespaces)
         if id.hasPrefix("48:") { return .selfChat }
-        if id.hasPrefix("19:meeting_") || DemoChatTabs.meetingChats.contains(id) { return .meeting }
+        if ChatMuteRule.isMeetingChat(id) || DemoChatTabs.meetingChats.contains(id) { return .meeting }
         if id.hasSuffix("@unq.gbl.spaces") { return .oneOnOne }
         return isGroup ? .group : .oneOnOne
     }
@@ -56,16 +57,22 @@ public enum ChatTabCatalog {
         kind == .meeting ? ["chat", "files", "notes", "recap"] : ["chat", "files", "notes"]
     }
 
+    /// Authoritative app id first: a known app id always decides, so a
+    /// website named like a document (or a document-shaped name on any
+    /// other app) never overrides what the tab actually is. Name and
+    /// extension heuristics apply only when the app id is unknown.
     public static func kind(of t: ChannelTab) -> ChatTabKind {
         let app = t.appID?.lowercased() ?? ""
+        if app == whiteboardAppID { return .whiteboard }
+        if app == officeFileAppID { return .file }
+        if app == websiteAppID { return .website }
+        if app == wikiAppID { return .wiki }
         let name = t.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let appName = t.appName?.lowercased() ?? ""
-        if app == whiteboardAppID || appName == "whiteboard" { return .whiteboard }
+        if appName == "whiteboard" { return .whiteboard }
         if appName == "q&a" || name == "q&a" { return .questions }
-        if app == officeFileAppID || app.hasPrefix("com.microsoft.teamspace.tab.file.")
+        if app.hasPrefix("com.microsoft.teamspace.tab.file.")
             || fileExtensions.contains(fileExtension(t.name)) { return .file }
-        if app == wikiAppID { return .wiki }
-        if app == websiteAppID { return .website }
         return .app
     }
 
@@ -105,10 +112,25 @@ public enum ChatTabCatalog {
             if let u = directURL(t.contentURL) ?? directURL(t.websiteURL) { return .web(u) }
             return .placeholder
         case .file, .whiteboard, .questions, .app:
-            if hasManifest, let c = t.contentURL, !isTeamsTemplate(c) { return .hosted }
+            if hasManifest, let c = t.contentURL, isHostableContent(c) { return .hosted }
             if let u = directURL(t.contentURL) ?? directURL(t.websiteURL) { return .web(u) }
             return .placeholder
         }
+    }
+
+    /// Content that may be handed to the app host: an https address with
+    /// a host (unexpanded `{placeholder}` hosts allowed — the manifest
+    /// resolves them) that is not the Teams web app. Blank, malformed,
+    /// non-https or hostless strings never take the credential-capable
+    /// hosted path; they fall through to the page/placeholder below.
+    public static func isHostableContent(_ s: String) -> Bool {
+        let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty, !isTeamsTemplate(t), let u = URL(string: t),
+              u.scheme?.lowercased() == "https",
+              let h = u.host?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !h.isEmpty
+        else { return false }
+        return true
     }
 
     /// A tab's own page address: http(s), and not the Teams web app.
@@ -163,8 +185,11 @@ public enum ChatTabCatalog {
         isTeamsWebApp(u)
     }
 
-    static func isTeamsHostName(_ h: String) -> Bool {
-        return teamsHosts.contains { h == $0 || h.hasSuffix("." + $0) }
+    public static func isTeamsHostName(_ h: String) -> Bool {
+        // Same canonical host as the router and join parser (case,
+        // trailing root dot): the three never disagree about a host.
+        let host = TeamsLinkRouter.canonicalHost(h)
+        return teamsHosts.contains { host == $0 || host.hasSuffix("." + $0) }
     }
 }
 
@@ -210,7 +235,10 @@ public final class ChatTabsStore: ObservableObject {
     }
 
     /// Add a website/app tab to a chat. On success the returned tab is
-    /// appended to the cache; failure lands in `manageError[chatID]`.
+    /// upserted by id (an idempotent retry never duplicates the row);
+    /// failure lands in `manageError[chatID]`. A successful mutation
+    /// bumps the read generation so a list read begun before it cannot
+    /// overwrite the change.
     public func add(chatID: String, name: String, url: String? = nil, appID: String? = nil) async {
         guard Self.hasTabs(chatID) else { return }
         manageError[chatID] = nil
@@ -219,14 +247,16 @@ public final class ChatTabsStore: ObservableObject {
             let response = try await Task.blocking {
                 try add(chatID, name, appID, url)
             }.value
-            byChat[chatID, default: []].append(response.tab)
+            upsert(chatID: chatID, tab: response.tab)
+            generation[chatID] = (generation[chatID] ?? 0) + 1
         } catch {
             manageError[chatID] = Self.message(for: error)
         }
     }
 
     /// Rename a chat tab (configure). On success the cached row is
-    /// replaced in place; failure lands in `manageError[chatID]`.
+    /// upserted by id (replace, or append when a stale read dropped
+    /// it); failure lands in `manageError[chatID]`.
     public func rename(chatID: String, tabID: String, name: String) async {
         guard Self.hasTabs(chatID) else { return }
         manageError[chatID] = nil
@@ -235,9 +265,8 @@ public final class ChatTabsStore: ObservableObject {
             let response = try await Task.blocking {
                 try rename(chatID, tabID, name)
             }.value
-            if let i = byChat[chatID]?.firstIndex(where: { $0.id == response.tab.id }) {
-                byChat[chatID]?[i] = response.tab
-            }
+            upsert(chatID: chatID, tab: response.tab)
+            generation[chatID] = (generation[chatID] ?? 0) + 1
         } catch {
             manageError[chatID] = Self.message(for: error)
         }
@@ -254,8 +283,18 @@ public final class ChatTabsStore: ObservableObject {
                 try remove(chatID, tabID)
             }.value
             byChat[chatID]?.removeAll { $0.id == tabID }
+            generation[chatID] = (generation[chatID] ?? 0) + 1
         } catch {
             manageError[chatID] = Self.message(for: error)
+        }
+    }
+
+    /// Insert or replace one tab row by id.
+    private func upsert(chatID: String, tab: ChannelTab) {
+        if let i = byChat[chatID]?.firstIndex(where: { $0.id == tab.id }) {
+            byChat[chatID]?[i] = tab
+        } else {
+            byChat[chatID, default: []].append(tab)
         }
     }
 
@@ -265,10 +304,22 @@ public final class ChatTabsStore: ObservableObject {
         return id.hasPrefix("19:") && !ChannelTabsStore.isChannelID(id)
     }
 
+    /// The account whose tabs are cached. Adopted on load: a switch
+    /// drops the previous account's rows and read generations (same
+    /// chat id on two accounts must never share tabs).
+    public private(set) var ownerAccountID: String?
+
     /// Loads one chat's pinned tabs; demo chats get their seeded tabs.
-    public func load(chatID: String, demo: Bool) async {
+    /// `accountID` binds the cache to the reading account.
+    public func load(chatID: String, demo: Bool, accountID: String? = nil) async {
+        if ownerAccountID != accountID {
+            ownerAccountID = accountID
+            byChat = [:]
+            generation = [:]
+        }
         if demo {
             let seeded = DemoChatTabs.tabs(for: chatID)
+            generation[chatID] = (generation[chatID] ?? 0) + 1
             if byChat[chatID] != seeded { byChat[chatID] = seeded }
             return
         }
@@ -277,7 +328,7 @@ public final class ChatTabsStore: ObservableObject {
         generation[chatID] = gen
         let fetcher = listFetcher
         guard let resp = try? await Task.blocking(operation: { try fetcher(chatID) }).value,
-              generation[chatID] == gen else { return }
+              ownerAccountID == accountID, generation[chatID] == gen else { return }
         if byChat[chatID] != resp.tabs { byChat[chatID] = resp.tabs }
     }
 }

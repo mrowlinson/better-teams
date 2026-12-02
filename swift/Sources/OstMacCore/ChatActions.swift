@@ -46,12 +46,12 @@ public struct ChatActionResponse: Decodable, Sendable {
 extension RustCore {
     /// Mute or unmute one chat in Teams (blocking FFI: call off-main).
     public static func setChatMuted(chatID: String, muted: Bool) throws -> ChatActionResponse {
-        try chatID.withCString { try call(ostmac_set_chat_muted($0, muted), as: ChatActionResponse.self) }
+        try chatID.withCheckedCString { try call(ostmac_set_chat_muted($0, muted), as: ChatActionResponse.self) }
     }
 
     /// Hide or unhide one chat in Teams (blocking FFI: call off-main).
     public static func setChatHidden(chatID: String, hidden: Bool) throws -> ChatActionResponse {
-        try chatID.withCString { try call(ostmac_set_chat_hidden($0, hidden), as: ChatActionResponse.self) }
+        try chatID.withCheckedCString { try call(ostmac_set_chat_hidden($0, hidden), as: ChatActionResponse.self) }
     }
 
     /// Teams chat folders, read-only (blocking FFI: call off-main).
@@ -62,8 +62,8 @@ extension RustCore {
     /// Move one chat into a Teams folder ("" = out of every Teams
     /// folder); the answer is the folders after the move, verified.
     public static func moveChatToFolder(chatID: String, folderID: String) throws -> ChatFoldersResponse {
-        try chatID.withCString { c in
-            try folderID.withCString { f in
+        try chatID.withCheckedCString { c in
+            try folderID.withCheckedCString { f in
                 try call(ostmac_chat_folder_move(c, f), as: ChatFoldersResponse.self)
             }
         }

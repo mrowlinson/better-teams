@@ -142,14 +142,16 @@ public enum ChatDeleteRule {
         case unknown, allowed, denied
     }
 
-    /// Whether the chat menu offers Delete for this chat.
+    /// Whether the chat menu offers Delete for this chat. While the
+    /// policy is unknown only a verified ordinary 1:1 offers Delete —
+    /// never a group, a meeting chat, or the self chat.
     public static func canDelete(chatID: String, isGroup: Bool, isMeetingOrganizer: Bool,
                                  policy: Policy) -> Bool {
         let id = chatID.trimmingCharacters(in: .whitespaces)
         guard !id.isEmpty, !ChatListFilter.isSelfChat(id) else { return false }
         switch policy {
         case .denied: return false
-        case .unknown: return !isGroup
+        case .unknown: return !isGroup && !ChatMuteRule.isMeetingChat(id)
         case .allowed:
             if ChatMuteRule.isMeetingChat(id) { return !isMeetingOrganizer }
             return true
@@ -186,13 +188,15 @@ public enum MessagingPolicyReader {
                    valueKeyCount: value?.count ?? 0)
     }
 
-    /// Policy from a parsed reply: a readable flag decides; anything else
-    /// (HTTP error, namespace missing) stays unknown.
+    /// Policy from a parsed reply: a readable flag decides; an explicit
+    /// failure result, an HTTP error, or a missing namespace stays
+    /// unknown (failed and absent are never read as a decision).
     static func policy(_ raw: Raw) -> ChatDeleteRule.Policy {
-        guard (200..<300).contains(raw.status), let v = raw.allowUserDeleteChat else {
+        let failed = raw.resultCode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "failure"
+        guard !failed, (200..<300).contains(raw.status), let v = raw.allowUserDeleteChat else {
             // Namespace present and readable but the flag absent: Teams
             // uses the policy default (false).
-            if (200..<300).contains(raw.status), raw.valueKeyCount > 0 { return .denied }
+            if !failed, (200..<300).contains(raw.status), raw.valueKeyCount > 0 { return .denied }
             return .unknown
         }
         return v ? .allowed : .denied

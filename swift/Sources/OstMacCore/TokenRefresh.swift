@@ -69,12 +69,21 @@ public enum TokenRefreshError: Error, Sendable, Equatable {
 /// cookies or credential storage may ride along, and no cross-origin
 /// redirect is ever followed (P2-B02).
 public struct URLSessionTokenFetcher: TokenRefreshFetcher {
-    private let session: URLSession = URLSession(
+    // One reused transport, not one per refresh: grant POSTs share the
+    // ephemeral, redirect-locked session.
+    private static let sharedSession = URLSession(
         configuration: CredentialedSession.configuration(),
         delegate: CredentialedRedirectDelegate(grantsOnly: true),
         delegateQueue: nil)
 
-    public init() {}
+    /// The reused transport (tests inject stub fetchers instead).
+    public static let shared = URLSessionTokenFetcher(session: sharedSession)
+
+    private let session: URLSession
+
+    public init(session: URLSession? = nil) {
+        self.session = session ?? Self.sharedSession
+    }
 
     public func post(url: URL, headers: [String: String], body: Data) async throws
         -> TokenHTTPResponse

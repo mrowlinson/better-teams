@@ -68,32 +68,43 @@ public final class MessageHistoryCache: @unchecked Sendable {
     public static let maxMemoryMessages = 1000
     /// F4: most chats kept in memory (oldest chat evicted first).
     public static let maxMemoryChats = 50
+    /// M16: total memory cost bound across ALL chats (not just messages
+    /// per file): the oldest chats go first. Per-chat windows alone let
+    /// 50 fat chats pin unbounded memory.
+    public static let maxMemoryBytesTotal = 32 * 1024 * 1024
+    /// M16: total on-disk bound for one account's history directory
+    /// (not just messages per file): oldest files go first.
+    public static let maxHistoryDiskBytes = 128 * 1024 * 1024
     /// F4: longest `ChatMessage.raw` kept for render mining (mention
     /// tint, attachment refs). Hostile blobs truncate to this prefix;
     /// realistic bubbles are far smaller.
     public static let maxRawBytes = 16 * 1024
 
-    private let lock = NSLock()
-    private var memory: [String: Entry] = [:]
-    /// F4: chat insertion order (front = oldest) for the chat-count cap.
-    private var memoryOrder: [String] = []
     /// Shared-namespace generation key (path-based for disk caches, unique
     /// per memory-only instance). Bumped by removeAll; queued disk writes
     /// from an older generation drop.
     private let namespaceKey: String
     private let directory: URL?
     private let queue: DispatchQueue
+    /// One owner per namespace: memory, order and byte accounting are
+    /// shared by every instance for one directory. Memory-only caches
+    /// keep a private state (never registered).
+    private let state: HistoryCacheState
 
     /// `directory` nil = memory only (tests, pop-outs).
     public init(directory: URL?) {
         self.directory = directory
         if let dir = directory {
             self.namespaceKey = "history:" + dir.path
+            self.state = CacheQueueOwners.shared.historyState(key: namespaceKey)
+            self.queue = CacheQueueOwners.shared.queue(
+                key: namespaceKey, label: "bt.history-cache")
         } else {
             self.namespaceKey = "history-memory:" + UUID().uuidString
+            self.state = HistoryCacheState()
+            self.queue = CacheQueueOwners.shared.queue(
+                key: namespaceKey, label: "bt.history-cache", transient: true)
         }
-        self.queue = CacheQueueOwners.shared.queue(
-            key: namespaceKey, label: "bt.history-cache")
     }
 
     public static func memoryOnly() -> MessageHistoryCache {
@@ -133,36 +144,58 @@ public final class MessageHistoryCache: @unchecked Sendable {
         return String(safe.prefix(80)) + "-" + String(h, radix: 16) + ".json"
     }
 
-    /// Cached entry for a chat: memory, else disk (synchronous). Drains
-    /// queued writes/removals first, and prefers a newer memory entry over
-    /// the disk bytes when one landed mid-read — never stale disk.
+    /// Cached entry for a chat: memory, else disk (synchronous). Memory
+    /// hits never touch the queue; misses drain queued writes/removals
+    /// first, prefer a newer memory entry over the disk bytes when one
+    /// landed mid-read, and never install stale disk bytes after a
+    /// clear — never stale disk.
     public func load(chatID: String) -> Entry? {
-        queue.sync {} // queued stores/removals land before the disk read
-        lock.lock()
-        if let e = memory[chatID] {
-            lock.unlock()
+        // Fast path: memory serves immediately, no queue wait.
+        state.lock.lock()
+        if let e = state.memory[chatID] {
+            touchMemoryLocked(chatID: chatID)
+            state.lock.unlock()
             return e
         }
-        lock.unlock()
-        guard let dir = directory,
-              let data = try? Data(contentsOf: dir.appendingPathComponent(Self.fileName(for: chatID))),
+        state.lock.unlock()
+        // Slow path: queued stores/removals land before the disk read.
+        queue.sync {}
+        state.lock.lock()
+        if let e = state.memory[chatID] {
+            touchMemoryLocked(chatID: chatID)
+            state.lock.unlock()
+            return e
+        }
+        state.lock.unlock()
+        guard let dir = directory else { return nil }
+        // The read runs outside the serial owner: capture the
+        // generation and drop the bytes if a clear lands mid-read.
+        let gen = CacheQueueOwners.shared.currentGeneration(key: namespaceKey)
+        guard let data = try? Data(contentsOf: dir.appendingPathComponent(Self.fileName(for: chatID))),
               let e = try? JSONDecoder().decode(Entry.self, from: data),
               !e.messages.isEmpty
         else { return nil }
-        lock.lock()
-        // A newer entry may have been installed while disk was read:
-        // memory always wins; disk only fills an empty slot.
-        if let current = memory[chatID] {
+        state.lock.lock()
+        // Memory always wins; disk only fills an empty slot of the
+        // still-current generation — a newer install or a clear beats
+        // these bytes.
+        if let current = state.memory[chatID] {
             touchMemoryLocked(chatID: chatID)
-            lock.unlock()
+            state.lock.unlock()
             return current
+        }
+        guard CacheQueueOwners.shared.currentGeneration(key: namespaceKey) == gen else {
+            state.lock.unlock()
+            return nil
         }
         // F4: disk holds the wide window; memory keeps its own.
         let windowed = Self.diskEntry(e, cap: Self.maxMemoryMessages)
-        memory[chatID] = windowed
+        state.memory[chatID] = windowed
+        state.memoryBytes += Self.estimateBytes(windowed.messages)
+        state.messageCount += windowed.messages.count
         touchMemoryLocked(chatID: chatID)
         trimMemoryLocked(except: chatID)
-        lock.unlock()
+        state.lock.unlock()
         return windowed
     }
 
@@ -178,14 +211,21 @@ public final class MessageHistoryCache: @unchecked Sendable {
         let entry = Entry(
             messages: Self.truncateRaw(messages), pageToken: pageToken,
             endOfHistory: pageToken == nil)
-        lock.lock()
+        state.lock.lock()
         // F4: memory keeps its own smaller window; the disk copy keeps
         // the full `maxDiskMessages` window. Trimming either end drops
         // the cursor (it points before the trimmed-away oldest rows).
-        memory[chatID] = Self.diskEntry(entry, cap: Self.maxMemoryMessages)
+        let windowed = Self.diskEntry(entry, cap: Self.maxMemoryMessages)
+        if let old = state.memory[chatID] {
+            state.memoryBytes -= Self.estimateBytes(old.messages)
+            state.messageCount -= old.messages.count
+        }
+        state.memory[chatID] = windowed
+        state.memoryBytes += Self.estimateBytes(windowed.messages)
+        state.messageCount += windowed.messages.count
         touchMemoryLocked(chatID: chatID)
         trimMemoryLocked(except: chatID)
-        lock.unlock()
+        state.lock.unlock()
         let gen = CacheQueueOwners.shared.currentGeneration(key: namespaceKey)
         guard let dir = directory else { return }
         let disk = Self.diskEntry(entry)
@@ -196,6 +236,20 @@ public final class MessageHistoryCache: @unchecked Sendable {
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             guard let data = try? JSONEncoder().encode(disk) else { return }
             try? data.write(to: url, options: .atomic)
+            // M16: a fresh file may push the account history past its
+            // total — oldest files go first.
+            SectionCache.sweepDiskIfNeeded(in: dir, maxBytes: Self.maxHistoryDiskBytes)
+        }
+    }
+
+    /// Cheap cost proxy for one chat's memory window (no re-encode):
+    /// per-message overhead plus every payload string kept.
+    static func estimateBytes(_ messages: [ChatMessage]) -> Int {
+        messages.reduce(0) { acc, m in
+            acc + 256 + m.id.utf8.count + m.sender.utf8.count
+                + m.timestamp.utf8.count + m.content.utf8.count
+                + (m.raw?.utf8.count ?? 0) + (m.reply_to?.utf8.count ?? 0)
+                + (m.clientMessageID?.utf8.count ?? 0)
         }
     }
 
@@ -211,37 +265,55 @@ public final class MessageHistoryCache: @unchecked Sendable {
         }
     }
 
-    /// Move a chat to the young end (call with the lock held).
+    /// Move a chat to the young end (call with the state lock held).
     private func touchMemoryLocked(chatID: String) {
-        memoryOrder.removeAll { $0 == chatID }
-        memoryOrder.append(chatID)
+        state.memoryOrder.removeAll { $0 == chatID }
+        state.memoryOrder.append(chatID)
     }
 
-    /// Evict oldest chats past the memory chat cap (call with the lock
-    /// held). The chat just written/loaded is never the victim.
+    /// Evict oldest chats past the memory chat cap AND the total byte
+    /// cap (call with the state lock held). The chat just
+    /// written/loaded is never the victim.
     private func trimMemoryLocked(except current: String) {
-        while memory.count > Self.maxMemoryChats {
-            guard let victim = memoryOrder.first(where: { $0 != current })
-                ?? memoryOrder.first
+        while state.memory.count > Self.maxMemoryChats
+            || state.memoryBytes > Self.maxMemoryBytesTotal {
+            guard let victim = state.memoryOrder.first(where: { $0 != current })
+                ?? state.memoryOrder.first
             else { break }
-            memory.removeValue(forKey: victim)
-            memoryOrder.removeAll { $0 == victim }
+            if let old = state.memory.removeValue(forKey: victim) {
+                state.memoryBytes -= Self.estimateBytes(old.messages)
+                state.messageCount -= old.messages.count
+            }
+            state.memoryOrder.removeAll { $0 == victim }
+            // The current chat alone over the byte cap still leaves
+            // every older chat evicted; stop rather than evict it.
+            if state.memory.count == 1, state.memory[current] != nil { break }
         }
     }
 
     /// F4: memory chat count (tests).
     func memoryChatCount() -> Int {
-        lock.lock()
-        defer { lock.unlock() }
-        return memory.count
+        state.lock.lock()
+        defer { state.lock.unlock() }
+        return state.memory.count
+    }
+
+    /// M16: memory totals (tests pin the total-cost bound).
+    func memoryTotals() -> (chats: Int, bytes: Int, messages: Int) {
+        state.lock.lock()
+        defer { state.lock.unlock() }
+        return (state.memory.count, state.memoryBytes, state.messageCount)
     }
 
     /// Forget one chat now (memory) and delete its file behind (disk).
     private func clear(chatID: String) {
-        lock.lock()
-        memory[chatID] = nil
-        memoryOrder.removeAll { $0 == chatID }
-        lock.unlock()
+        state.lock.lock()
+        if let old = state.memory.removeValue(forKey: chatID) {
+            state.memoryBytes -= Self.estimateBytes(old.messages)
+            state.messageCount -= old.messages.count
+        }
+        state.memoryOrder.removeAll { $0 == chatID }
+        state.lock.unlock()
         let gen = CacheQueueOwners.shared.currentGeneration(key: namespaceKey)
         guard let dir = directory else { return }
         let url = dir.appendingPathComponent(Self.fileName(for: chatID))
@@ -267,10 +339,12 @@ public final class MessageHistoryCache: @unchecked Sendable {
     /// Must not be called from within the cache's own queue.
     public func removeAll() {
         CacheQueueOwners.shared.invalidate(key: namespaceKey)
-        lock.lock()
-        memory.removeAll()
-        memoryOrder.removeAll()
-        lock.unlock()
+        state.lock.lock()
+        state.memory.removeAll()
+        state.memoryOrder.removeAll()
+        state.memoryBytes = 0
+        state.messageCount = 0
+        state.lock.unlock()
         guard let dir = directory else { return }
         queue.sync {
             Self.removeFiles(in: dir)

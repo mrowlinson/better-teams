@@ -27,7 +27,13 @@ enum ChatManageActions {
         m.confirm(title: "Remove \(name) from the chat?",
                   message: "They won't get new messages from this chat.",
                   action: "Remove", perform: {
-                      Task { _ = await chats.removeMember(chatID: chatID, member: member, roster: roster) }
+                      // The store enforces the non-self rule too; the
+                      // sheet hands it the signed-in id for the check.
+                      Task {
+                          _ = await chats.removeMember(
+                              chatID: chatID, member: member, roster: roster,
+                              ownUserID: m.app?.ownUserID)
+                      }
                   })
     }
 }

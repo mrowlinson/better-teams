@@ -41,7 +41,7 @@ extension RustCore {
     /// One team's schedule week (blocking FFI + network: call off the
     /// main thread).
     public static func shiftsWeek(teamID: String) throws -> ShiftWeekResponse {
-        try teamID.withCString { ptr in
+        try teamID.withCheckedCString { ptr in
             try call(ostmac_schedule_week(ptr), as: ShiftWeekResponse.self)
         }
     }
@@ -50,9 +50,9 @@ extension RustCore {
     /// range filter; blocking FFI + network: call off the main thread).
     public static func shiftsWeek(teamID: String, weekStart: Date) throws -> ShiftWeekResponse {
         let (start, end) = ShiftsStore.rangeBounds(weekStart: weekStart)
-        return try teamID.withCString { t in
-            try start.withCString { s in
-                try end.withCString { e in
+        return try teamID.withCheckedCString { t in
+            try start.withCheckedCString { s in
+                try end.withCheckedCString { e in
                     try call(ostmac_schedule_range(t, s, e), as: ShiftWeekResponse.self)
                 }
             }

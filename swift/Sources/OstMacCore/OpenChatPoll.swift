@@ -52,11 +52,13 @@ public final class OpenChatPoller {
 
     /// Whether a poll is due now; marks it fired when true. Never while
     /// no chat is open, no window is visible, or a load/poll is running.
+    /// Negative deltas (wall-clock jumps back) clamp to zero so a clock
+    /// change neither stalls the cadence nor fires a burst.
     public func shouldPoll(chatOpen: Bool, visible: Bool, busy: Bool) -> Bool {
         guard chatOpen, visible, !busy else { return false }
         let t = now()
-        let interval = policy.interval(sinceActivity: t.timeIntervalSince(lastActivity))
-        if let last = lastPoll, t.timeIntervalSince(last) < interval { return false }
+        let interval = policy.interval(sinceActivity: max(0, t.timeIntervalSince(lastActivity)))
+        if let last = lastPoll, max(0, t.timeIntervalSince(last)) < interval { return false }
         lastPoll = t
         return true
     }
@@ -83,13 +85,14 @@ public final class OpenChatPoller {
 
     /// Whether this conversation's poll is due now: its own cadence and
     /// its own busy gate; marks fired when true. Never while its window
-    /// is hidden or its own load/poll is running.
+    /// is hidden or its own load/poll is running. Negative deltas clamp
+    /// to zero (see above).
     public func shouldPoll(chatID: String, visible: Bool, busy: Bool) -> Bool {
         guard visible, !busy else { return false }
         let t = now()
         var s = slots[chatID] ?? ChatSlot(lastPoll: nil, lastActivity: t)
-        let interval = policy.interval(sinceActivity: t.timeIntervalSince(s.lastActivity))
-        if let last = s.lastPoll, t.timeIntervalSince(last) < interval { return false }
+        let interval = policy.interval(sinceActivity: max(0, t.timeIntervalSince(s.lastActivity)))
+        if let last = s.lastPoll, max(0, t.timeIntervalSince(last)) < interval { return false }
         s.lastPoll = t
         slots[chatID] = s
         return true

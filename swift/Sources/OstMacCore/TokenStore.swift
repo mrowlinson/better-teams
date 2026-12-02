@@ -752,7 +752,7 @@ public final class PersistentTokenStore: TokenStore, @unchecked Sendable {
         let dir = url.deletingLastPathComponent()
         let tmpURL = dir.appendingPathComponent(".tmp-\(UUID().uuidString)")
         let tmpPath = tmpURL.path
-        let fd: Int32 = tmpPath.withCString {
+        let fd: Int32 = try tmpPath.withCheckedCString {
             open($0, O_WRONLY | O_CREAT | O_EXCL, 0o600)
         }
         guard fd >= 0 else {
@@ -803,8 +803,8 @@ public final class PersistentTokenStore: TokenStore, @unchecked Sendable {
             try? FileManager.default.removeItem(at: tmpURL)
             throw writeError
         }
-        let renamed = tmpPath.withCString { tmp in
-            url.path.withCString { dst in rename(tmp, dst) }
+        let renamed = try tmpPath.withCheckedCString { tmp in
+            try url.path.withCheckedCString { dst in rename(tmp, dst) }
         }
         guard renamed == 0 else {
             let err = String(cString: strerror(errno))

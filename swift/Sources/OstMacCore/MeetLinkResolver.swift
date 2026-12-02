@@ -14,9 +14,12 @@ public enum MeetLinkResolver {
     /// teams.cloud.microsoft and any subdomain of them. Host-exact: a look-alike
     /// such as `teams.microsoft.com.example.net` is NOT Microsoft.
     public static func isMicrosoftTeamsHost(_ host: String?) -> Bool {
-        guard var h = host?.lowercased(), !h.isEmpty else { return false }
-        if h.hasSuffix(".") { h.removeLast() }  // fully-qualified form: teams.microsoft.com.
-        for root in ["teams.microsoft.com", "teams.live.com", "teams.cloud.microsoft"] {
+        guard let raw = host, !raw.isEmpty else { return false }
+        // Same canonical host as the router and tab catalog (case,
+        // trailing root dot), and the same sovereign set — the three
+        // never disagree about a host.
+        let h = TeamsLinkRouter.canonicalHost(raw)
+        for root in ChatTabCatalog.teamsHosts {
             if h == root || h.hasSuffix("." + root) { return true }
         }
         return false

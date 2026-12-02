@@ -136,7 +136,7 @@ public enum UnifiedPresence {
     /// Presence for `ids` (object ids or orgid MRIs), keyed by the id
     /// as given. Ids the service can't key on are omitted.
     public static func fetch(ids: [String], token: TokenSource = liveToken,
-                             fetcher: any TeamsAuthFetcher = URLSessionAuthFetcher(),
+                             fetcher: any TeamsAuthFetcher = URLSessionAuthFetcher.shared,
                              now: Date = Date()) async throws -> [String: ContactPresence] {
         var byMri: [String: [String]] = [:]
         var order: [String] = []
@@ -228,7 +228,7 @@ extension UnifiedPresence {
     /// Returns the applied status; unknown statuses and non-2xx answers
     /// throw (the picker keeps its previous value and shows the error).
     public static func setOwn(status: String, token: TokenSource = liveToken,
-                              fetcher: any TeamsAuthFetcher = URLSessionAuthFetcher()) async throws -> PresenceResponse {
+                              fetcher: any TeamsAuthFetcher = URLSessionAuthFetcher.shared) async throws -> PresenceResponse {
         guard let pair = forcedStatus(status) else {
             throw CoreCallError.failed(
                 "presence_set: Unknown status: \(status). Use: available, busy, dnd, brb, away, offline")
@@ -252,7 +252,7 @@ extension UnifiedPresence {
     /// can't key on (UPNs, emails) and missing answers throw — a failed
     /// read is never reported as a status.
     public static func one(id: String, token: TokenSource = liveToken,
-                           fetcher: any TeamsAuthFetcher = URLSessionAuthFetcher(),
+                           fetcher: any TeamsAuthFetcher = URLSessionAuthFetcher.shared,
                            now: Date = Date()) async throws -> UserPresenceResponse {
         guard mri(forUserID: id) != nil else {
             throw CoreCallError.failed("presence: \(id.isEmpty ? "empty id" : "not an object id")")
@@ -265,7 +265,7 @@ extension UnifiedPresence {
 
     /// The signed-in user's own presence (object id from token claims).
     public static func own(ownID: String? = ownUserID(), token: TokenSource = liveToken,
-                           fetcher: any TeamsAuthFetcher = URLSessionAuthFetcher()) async throws -> PresenceResponse {
+                           fetcher: any TeamsAuthFetcher = URLSessionAuthFetcher.shared) async throws -> PresenceResponse {
         guard let ownID else { throw CoreCallError.failed("presence: not signed in") }
         let u = try await one(id: ownID, token: token, fetcher: fetcher)
         return PresenceResponse(ok: true, availability: u.availability, activity: u.activity,

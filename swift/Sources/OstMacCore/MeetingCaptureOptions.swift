@@ -61,7 +61,7 @@ public struct CoreMeetingCaptureTransport: MeetingCaptureTransport {
     }
 
     public func load(meetingID: String) throws -> MeetingCaptureOptions {
-        let r = try meetingID.withCString {
+        let r = try meetingID.withCheckedCString {
             try RustCore.call(ostmac_meeting_capture_get($0), as: Response.self)
         }
         guard r.ok, let o = r.options else {
@@ -72,8 +72,8 @@ public struct CoreMeetingCaptureTransport: MeetingCaptureTransport {
 
     public func save(meetingID: String, options: MeetingCaptureOptions) throws -> MeetingCaptureOptions {
         let body = options.patchBody
-        let r = try meetingID.withCString { id in
-            try body.withCString {
+        let r = try meetingID.withCheckedCString { id in
+            try body.withCheckedCString {
                 try RustCore.call(ostmac_meeting_capture_set(id, $0), as: Response.self)
             }
         }

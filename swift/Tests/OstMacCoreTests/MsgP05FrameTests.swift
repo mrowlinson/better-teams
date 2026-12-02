@@ -69,8 +69,11 @@ final class MsgP05FrameTests: XCTestCase {
         store.activate(accountID: "alice")
         store.addApp(TeamsFrameApp(
             id: "alice-app", label: "Alice", entityURL: "https://alice.example/app"))
-        store.loadCustomURL("https://alice.example/deep")
-        XCTAssertEqual(store.customURLString, "https://alice.example/deep")
+        // msg-p2d H12: the session-only custom URL is policy-checked at
+        // storage, so the fixture uses an allowlisted address (the reset
+        // assertions below are unchanged).
+        store.loadCustomURL("https://teams.microsoft.com/l/entity/alice-deep")
+        XCTAssertEqual(store.customURLString, "https://teams.microsoft.com/l/entity/alice-deep")
 
         store.resetForAccount("bob")
         XCTAssertNil(store.customURLString, "switch must drop the old custom URL")
