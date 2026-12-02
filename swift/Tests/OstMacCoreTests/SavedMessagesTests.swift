@@ -334,6 +334,22 @@ final class SavedMessagesTests: XCTestCase {
         XCTAssertEqual(clean.map(\.preview), ["one"])
     }
 
+    // msg-p5d: sanitize canonicalizes ids (an untrimmed survivor used
+    // to miss every later trimmed isSaved/unsave lookup).
+    func testSanitizeStoresCanonicalIDs() {
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        let raw = SavedMessage(
+            chatID: "  chat-a  ", messageID: "  m1  ", sender: "Ava Lindqvist",
+            preview: "one", content: "one", timestamp: "t", savedAt: t0.timeIntervalSince1970)
+        let clean = SavedMessages.sanitize([raw])
+        XCTAssertEqual(clean.map(\.id), ["chat-a\nm1"])
+        let s = store()
+        s.adopt([raw])
+        XCTAssertTrue(s.isSaved(chatID: "chat-a", messageID: "m1"))
+        s.unsave(chatID: "chat-a", messageID: "m1")
+        XCTAssertFalse(s.isSaved(chatID: "chat-a", messageID: "m1"))
+    }
+
     // MARK: - Thread-scoped live resolve + settlement (msg-p5c row 1)
 
     /// Same message id alive in ANOTHER chat must not paint this save:

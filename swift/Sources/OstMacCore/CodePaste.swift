@@ -42,21 +42,61 @@ public enum CodePaste {
         return attr.string
     }
 
+    /// Block tags whose close (plus `<br>` opens) marks a newline.
+    static let pasteBlockTags: Set<String> = [
+        "p", "div", "pre", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6",
+        "blockquote", "section", "article", "header", "footer", "ul", "ol",
+    ]
+
     /// HTML → plain string, indent-preserving: block closes and `<br>`
     /// become newlines BEFORE tags strip (the bubble stripper maps them
-    /// to spaces instead — wrong for paste). Entities decoded.
+    /// to spaces instead — wrong for paste). Tags match exactly
+    /// (case-insensitive name + boundary): `</pre>` never matches `</p`
+    /// first, and `<picture>` is not a block. Entities decoded.
     public static func plainFromHTML(_ html: String) -> String {
-        var s = html
-        // Block boundaries → newline (case-insensitive).
-        for tag in ["br", "p", "div", "pre", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6",
-                    "blockquote", "section", "article", "header", "footer", "ul", "ol"]
-        {
-            s = s.replacingOccurrences(of: "</\(tag)", with: "\n</\(tag)", options: .caseInsensitive)
-            if tag == "br" {
-                s = s.replacingOccurrences(of: "<\(tag)", with: "\n<\(tag)", options: .caseInsensitive)
+        var out = ""
+        out.reserveCapacity(html.count)
+        var i = html.startIndex
+        while i < html.endIndex {
+            guard html[i] == "<" else {
+                out.append(html[i])
+                i = html.index(after: i)
+                continue
             }
+            // Tag open: exact name, quote-aware end (shared miner).
+            var j = html.index(after: i)
+            var isClose = false
+            if j < html.endIndex, html[j] == "/" {
+                isClose = true
+                j = html.index(after: j)
+            }
+            let ns = j
+            while j < html.endIndex, html[j].isLetter || html[j].isNumber {
+                j = html.index(after: j)
+            }
+            let name = String(html[ns ..< j]).lowercased()
+            let boundary = j < html.endIndex
+                && (html[j] == ">" || html[j].isWhitespace || html[j] == "/")
+            guard !name.isEmpty, boundary,
+                  let gt = MessageRender.tagEnd(in: html[i...], open: i)
+            else {
+                // Not a tag (lone `<`): keep it as text; unterminated
+                // tails drop (stripTags parity).
+                if name.isEmpty, !boundary {
+                    out.append(html[i])
+                    i = html.index(after: i)
+                    continue
+                }
+                break
+            }
+            if (isClose && pasteBlockTags.contains(name))
+                || (!isClose && name == "br")
+            {
+                out.append("\n")
+            }
+            i = html.index(after: gt)
         }
-        return MessageRender.decodeEntities(MessageRender.stripTags(s))
+        return MessageRender.decodeEntities(MessageRender.stripTags(out))
     }
 
     /// Live flavors → paste text. Tests inject flavors into `resolve`

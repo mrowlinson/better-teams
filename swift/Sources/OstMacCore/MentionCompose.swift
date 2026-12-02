@@ -13,14 +13,16 @@ public enum MentionCompose {
     /// (last speaker tops the list). `excluding` drops one name
     /// (the composer — self-mentions notify nobody), matched trimmed
     /// and case-insensitively. Order is deterministic: reverse-walk,
-    /// first sighting wins.
+    /// first sighting wins. Nameless rows (`?`, punctuation-only senders
+    /// the core emits for unattributed events) never offer a row: a
+    /// picked `?` names nobody and misleads the choice.
     public static func roster(from messages: [ChatMessage], excluding ownName: String? = nil) -> [String] {
         let skip = ownName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         var seen: Set<String> = []
         var out: [String] = []
         for m in messages.reversed() {
             let name = m.sender.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !name.isEmpty else { continue }
+            guard isOfferableName(name) else { continue }
             let key = name.lowercased()
             guard !seen.contains(key) else { continue }
             if let skip, !skip.isEmpty, key == skip { continue }
@@ -28,6 +30,32 @@ public enum MentionCompose {
             out.append(name)
         }
         return out
+    }
+
+    /// Thread roster from an ID-bearing member list (preferred over
+    /// mining whenever the caller holds one: names never collide across
+    /// distinct people and unattributed rows never appear). Order is the
+    /// roster's own; `excluding` still drops the composer by name.
+    public static func roster(members: [ChatMember], excluding ownName: String? = nil) -> [String] {
+        let skip = ownName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        var seen: Set<String> = []
+        var out: [String] = []
+        for m in members {
+            let name = m.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard isOfferableName(name) else { continue }
+            let key = name.lowercased()
+            guard !seen.contains(key) else { continue }
+            if let skip, !skip.isEmpty, key == skip { continue }
+            seen.insert(key)
+            out.append(name)
+        }
+        return out
+    }
+
+    /// Offerable picker names: at least one letter or number (drops the
+    /// core's `?` unattributed-sender rows and punctuation residue).
+    static func isOfferableName(_ name: String) -> Bool {
+        !name.isEmpty && name.contains(where: { $0.isLetter || $0.isNumber })
     }
 
     /// Case-insensitive substring filter over the roster. Blank query

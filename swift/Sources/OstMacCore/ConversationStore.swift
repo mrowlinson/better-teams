@@ -1460,9 +1460,15 @@ public final class ConversationStore: ObservableObject {
     /// timeline renders the component immediately; core failure marks
     /// the bubble failed like any own send. The composer gates this
     /// on LoopGate (live) or demo mode — never call it gated-off.
+    /// Dispatch also boundary-validates the link itself: blank,
+    /// overlong, and non-https/userinfo links never post.
     public func sendLoop(componentURL: String, text: String) {
         let url = componentURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !url.isEmpty else { return }
+        guard !url.isEmpty, url.utf8.count <= LoopComponent.maxURLBytes,
+              let parts = URLComponents(string: url),
+              parts.scheme?.lowercased() == "https",
+              parts.host?.isEmpty == false, parts.user == nil
+        else { return }
         replyTarget = nil
         let cards = LoopComponent.cardsJSON(componentURL: url)
         if isDemo {

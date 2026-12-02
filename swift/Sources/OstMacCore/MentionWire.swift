@@ -91,12 +91,23 @@ public enum MentionWire {
 
     /// Resolve whole-token specials in `body` to wire refs, in first-
     /// appearance order, deduped. Same bounds as the Rust substitution
-    /// (start/whitespace/punctuation edges, case-insensitive), so Swift
+    /// (start/whitespace/punctuation edges, case-insensitive; fenced
+    /// code blocks and inline-code spans never substitute), so Swift
     /// and Rust agree on what tags — only offered kinds resolve, so a
-    /// typed `@channel` in a 1:1 stays plain text like before.
+    /// typed `@channel` in a 1:1 stays plain text like before. Code is
+    /// computed on the lowered body (fences/ticks are case-free), so all
+    /// indices stay in one string.
     public static func resolve(in body: String, channel: Bool) -> [WireMentionRef] {
         let offered = specials(channel: channel).sorted { $0.token.count > $1.token.count }
         let lower = body.lowercased()
+        let fenced = CodeBlocks.codeRanges(in: lower)
+        let ticks = MessageRender.backtickSpans(in: lower).map { r in
+            lower.index(before: r.lowerBound) ..< lower.index(after: r.upperBound)
+        }
+        func inCode(_ r: Range<String.Index>) -> Bool {
+            fenced.contains(where: { $0.overlaps(r) })
+                || ticks.contains(where: { $0.overlaps(r) })
+        }
         var out: [WireMentionRef] = []
         var seen: Set<String> = []
         var searchFrom = lower.startIndex
@@ -119,7 +130,7 @@ public enum MentionWire {
                     let c = lower[end]
                     return !c.isLetter && !c.isNumber && c != "_"
                 }()
-                if prevOK, nextOK, !seen.contains(hit.token) {
+                if prevOK, nextOK, !inCode(at ..< end), !seen.contains(hit.token) {
                     seen.insert(hit.token)
                     out.append(hit.ref)
                 }

@@ -26,14 +26,16 @@ public enum MessageRender {
 
     /// Names inside `<at …>Name</at>` mention tags plus Teams
     /// `<span itemtype="…Mention" …>Name</span>` mention spans,
-    /// entity-decoded. Live history ships spans (verified 2026-09-24:
-    /// no `<at>`, no `@` sigil, sometimes one person split across two
-    /// spans); demo seeds `<at>`. Both highlight identically.
+    /// entity-decoded, in SOURCE order (one shared ordering for the
+    /// owner gate and the highlight miner — never type-concatenated).
+    /// Live history ships spans (verified 2026-09-24: no `<at>`, no `@`
+    /// sigil, sometimes one person split across two spans); demo seeds
+    /// `<at>`. Both highlight identically.
     public static func mentions(fromRaw raw: String?) -> [String] {
         guard let raw else { return [] }
-        var out = innerTexts(of: "at", in: raw).map(decodeEntities).filter { !$0.isEmpty }
-        for m in Mentions.parseFromContent(raw) where !m.displayName.isEmpty {
-            if !out.contains(m.displayName) { out.append(m.displayName) }
+        var out: [String] = []
+        for m in Mentions.parseSpans(content: raw) where !m.mention.displayName.isEmpty {
+            if !out.contains(m.mention.displayName) { out.append(m.mention.displayName) }
         }
         return out
     }
@@ -46,17 +48,70 @@ public enum MessageRender {
             .filter { !$0.isEmpty }
     }
 
-    /// Text between `<tag …>` and `</tag>` (case-insensitive tag name).
+    /// End of the tag opening at `open` (the `<`), respecting quoted
+    /// attribute values (a `>` inside quotes never ends the tag). Nil
+    /// when the tag never terminates. Shared by every miner below.
+    static func tagEnd(in s: Substring, open: String.Index) -> String.Index? {
+        var i = s.index(after: open)
+        var quote: Character? = nil
+        while i < s.endIndex {
+            let c = s[i]
+            if let q = quote {
+                if c == q { quote = nil }
+            } else if c == "\"" || c == "'" {
+                quote = c
+            } else if c == ">" {
+                return i
+            }
+            i = s.index(after: i)
+        }
+        return nil
+    }
+
+    /// Exact tag-name boundary after a `"<" + tag` prefix: whitespace,
+    /// `/` or `>` — never another name character (`<at` matches `<at `
+    /// and `<at>`, never `<attachment`).
+    static func tagBoundary(_ s: Substring, after prefixEnd: String.Index) -> Bool {
+        guard prefixEnd < s.endIndex else { return false }
+        let c = s[prefixEnd]
+        return c == ">" || c.isWhitespace || c == "/"
+    }
+
+    /// Text between `<tag …>` and `</tag>` (case-insensitive tag name,
+    /// exact boundaries both ends: `<at` never matches `<attachment`,
+    /// and a `>` inside a quoted attribute never ends the open tag).
     static func innerTexts(of tag: String, in html: String) -> [String] {
         var out: [String] = []
         var rest = html[...]
-        let open = "<" + tag, close = "</" + tag + ">"
-        while let s = rest.range(of: open, options: .caseInsensitive),
-              let gt = rest[s.upperBound...].firstIndex(of: ">"),
-              let e = rest[gt...].range(of: close, options: .caseInsensitive)
-        {
-            out.append(String(rest[rest.index(after: gt) ..< e.lowerBound]))
-            rest = rest[e.upperBound...]
+        let open = "<" + tag, close = "</" + tag
+        while let s = rest.range(of: open, options: .caseInsensitive) {
+            let nb = rest.index(s.lowerBound, offsetBy: open.count, limitedBy: rest.endIndex)
+                ?? rest.endIndex
+            guard tagBoundary(rest, after: nb),
+                  let gt = tagEnd(in: rest, open: s.lowerBound)
+            else {
+                if nb >= rest.endIndex { break }
+                rest = rest[rest.index(after: s.lowerBound)...]
+                continue
+            }
+            // Exact close: skip `</at…>` opens that are really longer
+            // names (`</attachment>` is not `</at>`).
+            var csearch = rest[rest.index(after: gt)...]
+            var inner: Substring? = nil
+            while let c = csearch.range(of: close, options: .caseInsensitive) {
+                let cb = csearch.index(c.lowerBound, offsetBy: close.count, limitedBy: csearch.endIndex)
+                    ?? csearch.endIndex
+                guard tagBoundary(csearch, after: cb) else {
+                    csearch = csearch[csearch.index(after: c.lowerBound)...]
+                    continue
+                }
+                guard let cend = tagEnd(in: csearch, open: c.lowerBound) else { break }
+                inner = rest[rest.index(after: gt) ..< c.lowerBound]
+                rest = csearch[csearch.index(after: cend)...]
+                break
+            }
+            guard let found = inner else { break }
+            out.append(String(found))
         }
         return out
     }
@@ -146,11 +201,16 @@ public enum MessageRender {
     }
 
     /// Chronological messages -> day groups, order preserved. Memoized on
-    /// the last input: repeat body-evals with unchanged messages reuse the
-    /// previous sections (same values, no recompute).
+    /// the last input plus the memo scope (time zone + local day): repeat
+    /// body-evals with unchanged messages reuse the previous sections
+    /// (same values, no recompute); a zone hop or rollover recomputes.
     public static func daySections(_ messages: [ChatMessage]) -> [DaySection] {
+        let tz = TimeZone.current.identifier
+        let today = TeamsTime.dayKey(Date(), timeZone: .current)
         renderLock.lock()
-        if let prev = sectionsInput, prev == messages {
+        if let prev = sectionsInput, prev == messages,
+           sectionsTZ == tz, sectionsDay == today
+        {
             let hit = sectionsOutput
             renderLock.unlock()
             return hit
@@ -161,6 +221,8 @@ public enum MessageRender {
         sectionComputes += 1
         sectionsInput = messages
         sectionsOutput = out
+        sectionsTZ = tz
+        sectionsDay = today
         renderLock.unlock()
         return out
     }
@@ -194,6 +256,7 @@ public enum MessageRender {
     private struct TextEntry {
         let content: String
         let raw: String?
+        let replyTo: String?
         let text: String
     }
 
@@ -201,6 +264,9 @@ public enum MessageRender {
         let text: String
         let raw: String?
         let own: String?
+        /// The plain-text fallback reads this set, so it is key material:
+        /// the same text styles differently as the name pool changes.
+        let known: Set<String>
     }
 
     private static var bubbleTextCache: [String: TextEntry] = [:]
@@ -209,6 +275,11 @@ public enum MessageRender {
     private static var styledCache: [StyledKey: AttributedString] = [:]
     private static var sectionsInput: [ChatMessage]?
     private static var sectionsOutput: [DaySection] = []
+    /// Memo scope: the grouping depends on the local day boundary, so a
+    /// time-zone hop or a midnight rollover must recompute even for
+    /// identical messages ("Today" must not persist tomorrow).
+    private static var sectionsTZ: String = ""
+    private static var sectionsDay: String = ""
 
     /// Actual computes, excluding cache hits (perf-guard tests only).
     static var bubbleTextComputes = 0
@@ -244,6 +315,8 @@ public enum MessageRender {
         styledCache.removeAll()
         sectionsInput = nil
         sectionsOutput = []
+        sectionsTZ = ""
+        sectionsDay = ""
         bubbleTextComputes = 0
         imagesComputes = 0
         botPostsComputes = 0
@@ -262,6 +335,8 @@ public enum MessageRender {
         styledCache.removeAll()
         sectionsInput = nil
         sectionsOutput = []
+        sectionsTZ = ""
+        sectionsDay = ""
     }
 
     // MARK: - Span ranges over plain content
@@ -473,9 +548,10 @@ public enum MessageRender {
     /// Styled body over explicit text. The bubble passes `bubbleText`
     /// (bot posts drop attachment-block prose), so spans land on what
     /// the bubble shows; miners still read `raw`. Memoized on the full
-    /// inputs: repeat body-evals reuse the styled value.
+    /// inputs plus the name pool (the fallback reads it): repeat
+    /// body-evals reuse the styled value.
     public static func attributedBody(text: String, raw: String?, highlighting ownName: String? = nil) -> AttributedString {
-        let key = StyledKey(text: text, raw: raw, own: ownName)
+        let key = StyledKey(text: text, raw: raw, own: ownName, known: knownNamesSnapshot())
         renderLock.lock()
         if let hit = styledCache[key] {
             renderLock.unlock()
@@ -515,12 +591,22 @@ public enum MessageRender {
         func convert(_ r: Range<String.Index>) -> Range<AttributedString.Index>? {
             Range(r, in: a)
         }
+        // Code is literal: server `<pre>` content takes no mention wash.
+        // Ranges mine `clean` (the miners' own coordinates — `preRanges`
+        // above is in `text` coordinates for the emphasis stripper).
+        let cleanPre: [Range<String.Index>] = {
+            guard let raw else { return [] }
+            return codeBlocks(fromRaw: raw).flatMap { ranges(of: $0, in: clean) }
+        }()
+        func inPre(_ r: Range<String.Index>) -> Bool {
+            cleanPre.contains(where: { $0.overlaps(r) })
+        }
         // Mentions (<at> tags + Mention spans; fall back to @token scan).
         var names = mentions(fromRaw: raw)
         if names.isEmpty {
             names = mentionTokens(in: clean)
         }
-        for (n, r) in mentionRanges(names, in: clean) {
+        for (n, r) in mentionRanges(names, in: clean) where !inPre(r) {
             let role: MentionRole = isOwnerMention(n, ownName: ownName) ? .own : .other
             guard let ar = convert(r) else { continue }
             a[ar].mention = role
@@ -544,12 +630,13 @@ public enum MessageRender {
             guard let ar = convert(r) else { continue }
             a[ar].codeRole = .inline
         }
-        // URLs.
+        // URLs (never inside server `<pre>`: code is literal).
         if let det = Self.sharedLinkDetector {
             let ns = clean as NSString
             for m in det.matches(in: clean, range: NSRange(location: 0, length: ns.length)) {
                 guard let url = m.url,
                       let r = Range(m.range, in: clean),
+                      !inPre(r),
                       let ar = convert(r)
                 else { continue }
                 a[ar].link = url
@@ -590,11 +677,20 @@ public enum MessageRender {
         func convert(_ r: Range<String.Index>) -> Range<AttributedString.Index>? {
             Range(r, in: a)
         }
+        // Server `<pre>` content is literal: mention/link miners skip it
+        // (clean coordinates, like the mono pass below).
+        let cleanPre: [Range<String.Index>] = {
+            guard let raw else { return [] }
+            return codeBlocks(fromRaw: raw).flatMap { ranges(of: $0, in: clean) }
+        }()
+        func inPre(_ r: Range<String.Index>) -> Bool {
+            cleanPre.contains(where: { $0.overlaps(r) })
+        }
         var names = mentions(fromRaw: raw)
         if names.isEmpty {
             names = mentionTokens(in: clean)
         }
-        for (n, r) in mentionRanges(names, in: clean) {
+        for (n, r) in mentionRanges(names, in: clean) where !inPre(r) {
             let role: MentionRole = isOwnerMention(n, ownName: ownName) ? .own : .other
             guard let ar = convert(r) else { continue }
             a[ar].mention = role
@@ -621,6 +717,7 @@ public enum MessageRender {
             for m in det.matches(in: clean, range: NSRange(location: 0, length: ns.length)) {
                 guard let url = m.url,
                       let r = Range(m.range, in: clean),
+                      !inPre(r),
                       let ar = convert(r)
                 else { continue }
                 a[ar].link = url
@@ -741,16 +838,21 @@ public enum MessageRender {
     }
 
     /// The sticker in `raw`, if any. Mining stays inside the sticker
-    /// wrapper span so a quoted photo's alt never poses as the label.
+    /// wrapper span so a quoted photo's alt never poses as the label:
+    /// the scope is the `<readonly>` block HOLDING the sticker marker,
+    /// not the first wrapper in the blob.
     public static func sticker(fromRaw raw: String?) -> StickerInfo? {
-        guard let raw, raw.range(of: "skype.com/sticker", options: .caseInsensitive) != nil else { return nil }
+        guard let raw,
+              let marker = raw.range(of: "skype.com/sticker", options: .caseInsensitive)
+        else { return nil }
         let scope: String = {
-            guard let s = raw.range(of: "<readonly", options: .caseInsensitive) else { return raw }
-            let tail = String(raw[s.lowerBound...])
-            if let e = tail.range(of: "</readonly>", options: .caseInsensitive) {
-                return String(tail[..<e.lowerBound])
-            }
-            return tail
+            guard let s = raw[..<marker.lowerBound].range(
+                of: "<readonly", options: [.caseInsensitive, .backwards]),
+                let tailEnd = raw[s.lowerBound...].range(
+                    of: "</readonly>", options: .caseInsensitive),
+                tailEnd.lowerBound >= marker.lowerBound
+            else { return raw }
+            return String(raw[s.lowerBound ..< tailEnd.upperBound])
         }()
         let tags = imgTags(in: scope)
         guard let tag = tags.first else { return nil }
@@ -783,13 +885,22 @@ public enum MessageRender {
         return "[Sticker: \(s.label)]"
     }
 
-    /// Raw `<img …>` tag spans (case-insensitive open, first `>` closes).
+    /// Raw `<img …>` tag spans: exact open boundary (`<image>` never
+    /// matches) with quote-aware close. Unterminated tails are dropped
+    /// (same as before).
     static func imgTags(in html: String) -> [String] {
         var out: [String] = []
         var rest = html[...]
-        while let s = rest.range(of: "<img", options: .caseInsensitive),
-              let gt = rest[s.upperBound...].firstIndex(of: ">")
-        {
+        while let s = rest.range(of: "<img", options: .caseInsensitive) {
+            let nb = rest.index(s.lowerBound, offsetBy: 4, limitedBy: rest.endIndex)
+                ?? rest.endIndex
+            guard tagBoundary(rest, after: nb),
+                  let gt = tagEnd(in: rest, open: s.lowerBound)
+            else {
+                if nb >= rest.endIndex { break }
+                rest = rest[rest.index(after: s.lowerBound)...]
+                continue
+            }
             out.append(String(rest[s.lowerBound ... gt]))
             rest = rest[rest.index(after: gt)...]
         }
@@ -808,7 +919,10 @@ public enum MessageRender {
             }
         }
         func skipSpace() {
-            while i < tag.endIndex, tag[i].isWhitespace || tag[i] == "/" { i = tag.index(after: i) }
+            // Whitespace only: a `/` is a value character (unquoted
+            // `/path` keeps its slash) or a self-close handled by the
+            // junk-char skip below — never gap filler.
+            while i < tag.endIndex, tag[i].isWhitespace { i = tag.index(after: i) }
         }
         while i < tag.endIndex {
             skipSpace()
@@ -891,12 +1005,23 @@ public enum MessageRender {
 
     /// What the bubble shows: `content` with `(code)` shortcodes expanded to
     /// unicode. Native unicode passes through. Backtick spans are left
-    /// alone, so `` `(smile)` `` stays literal.
+    /// alone, so `` `(smile)` `` stays literal — as is server `<pre>`
+    /// content (code is literal: the same exclusion fences get, mined on
+    /// the same input the display builder excludes).
     public static func renderText(for message: ChatMessage) -> String {
-        expandShortcodes(message.content)
+        guard let raw = message.raw else { return expandShortcodes(message.content) }
+        let pre = codeBlocks(fromRaw: raw).flatMap { ranges(of: $0, in: message.content) }
+        return expandShortcodes(message.content, excluding: pre)
     }
 
     public static func expandShortcodes(_ text: String) -> String {
+        expandShortcodes(text, excluding: [])
+    }
+
+    /// Shortcode expansion with extra literal ranges (server `<pre>`
+    /// content from the display path: code is literal everywhere, not
+    /// just inside fences/ticks).
+    static func expandShortcodes(_ text: String, excluding extra: [Range<String.Index>]) -> String {
         // Exclusion ranges: backtick spans widened to swallow the ticks,
         // plus fenced code blocks (top10-code: `(code)` inside code stays
         // literal). Sorted, non-overlapping; fences win overlaps.
@@ -904,7 +1029,8 @@ public enum MessageRender {
             fences: CodeBlocks.codeRanges(in: text),
             ticks: backtickSpans(in: text).map { r in
                 text.index(before: r.lowerBound) ..< text.index(after: r.upperBound)
-            })
+            },
+            extra: extra)
         var out = ""
         out.reserveCapacity(text.count)
         var cursor = text.startIndex
@@ -917,15 +1043,30 @@ public enum MessageRender {
         return out
     }
 
-    /// Merge two sorted non-overlapping exclusion lists; fence ranges
-    /// win (tick spans inside code are redundant — the fence already
-    /// excludes them).
+    /// Merge sorted non-overlapping exclusion lists; fence ranges win
+    /// (tick spans inside code are redundant — the fence already
+    /// excludes them), then extra literal ranges win over ticks.
     static func mergeExclusions(
-        fences: [Range<String.Index>], ticks: [Range<String.Index>]
+        fences: [Range<String.Index>], ticks: [Range<String.Index>],
+        extra: [Range<String.Index>] = []
     ) -> [Range<String.Index>] {
-        guard !fences.isEmpty else { return ticks }
-        let kept = ticks.filter { t in !fences.contains { $0.overlaps(t) } }
-        return (fences + kept).sorted { $0.lowerBound < $1.lowerBound }
+        if fences.isEmpty, extra.isEmpty { return ticks }
+        let keptTicks = ticks.filter { t in
+            !fences.contains { $0.overlaps(t) } && !extra.contains { $0.overlaps(t) }
+        }
+        let keptExtra = extra.filter { e in !fences.contains { $0.overlaps(e) } }
+        // Coalesce overlaps (pre ranges mined by name search can nest):
+        // the expand walk requires strictly advancing ranges.
+        let sorted = (fences + keptTicks + keptExtra).sorted { $0.lowerBound < $1.lowerBound }
+        var merged: [Range<String.Index>] = []
+        for r in sorted {
+            if let last = merged.last, r.lowerBound <= last.upperBound {
+                merged[merged.count - 1] = last.lowerBound ..< max(last.upperBound, r.upperBound)
+            } else {
+                merged.append(r)
+            }
+        }
+        return merged
     }
 
     /// One `(code)` pass over code-free text. Case-insensitive lookup.
@@ -954,11 +1095,15 @@ public enum MessageRender {
 
     /// Display names of people seen in conversations (message senders).
     /// The plain-text mention fallback extends past the first word only
-    /// when the following words complete one of these names.
+    /// when the following words complete one of these names. Bounded:
+    /// the pool resets past the cap (same cliff style as the parse
+    /// dicts — stale names simply fall back to first-word matching).
+    static let maxKnownNames = 1000
     private static var knownNames: Set<String> = []
 
     public static func registerKnownNames(_ names: [String]) {
         renderLock.lock()
+        if knownNames.count >= maxKnownNames { knownNames.removeAll() }
         for n in names where !n.isEmpty { knownNames.insert(n) }
         renderLock.unlock()
     }
@@ -1056,6 +1201,11 @@ public enum MessageRender {
     /// Max rows per bubble (RSS digests are small; caps a hostile blob).
     static let maxBotRows = 10
 
+    /// Max card-JSON bytes parsed per bubble (hostile-input cap: the
+    /// JSON parse walks the whole blob, so bound the input before doing
+    /// the work — oversize payloads render as text, never vanish).
+    static let maxCardJSONBytes = 262_144
+
     /// Rows for one message: `<attachment>` blocks first (title + link
     /// mined from each block's inner HTML), else a card-JSON payload
     /// mined for title + URL. Anything else (plain text, images) yields
@@ -1082,9 +1232,13 @@ public enum MessageRender {
     static func botPostsUncached(fromRaw raw: String) -> [BotPost] {
         let blocks = innerTexts(of: "attachment", in: raw)
         if !blocks.isEmpty {
-            return blocks.compactMap(postFromAttachment).prefix(maxBotRows).map { $0 }
+            // Cap BEFORE extraction: only the first rows ever parse
+            // (the old prefix-after-compactMap mined every block).
+            return blocks.prefix(maxBotRows).compactMap(postFromAttachment).map { $0 }
         }
-        guard looksLikeJSONObject(raw) else { return [] }
+        // Typed-structure-first: JSON without a card structure yields no
+        // rows, so its text is preserved (never suppressed as a card).
+        guard raw.utf8.count <= maxCardJSONBytes, isCardPayload(raw) else { return [] }
         return cardPosts(fromJSON: raw)
     }
 
@@ -1142,12 +1296,45 @@ public enum MessageRender {
     }
 
     /// True for card JSON: a JSON object carrying a card content-type
-    /// marker. Such blobs never render as bubble text (rows or the
-    /// placeholder replace them).
+    /// marker ON A CARD STRUCTURE (typed-first: the marker must ride a
+    /// `@type`/`type`/`contentType` field or an `attachments` array, not
+    /// a prose value — ordinary JSON with `title`/`text` stays prose).
+    /// Such blobs never render as bubble text (rows or the placeholder
+    /// replace them). Unparseable input is not a payload (preserved
+    /// unknowns render as text, never vanish into the placeholder).
     public static func isCardPayload(_ text: String) -> Bool {
         guard looksLikeJSONObject(text) else { return false }
         let lower = text.lowercased()
-        return cardMarkers.contains { lower.contains($0) }
+        guard cardMarkers.contains(where: lower.contains) else { return false }
+        guard let data = text.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return false }
+        return hasCardStructure(json, depth: 6)
+    }
+
+    /// Typed card structure: an `attachments` array, or a card marker on
+    /// a `@type`/`type`/`contentType` field, at any depth (bounded).
+    /// Keys match case-insensitively (`Title`, `contentType`, …).
+    static func hasCardStructure(_ json: [String: Any], depth: Int) -> Bool {
+        guard depth > 0 else { return false }
+        for (key, value) in json {
+            let k = key.lowercased()
+            if k == "attachments", value is [Any] { return true }
+            if k == "@type" || k == "type" || k == "contenttype",
+               let s = value as? String,
+               cardMarkers.contains(where: s.lowercased().contains)
+            { return true }
+        }
+        var nested: [[String: Any]] = []
+        for value in json.values {
+            if let d = value as? [String: Any] { nested.append(d) }
+            else if let a = value as? [Any] {
+                for e in a {
+                    if let d = e as? [String: Any] { nested.append(d) }
+                }
+            }
+        }
+        return nested.contains { hasCardStructure($0, depth: depth - 1) }
     }
 
     /// True when the bubble text must be hidden: card-marked JSON, or
@@ -1165,9 +1352,11 @@ public enum MessageRender {
     /// (the quote block owns attribution; never rewrite reply bodies).
     public static func bubbleText(for message: ChatMessage) -> String {
         renderLock.lock()
+        if knownNames.count >= maxKnownNames { knownNames.removeAll() }
         knownNames.insert(message.sender)
         if let e = bubbleTextCache[message.id],
-           e.content == message.content, e.raw == message.raw
+           e.content == message.content, e.raw == message.raw,
+           e.replyTo == message.reply_to
         {
             renderLock.unlock()
             return e.text
@@ -1178,7 +1367,8 @@ public enum MessageRender {
         bubbleTextComputes += 1
         evictRenderCachesLocked()
         bubbleTextCache[message.id] = TextEntry(
-            content: message.content, raw: message.raw, text: text)
+            content: message.content, raw: message.raw,
+            replyTo: message.reply_to, text: text)
         renderLock.unlock()
         return text
     }
@@ -1189,7 +1379,11 @@ public enum MessageRender {
         guard !posts.isEmpty, message.reply_to == nil, let raw = message.raw else {
             return renderText(for: message)
         }
-        let outside = expandShortcodes(outsideText(fromRaw: raw))
+        // Same `<pre>`-literal rule as renderText (display/copy share it:
+        // copyText reads bubbleText, so Copy never expands code either).
+        let stripped = outsideText(fromRaw: raw)
+        let pre = codeBlocks(fromRaw: raw).flatMap { ranges(of: $0, in: stripped) }
+        let outside = expandShortcodes(stripped, excluding: pre)
         // Title-dup (om-lt3-titlededupe): Media_Card digests repeat the
         // card title as the outside prose ("Digest" body + "Digest" row).
         // Rows carry titles, so a dup outside line renders nothing (once).

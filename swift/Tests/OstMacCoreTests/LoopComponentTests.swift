@@ -81,6 +81,24 @@ final class LoopComponentTests: XCTestCase {
         XCTAssertNil(LoopComponent.readCoords(componentURL: "not a url"))
     }
 
+    // msg-p5d: boundary-validated coords — plain http, userinfo
+    // links, and control-character coordinates never parse as pages.
+    func testReadCoordsRejectsUnboundedLinks() {
+        let payload = "s=%2Fpersonal%2Fu&d=DRIVE&f=ITEM"
+        let nav = Data(payload.utf8).base64EncodedString()
+        let good = "https://t-my.sharepoint.com/x?nav=\(nav)"
+        XCTAssertNotNil(LoopComponent.readCoords(componentURL: good))
+        let http = good.replacingOccurrences(of: "https://", with: "http://")
+        XCTAssertNil(LoopComponent.readCoords(componentURL: http))
+        let userinfo = good.replacingOccurrences(
+            of: "https://", with: "https://user@t-my.sharepoint.com@")
+        XCTAssertNil(LoopComponent.readCoords(componentURL: userinfo))
+        let dirtyPayload = "d=A%09B&f=ITEM"
+        let dirtyNav = Data(dirtyPayload.utf8).base64EncodedString()
+        XCTAssertNil(LoopComponent.readCoords(
+            componentURL: "https://t-my.sharepoint.com/x?nav=\(dirtyNav)"))
+    }
+
     // MARK: - gate
 
     func testGateDefaultsDisabledWithReason() {
@@ -159,6 +177,27 @@ final class LoopComponentTests: XCTestCase {
         s.sendLoop(componentURL: "  ", text: "x")
         XCTAssertTrue(s.messages.isEmpty)
         XCTAssertEqual(posts, 0)
+    }
+
+    // msg-p5d: dispatch boundary-validates the link — non-https and
+    // userinfo links never post (the composer gate is UI-only).
+    @MainActor
+    func testSendLoopRejectsUnboundedLinks() {
+        for bad in [
+            "http://t-my.sharepoint.com/x?nav=abc",
+            "https://user@t-my.sharepoint.com/x?nav=abc",
+            String(repeating: "https://t/x/", count: 2000),
+        ] {
+            let s = ConversationStore()
+            s.attachLiveForTesting(chatID: "19:chat@thread.v2", ownName: "Sam")
+            var posts = 0
+            s.sendTransport = SendTransport(
+                post: { _ in posts += 1; return "S1" },
+                find: { _, _ in nil })
+            s.sendLoop(componentURL: bad, text: "see this")
+            XCTAssertTrue(s.messages.isEmpty, bad)
+            XCTAssertEqual(posts, 0, bad)
+        }
     }
 
     // MARK: - shapes (pure core, offline)

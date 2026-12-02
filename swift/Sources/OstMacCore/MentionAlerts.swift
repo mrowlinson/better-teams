@@ -46,14 +46,18 @@ public enum MentionAlert {
             || Mentions.mentionsChannelOrEveryone(mentions)
     }
 
-    /// Convenience over a live event's mined mentions.
+    /// Convenience over a live event's mined mentions: same span-ranged
+    /// gate as accrual (split-name joins need adjacency — notifications
+    /// never fire on a join the sidebar wouldn't flag).
     public static func isElevated(
         message: RealtimeMessage, ownerMRI: String?,
         ownerDisplayName: String, matchByName: Bool = true
     ) -> Bool {
-        isElevated(
-            mentions: message.mentions, ownerMRI: ownerMRI,
+        let spans = Mentions.parseSpans(content: message.raw ?? "")
+        return Mentions.mentionsOwner(
+            spans: spans, ownerMRI: ownerMRI,
             ownerDisplayName: ownerDisplayName, matchByName: matchByName)
+            || Mentions.mentionsChannelOrEveryone(spans.map(\.mention))
     }
 
     /// Banner subtitle for an elevated mention: owner mentions name you,

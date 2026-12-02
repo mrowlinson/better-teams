@@ -469,10 +469,10 @@ public final class MessageNotifications: ObservableObject {
         } else {
             title = msg.sender
         }
-        let mined = msg.mentions
+        let mined = Mentions.parseSpans(content: msg.raw ?? "")
         let ownerHit = Mentions.mentionsOwner(
-            mined, ownerMRI: nil, ownerDisplayName: ownDisplayName ?? "")
-        let channelHit = Mentions.mentionsChannelOrEveryone(mined)
+            spans: mined, ownerMRI: nil, ownerDisplayName: ownDisplayName ?? "")
+        let channelHit = Mentions.mentionsChannelOrEveryone(mined.map(\.mention))
         return PostedNotification(
             id: msg.msgId, chatID: msg.chatID, title: title,
             body: showPreview ? msg.text : hiddenPreviewBody,

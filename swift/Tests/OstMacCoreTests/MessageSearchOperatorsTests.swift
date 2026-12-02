@@ -117,6 +117,29 @@ final class MessageSearchOperatorsTests: XCTestCase {
 
     // MARK: - Load more stays filtered
 
+    // msg-p5d: /saved honors the same from:/in:/date: predicates as
+    // every other surface (it used to filter free text only).
+    func testSavedHonorsPredicates() async {
+        let keep = Self.hit(
+            "s1", sender: "Ava Lindqvist", chat: "19:chat1@thread.v2",
+            ts: "2026-11-17T10:00:00Z", preview: "keep this design")
+        let drop = Self.hit(
+            "s2", sender: "Tom Becker", chat: "19:chat2@thread.v2",
+            ts: "2026-11-18T10:00:00Z", preview: "keep this design")
+        let (store, _) = capturingStore(Self.serverHits())
+        store.savedHits = { [keep, drop] }
+        await store.search(query: "/saved design")
+        XCTAssertEqual(store.hits.map(\.messageID), ["s1", "s2"])
+        await store.search(query: "/saved design from:ava")
+        XCTAssertEqual(store.hits.map(\.messageID), ["s1"])
+        await store.search(query: "/saved date:2026-11-18")
+        XCTAssertEqual(store.hits.map(\.messageID), ["s2"])
+        await store.search(query: "/saved in:19:chat1@thread.v2")
+        XCTAssertEqual(store.hits.map(\.messageID), ["s1"])
+        await store.search(query: "/saved design from:ava date:2026-11-18")
+        XCTAssertTrue(store.hits.isEmpty)
+    }
+
     func testLoadMoreFiltersNextWindow() async {
         let page = Self.serverHits()
         let store = MessageSearchStore(searcher: { _, from, _ in

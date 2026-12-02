@@ -302,11 +302,11 @@ public final class ActivityStore: ObservableObject {
         if Self.isOwnMessage(
             message, ownerMRI: ownerMRI, ownName: own)
         { return }
-        let mined = message.mentions
+        let mined = Mentions.parseSpans(content: message.raw ?? "")
         let ownerHit = Mentions.mentionsOwner(
-            mined, ownerMRI: ownerMRI, ownerDisplayName: own)
+            spans: mined, ownerMRI: ownerMRI, ownerDisplayName: own)
         let blastHit = !ownerHit
-            && Mentions.mentionsChannelOrEveryone(mined)
+            && Mentions.mentionsChannelOrEveryone(mined.map(\.mention))
         let replyHit = Self.isReplyToOwner(
             raw: message.raw, ownName: own)
         guard ownerHit || blastHit || replyHit else { return }

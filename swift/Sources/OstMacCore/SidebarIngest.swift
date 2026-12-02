@@ -106,11 +106,22 @@ public enum SidebarIngest {
             && head.caseInsensitiveCompare("RichText") != .orderedSame
     }
 
-    /// True when raw HTML carries an `<img` tag (case-insensitive open).
-    /// Mirrors history's keep rule so photo messages still surface.
+    /// True when raw HTML carries an `<img …>` tag (exact open boundary:
+    /// `<image>` never counts — substring matching would surface
+    /// non-photo payloads). Mirrors history's keep rule so photo
+    /// messages still surface.
     public static func hasImageHTML(_ raw: String?) -> Bool {
         guard let raw else { return false }
-        return raw.range(of: "<img", options: .caseInsensitive) != nil
+        var rest = raw[...]
+        while let s = rest.range(of: "<img", options: .caseInsensitive) {
+            let nb = rest.index(s.lowerBound, offsetBy: 4, limitedBy: rest.endIndex)
+                ?? rest.endIndex
+            guard nb < rest.endIndex else { return false }
+            let c = rest[nb]
+            if c == ">" || c.isWhitespace || c == "/" { return true }
+            rest = rest[rest.index(after: s.lowerBound)...]
+        }
+        return false
     }
 
     /// Human lines of a meeting-thread text: non-blank lines minus card

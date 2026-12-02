@@ -85,11 +85,13 @@ public enum PinnedMessages {
     /// Nonisolated pure (same collapse as ConversationStore.quotePreview,
     /// inlined: that helper is MainActor-isolated).
     public static func preview(for message: ChatMessage, max: Int = previewMax) -> String {
+        // Negative caps clamp to zero (index(offsetBy:) would trap).
+        let cap = Swift.max(0, max)
         let text = MessageActions.copyText(for: message)
         let oneLine = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
         let flat: String
-        if oneLine.count > max {
-            let end = oneLine.index(oneLine.startIndex, offsetBy: max)
+        if oneLine.count > cap {
+            let end = oneLine.index(oneLine.startIndex, offsetBy: cap)
             flat = "\(oneLine[..<end])…"
         } else {
             flat = oneLine
@@ -176,7 +178,10 @@ public enum PinnedMessages {
     }
 
     /// Drop blank thread/message ids, dedupe by message id (earliest
-    /// pin wins), sort by pin time. Empty threads are absent.
+    /// pin wins), sort by pin time. Empty threads are absent. Stored
+    /// ids are canonical (trimmed): dedupe, lookup and unsave compare
+    /// trimmed ids, so an untrimmed survivor would miss every later
+    /// operation on it.
     public static func sanitize(_ map: [String: [PinnedMessage]]) -> [String: [PinnedMessage]] {
         var out: [String: [PinnedMessage]] = [:]
         for (thread, pins) in map {
@@ -187,7 +192,10 @@ public enum PinnedMessages {
             for pin in pins.sorted(by: { $0.pinnedAt < $1.pinnedAt }) {
                 let mid = pin.messageID.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !mid.isEmpty, seen.insert(mid).inserted else { continue }
-                kept.append(pin)
+                kept.append(PinnedMessage(
+                    messageID: mid, sender: pin.sender, preview: pin.preview,
+                    timestamp: pin.timestamp, pinnedAt: pin.pinnedAt,
+                    fromServer: pin.fromServer, graphPinID: pin.graphPinID))
             }
             if !kept.isEmpty { out[t] = kept }
         }

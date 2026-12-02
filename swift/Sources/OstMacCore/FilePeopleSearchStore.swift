@@ -82,42 +82,55 @@ public final class FilePeopleSearchStore: ObservableObject {
         peopleError = nil
         let fileSearcher = fileSearcher
         let peopleSearcher = peopleSearcher
-        // One detached hop for both blocking FFI calls (sequential:
-        // two Graph windows, still off-main).
-        let result = await Task.blocking { () -> (
-            Result<[SharedFile], Error>, Result<[TeamMember], Error>
-        ) in
-            let f: Result<[SharedFile], Error>
-            do {
-                f = .success(try fileSearcher(q, Self.pageSize).files)
-            } catch {
-                f = .failure(error)
+        // Two concurrent detached hops (one per blocking FFI call).
+        // Each section publishes the moment its own window lands,
+        // under the same generation guard — a slow files window never
+        // holds the people rows hostage (or vice versa). Publication
+        // hops back to the MainActor; the (MainActor-bound) source
+        // resolver is read there, never across the Sendable boundary.
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask {
+                let result: Result<[SharedFile], Error> = await Task.blocking {
+                    do {
+                        return .success(try fileSearcher(q, Self.pageSize).files)
+                    } catch {
+                        return .failure(error)
+                    }
+                }.value
+                await MainActor.run {
+                    guard gen == self.generation else { return } // superseded
+                    switch result {
+                    case .success(let rows):
+                        self.files = self.sourceResolver.map { resolve in rows.map(resolve) } ?? rows
+                        self.fileError = nil
+                    case .failure(let error):
+                        self.files = []
+                        self.fileError = Self.message(for: error)
+                    }
+                }
             }
-            let p: Result<[TeamMember], Error>
-            do {
-                p = .success(try peopleSearcher(q, Self.pageSize).people)
-            } catch {
-                p = .failure(error)
+            group.addTask {
+                let result: Result<[TeamMember], Error> = await Task.blocking {
+                    do {
+                        return .success(try peopleSearcher(q, Self.pageSize).people)
+                    } catch {
+                        return .failure(error)
+                    }
+                }.value
+                await MainActor.run {
+                    guard gen == self.generation else { return } // superseded
+                    switch result {
+                    case .success(let rows):
+                        self.people = rows
+                        self.peopleError = nil
+                    case .failure(let error):
+                        self.people = []
+                        self.peopleError = Self.message(for: error)
+                    }
+                }
             }
-            return (f, p)
-        }.value
-        guard gen == generation else { return } // superseded
-        switch result.0 {
-        case .success(let rows):
-            files = sourceResolver.map { resolve in rows.map(resolve) } ?? rows
-            fileError = nil
-        case .failure(let error):
-            files = []
-            fileError = Self.message(for: error)
         }
-        switch result.1 {
-        case .success(let rows):
-            people = rows
-            peopleError = nil
-        case .failure(let error):
-            people = []
-            peopleError = Self.message(for: error)
-        }
+        guard gen == self.generation else { return } // superseded
         isSearching = false
     }
 

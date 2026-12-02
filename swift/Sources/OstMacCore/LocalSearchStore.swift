@@ -46,6 +46,12 @@ struct SearchSnapshot: Codable, Sendable {
         var added: Set<String> = []
         for m in messages {
             let key = LocalSearchStore.docKey(chatID: chatID, messageID: m.id)
+            // Tombstones never index: a delete unlinks any prior doc
+            // for this key instead of filing the placeholder text.
+            if m.deleted {
+                removeDoc(chatID: chatID, messageID: m.id)
+                continue
+            }
             // Re-index: unlink the old doc's postings first so an edited
             // message neither duplicates keys nor stays findable by stale words.
             if let old = docs[key] {
@@ -74,6 +80,7 @@ struct SearchSnapshot: Codable, Sendable {
 
     /// Drop one doc, unlinking only its own terms (never a full
     /// postings walk). Unknown keys are no-ops.
+    @discardableResult
     mutating func removeDoc(chatID: String, messageID: String) -> Bool {
         let key = LocalSearchStore.docKey(chatID: chatID, messageID: messageID)
         guard let old = docs.removeValue(forKey: key) else { return false }
@@ -313,9 +320,11 @@ public final class LocalSearchStore: ObservableObject {
         for s in perTerm.dropFirst() { joint.formIntersection(s) }
         if joint.isEmpty { return [] }
         // Rank: exact-token hits beat prefix hits; then newest first.
-        // Scores computed once (never retokenized per comparison).
-        var scores: [String: Int] = [:]
-        scores.reserveCapacity(joint.count)
+        // Tokens, scores AND timestamps are computed once per doc into
+        // one row array — the comparator only orders precomputed rows
+        // (no retokenize, no per-comparison dictionary lookups).
+        var rows: [(key: String, score: Int, ts: String)] = []
+        rows.reserveCapacity(joint.count)
         for key in joint {
             guard let doc = snapshot.docs[key] else { continue }
             let toks = Set(Self.tokenize("\(doc.sender) \(doc.content)"))
@@ -323,16 +332,13 @@ public final class LocalSearchStore: ObservableObject {
             for term in terms {
                 s += toks.contains(term) ? 2 : 1
             }
-            scores[key] = s
+            rows.append((key, s, doc.timestamp))
         }
-        return joint.sorted { a, b in
-            let sa = scores[a] ?? 0, sb = scores[b] ?? 0
-            if sa != sb { return sa > sb }
-            let ta = snapshot.docs[a]?.timestamp ?? ""
-            let tb = snapshot.docs[b]?.timestamp ?? ""
-            if ta != tb { return ta > tb }
-            return a < b
-        }
+        return rows.sorted {
+            if $0.score != $1.score { return $0.score > $1.score }
+            if $0.ts != $1.ts { return $0.ts > $1.ts }
+            return $0.key < $1.key
+        }.map(\.key)
     }
 
     /// Every indexed message of one conversation matching `query`,
@@ -506,12 +512,19 @@ public final class LocalSearchStore: ObservableObject {
         return fresh
     }
 
-    /// Load the default index when present; missing file = empty index
-    /// (fresh install), corrupt file = thrown for Diagnostics surfacing.
-    /// Read + decode run off the caller's thread.
+    /// Load the default index when present; a missing file resets to
+    /// the empty index (a reused store must never keep the previous
+    /// account's docs when the new account has no file); corrupt file
+    /// = thrown for Diagnostics surfacing. Read + decode run off the
+    /// caller's thread.
     public func loadDefault(for accountID: String = AccountProfile.defaultID) async throws {
         guard let url = Self.defaultIndexURL(for: accountID) else { return }
-        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            snapshot = SearchSnapshot()
+            hasUnsavedChanges = false
+            clear()
+            return
+        }
         try await load(from: url)
     }
 
@@ -620,8 +633,13 @@ public final class LocalSearchStore: ObservableObject {
     }
 
     /// Pure OMIX frame builder (JSON encode + compress + framing):
-    /// runs on any thread over an immutable snapshot value.
-    nonisolated static func framedData(for snapshot: SearchSnapshot) throws -> Data {
+    /// runs on any thread over an immutable snapshot value. Enforces
+    /// the write-side limits the reader checks, so a save can never
+    /// produce a file its own loader rejects — and the UInt32 frame
+    /// fields can never trap on oversized snapshots.
+    nonisolated static func framedData(
+        for snapshot: SearchSnapshot, limits: SearchIndexLimits = .default
+    ) throws -> Data {
         let codec = ArchiveCodec.resolve(ArchiveCodec.defaultCodec)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
@@ -631,11 +649,22 @@ public final class LocalSearchStore: ObservableObject {
         } catch {
             throw LocalSearchError.io("encode snapshot: \(error)")
         }
+        guard plain.count <= limits.maxSnapshotBytes else {
+            throw LocalSearchError.corrupt(
+                "snapshot size \(plain.count) exceeds limit \(limits.maxSnapshotBytes)")
+        }
         let comp: Data
         do {
             comp = try ArchiveCodec.encode(plain, codec: codec)
         } catch let e as ArchiveCodecError {
             throw LocalSearchError.codec(e)
+        }
+        guard 18 + comp.count <= limits.maxFileBytes else {
+            throw LocalSearchError.corrupt(
+                "index size \(18 + comp.count) exceeds limit \(limits.maxFileBytes)")
+        }
+        guard comp.count <= Int(UInt32.max), plain.count <= Int(UInt32.max) else {
+            throw LocalSearchError.corrupt("snapshot too large for OMIX frame")
         }
         var out = Data()
         out.append(Self.magic)
@@ -701,13 +730,18 @@ public final class LocalSearchStore: ObservableObject {
     }
 
     /// Pure snapshot reader (any thread): bounds-checked file read +
-    /// frame validation + decode.
+    /// frame validation + decode. The post-read size recheck closes the
+    /// stat-then-read race (a file grown past the limit after the
+    /// attributes check is rejected, not decoded).
     nonisolated static func decodedSnapshot(from url: URL, limits: SearchIndexLimits) throws -> SearchSnapshot {
         let data: Data
         do {
             data = try Data(contentsOf: url)
         } catch {
             throw LocalSearchError.io("read \(url.path): \(error)")
+        }
+        guard data.count <= limits.maxFileBytes else {
+            throw LocalSearchError.corrupt("index size \(data.count) exceeds limit \(limits.maxFileBytes)")
         }
         guard data.count >= 18, data.prefix(4) == Self.magic else {
             throw LocalSearchError.badMagic

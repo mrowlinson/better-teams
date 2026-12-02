@@ -262,6 +262,41 @@ final class LocalSearchTests: XCTestCase {
         XCTAssertEqual(store.hits.count, 1)
     }
 
+    // msg-p5d: deleted tombstones never index — and a delete
+    // arriving as a re-index unlinks the live doc it replaces.
+    func testDeletedTombstonesNeverIndex() async {
+        let store = LocalSearchStore()
+        var gone = Self.msg("1001", "Megan Harper", "2026-09-20T09:12:00Z", "shipping manifest")
+        gone.deleted = true
+        store.index(chatID: "c1", messages: [gone])
+        XCTAssertEqual(store.docCount, 0)
+        await store.search(query: "shipping")
+        XCTAssertTrue(store.hits.isEmpty)
+        // Live doc first, tombstone re-index second: unlinked.
+        store.index(chatID: "c1", messages: [
+            Self.msg("1002", "Tom Becker", "2026-09-20T09:13:00Z", "shipping lane"),
+        ])
+        XCTAssertEqual(store.docCount, 1)
+        var tomb = Self.msg("1002", "Tom Becker", "2026-09-20T09:13:00Z", "shipping lane")
+        tomb.deleted = true
+        store.index(chatID: "c1", messages: [tomb])
+        XCTAssertEqual(store.docCount, 0)
+        await store.search(query: "shipping")
+        XCTAssertTrue(store.hits.isEmpty)
+    }
+
+    // msg-p5d: a missing account file resets the reused store to the
+    // empty index (the previous account's docs must not survive).
+    func testLoadDefaultMissingResetsToEmpty() async throws {
+        let store = LocalSearchStore()
+        store.index(chatID: "c1", messages: Self.seedMessages())
+        XCTAssertEqual(store.docCount, 5)
+        try await store.loadDefault(for: "no-such-account-\(UUID().uuidString)")
+        XCTAssertEqual(store.docCount, 0)
+        XCTAssertTrue(store.hits.isEmpty)
+        XCTAssertNil(store.total)
+    }
+
     func testRemoveAllDropsIndexAndQuery() async {
         let store = LocalSearchStore()
         store.index(chatID: "c1", messages: Self.seedMessages())

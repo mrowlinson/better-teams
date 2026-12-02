@@ -48,6 +48,15 @@ public enum LoopComponent {
     public static let embedContentType = "application/vnd.microsoft.card.fluidEmbedCard"
     /// Legacy Collaborate-mode card content type (mined read path).
     public static let legacyContentType = "application/vnd.microsoft.card.fluid"
+    /// Largest component URL accepted at send/read (S1 links are
+    /// short; an unbounded string is never a link).
+    public nonisolated static let maxURLBytes = 8192
+    /// Largest base64 `nav` payload decoded (it carries two ids).
+    public nonisolated static let maxNavBytes = 4096
+    /// Largest cards-JSON document mined (a component card is small).
+    public nonisolated static let maxCardsBytes = 1_048_576
+    /// Largest single read coordinate after decoding.
+    public nonisolated static let maxCoordChars = 512
 
     /// The 11 composer component kinds (mined order).
     public static let kinds: [LoopComponentKind] = [
@@ -67,9 +76,11 @@ public enum LoopComponent {
     // MARK: - mining
 
     /// All Loop embeds in `cards` (wire string form or a bare
-    /// array/object), in wire order; [] when none or unparseable.
+    /// array/object), in wire order; [] when none, unparseable, or
+    /// over the size bound (an unbounded document is never mined).
     public static func mine(fromCards cards: String?) -> [LoopEmbed] {
         guard let cards, !cards.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              cards.utf8.count <= maxCardsBytes,
               let data = cards.data(using: .utf8),
               let json = try? JSONSerialization.jsonObject(with: data)
         else { return [] }
@@ -120,22 +131,48 @@ public enum LoopComponent {
 
     /// S1 read coords parsed from a component URL: the host comes
     /// from the URL itself, drive/item from the `?nav=` payload
-    /// (`d=`/`f=`). Nil when the URL has no usable nav.
+    /// (`d=`/`f=`). Boundary-validated: https with a bare host (no
+    /// userinfo), a strictly-decoded size-bounded nav, and
+    /// length/shape-checked coordinates. Nil for anything else.
     public static func readCoords(componentURL: String) -> (host: String, drive: String, item: String)? {
-        guard let url = URL(string: componentURL),
-              let host = url.host, !host.isEmpty,
-              let items = URLComponents(string: componentURL)?.queryItems,
-              let nav = items.first(where: { $0.name == "nav" })?.value,
-              let data = Data(base64Encoded: nav),
+        guard componentURL.utf8.count <= maxURLBytes,
+              let parts = URLComponents(string: componentURL),
+              parts.scheme?.lowercased() == "https",
+              let host = parts.host, !host.isEmpty, parts.user == nil,
+              let nav = parts.queryItems?.first(where: { $0.name == "nav" })?.value,
+              !nav.isEmpty, nav.utf8.count <= maxNavBytes,
+              let data = strictBase64(nav), data.count <= maxNavBytes,
               let payload = String(data: data, encoding: .utf8)
         else { return nil }
-        var parts: [String: String] = [:]
+        var coords: [String: String] = [:]
         for kv in payload.split(separator: "&") {
             let pair = kv.split(separator: "=", maxSplits: 1).map(String.init)
-            if pair.count == 2 { parts[pair[0]] = pair[1].removingPercentEncoding ?? pair[1] }
+            if pair.count == 2 { coords[pair[0]] = pair[1].removingPercentEncoding ?? pair[1] }
         }
-        guard let d = parts["d"], !d.isEmpty, let f = parts["f"], !f.isEmpty else { return nil }
+        guard let d = coords["d"], validCoord(d),
+              let f = coords["f"], validCoord(f)
+        else { return nil }
         return (host, d, f)
+    }
+
+    /// Strict base64 (canonical alphabet, padded length): the lenient
+    /// decoder's character-skipping is not a validation boundary.
+    static func strictBase64(_ s: String) -> Data? {
+        guard s.count % 4 == 0,
+              s.allSatisfy({
+                  ("A" <= $0 && $0 <= "Z") || ("a" <= $0 && $0 <= "z")
+                      || ("0" <= $0 && $0 <= "9") || $0 == "+" || $0 == "/" || $0 == "="
+              }),
+              let data = Data(base64Encoded: s)
+        else { return nil }
+        return data
+    }
+
+    /// One decoded coordinate: nonempty, short, and free of
+    /// whitespace/control (ids, not sentences).
+    static func validCoord(_ s: String) -> Bool {
+        guard !s.isEmpty, s.count <= maxCoordChars else { return false }
+        return s.unicodeScalars.allSatisfy { $0.value >= 0x20 && $0.value != 0x7F }
     }
 }
 

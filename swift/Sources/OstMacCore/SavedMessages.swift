@@ -247,6 +247,9 @@ public enum SavedMessages {
 
     /// Drop blank chat/message ids, dedupe by chat+message (earliest save
     /// wins), sort newest-first, trim to cap (oldest-save-first eviction).
+    /// Stored ids are canonical (trimmed): isSaved/save/unsave compare
+    /// trimmed ids, so an untrimmed survivor would miss every later
+    /// operation on it.
     public static func sanitize(_ saves: [SavedMessage]) -> [SavedMessage] {
         var seen = Set<String>()
         var kept: [SavedMessage] = []
@@ -255,7 +258,11 @@ public enum SavedMessages {
             let mid = save.messageID.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !cid.isEmpty, !mid.isEmpty else { continue }
             guard seen.insert("\(cid)\n\(mid)").inserted else { continue }
-            kept.append(save)
+            kept.append(SavedMessage(
+                chatID: cid, teamID: save.teamID, channelID: save.channelID,
+                messageID: mid, sender: save.sender, preview: save.preview,
+                content: save.content, timestamp: save.timestamp,
+                savedAt: save.savedAt))
         }
         kept.sort { $0.savedAt > $1.savedAt }
         if kept.count > cap {

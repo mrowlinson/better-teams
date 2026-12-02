@@ -38,11 +38,16 @@ public final class SearchIndexRebuild: ObservableObject {
 
     public init() {}
 
+    /// Chunk size for one off-main indexing hop (a very large thread
+    /// commits in bounded pieces so cancel lands between chunks and no
+    /// single hop holds the whole thread's token stream in flight).
+    public nonisolated static let chunkSize = 512
+
     /// Start a pass over `threads` (supersedes a running one). `finish`
     /// gets the rebuilt store and returns the outcome to publish.
     /// Tokenizing runs off the MainActor (one immutable snapshot per
-    /// thread on the blocking pool); the supervisor stays main for
-    /// progress, cancellation, and the atomic commit. `Task.yield`
+    /// thread chunk on the blocking pool); the supervisor stays main
+    /// for progress, cancellation, and the atomic commit. `Task.yield`
     /// alone never left the main thread for a large thread — this does.
     public func start(
         threads: [LocalSearchStore.CachedThread],
@@ -58,17 +63,27 @@ public final class SearchIndexRebuild: ObservableObject {
             for (i, t) in threads.enumerated() {
                 guard !Task.isCancelled, let self else { return }
                 // Exclusion stays main-side (no race with noteIndexed);
-                // the immutable `keep` list tokenizes off-main.
+                // each immutable chunk tokenizes off-main with a cancel
+                // check between chunks.
                 let keep = t.messages.filter {
                     !self.settled.contains(LocalSearchStore.docKey(chatID: t.chatID, messageID: $0.id))
                 }
-                let partial = await Task.blocking {
-                    var snap = SearchSnapshot()
-                    snap.index(chatID: t.chatID, teamID: t.teamID, channelID: t.channelID, messages: keep)
-                    return snap
-                }.value
-                guard !Task.isCancelled, let scratch = self.scratch else { return }
-                scratch.mergeSnapshot(partial)
+                var strideFrom = keep.startIndex
+                while strideFrom < keep.endIndex {
+                    guard !Task.isCancelled else { return }
+                    let strideTo = keep.index(
+                        strideFrom, offsetBy: Self.chunkSize, limitedBy: keep.endIndex)
+                        ?? keep.endIndex
+                    let batch = Array(keep[strideFrom..<strideTo])
+                    strideFrom = strideTo
+                    let partial = await Task.blocking {
+                        var snap = SearchSnapshot()
+                        snap.index(chatID: t.chatID, teamID: t.teamID, channelID: t.channelID, messages: batch)
+                        return snap
+                    }.value
+                    guard !Task.isCancelled, let scratch = self.scratch else { return }
+                    scratch.mergeSnapshot(partial)
+                }
                 self.progress = Progress(done: i + 1, total: threads.count)
             }
             guard !Task.isCancelled, let self else { return }
@@ -96,10 +111,16 @@ public final class SearchIndexRebuild: ObservableObject {
         await task?.value
     }
 
-    /// Live history batch while a pass runs: mirror it into the scratch store.
-    func noteIndexed(chatID: String, messages: [ChatMessage]) {
+    /// Live history batch while a pass runs: mirror it into the scratch
+    /// store with its channel scope intact (a coord-less mirror would
+    /// overwrite the scoped docs the rebuild committed for the same
+    /// chat). Tombstones mirror as removals via the shared index path.
+    func noteIndexed(
+        chatID: String, teamID: String? = nil, channelID: String? = nil,
+        messages: [ChatMessage]
+    ) {
         guard let scratch else { return }
-        scratch.index(chatID: chatID, messages: messages)
+        scratch.index(chatID: chatID, teamID: teamID, channelID: channelID, messages: messages)
         for m in messages { settled.insert(LocalSearchStore.docKey(chatID: chatID, messageID: m.id)) }
     }
 

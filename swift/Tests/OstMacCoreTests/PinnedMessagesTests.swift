@@ -242,6 +242,38 @@ final class PinnedMessagesTests: XCTestCase {
         XCTAssertEqual(clean["demo-2"]?.first?.preview, "second")
     }
 
+    // msg-p5d: sanitize canonicalizes ids (an untrimmed survivor used
+    // to miss every later trimmed lookup) and preview clamps negative
+    // maxima instead of trapping in index(offsetBy:).
+    func testSanitizeStoresCanonicalIDs() {
+        let clean = PinnedMessages.sanitize([
+            "  demo-2  ": [PinnedMessage(
+                messageID: "  m1  ", sender: "A", preview: "p",
+                timestamp: "t", pinnedAt: 1)],
+        ])
+        XCTAssertNil(clean["  demo-2  "])
+        XCTAssertEqual(clean["demo-2"]?.map(\.messageID), ["m1"])
+        let s = store()
+        s.adopt(chatID: "  demo-2  ", pins: [
+            PinnedMessage(
+                messageID: "  m1  ", sender: "A", preview: "p",
+                timestamp: "t", pinnedAt: 1),
+        ])
+        XCTAssertTrue(s.isPinned(chatID: "demo-2", messageID: "m1"))
+        s.unpin(chatID: "demo-2", messageID: "m1")
+        XCTAssertFalse(s.isPinned(chatID: "demo-2", messageID: "m1"))
+    }
+
+    func testPreviewClampsNegativeMax() {
+        // Negative clamps to zero (no trap): same zero-width "…"
+        // the explicit max: 0 already produced.
+        XCTAssertEqual(
+            PinnedMessages.preview(for: msg(content: "hello"), max: -3),
+            PinnedMessages.preview(for: msg(content: "hello"), max: 0))
+        XCTAssertEqual(
+            PinnedMessages.preview(for: msg(content: "hello"), max: 0), "…")
+    }
+
     func testAdoptReplacesThread() {
         let s = store()
         s.pin(chatID: "demo-2", message: msg(id: "m1"))

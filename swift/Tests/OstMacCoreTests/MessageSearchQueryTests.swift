@@ -140,4 +140,21 @@ final class MessageSearchQueryTests: XCTestCase {
         XCTAssertFalse(q.matches(hit(sender: "Tom Becker")))
         XCTAssertFalse(q.matches(hit(timestamp: "2026-11-18T10:00:00Z")))
     }
+
+    // msg-p5d: smart open/close quotes pair with each other (an
+    // opening “ used to demand another “ instead of the closer ”).
+    func testSmartQuotesPairAcrossStyles() {
+        XCTAssertEqual(
+            MessageSearchQuery.tokenize("a “quoted value” b"),
+            ["a", "quoted value", "b"])
+        XCTAssertEqual(
+            MessageSearchQuery.tokenize("a “quoted value\" b"),
+            ["a", "quoted value", "b"])
+        XCTAssertEqual(
+            MessageSearchQuery.parse("from:“Ava L” ship").from, "ava l")
+        // Unterminated quotes still run to the end (no silent loss).
+        XCTAssertEqual(
+            MessageSearchQuery.tokenize("a “quoted"),
+            ["a", "quoted"])
+    }
 }

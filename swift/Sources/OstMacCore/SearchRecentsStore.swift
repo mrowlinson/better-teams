@@ -9,11 +9,10 @@ import Foundation
 
 /// Palette search memory: recents + sticky scope + last query.
 ///
-/// Scope classification (review-misc6): DEVICE-WIDE, not
-/// account-private. The default store reads the shared defaults suite,
-/// so one profile's recents surface in another. Account-private use
-/// needs per-account keys or a per-account suite (the injectable
-/// `defaults` + key parameters exist for exactly that).
+/// Per-account keys (`init(defaults:accountID:)`, default keeps the
+/// legacy keys): one profile's recents never surface in another's
+/// palette. AppState recreates the store on account switch; demo stays
+/// memory-only.
 @MainActor
 public final class SearchRecentsStore: ObservableObject {
     /// Newest first. Published so the palette's recents section updates.
@@ -28,6 +27,21 @@ public final class SearchRecentsStore: ObservableObject {
     public nonisolated static let queryKey = "omSearchLastQueryV1"
     /// G7 accept: 5 persisted recent searches.
     public static let maxRecents = 5
+
+    /// Per-account key for one profile (d1-accounts): the default
+    /// profile keeps the legacy keys, so existing installs migrate
+    /// untouched; any other account reads/writes only its own rows.
+    /// Callers use `init(defaults:accountID:)` and recreate the store
+    /// on account switch (AppState does).
+    public static func recentsKey(for accountID: String) -> String {
+        AccountProfile.key(recentsKey, for: accountID)
+    }
+    public static func scopeKey(for accountID: String) -> String {
+        AccountProfile.key(scopeKey, for: accountID)
+    }
+    public static func queryKey(for accountID: String) -> String {
+        AccountProfile.key(queryKey, for: accountID)
+    }
 
     /// Backing defaults; nil = memory-only (demo: never the real recents).
     private let defaults: UserDefaults?
@@ -45,8 +59,21 @@ public final class SearchRecentsStore: ObservableObject {
         self.recentsKey = recentsKey
         self.scopeKey = scopeKey
         self.queryKey = queryKey
+        // Persisted rows are normalized exactly like live ones
+        // (trimmed, blanks dropped, case-insensitive dedupe with the
+        // newest casing kept, capped): a hand- or version-edited suite
+        // loads to the same shape record() maintains.
         if let loaded = defaults?.stringArray(forKey: recentsKey) {
-            recents = Array(loaded.prefix(Self.maxRecents))
+            var next: [String] = []
+            for raw in loaded {
+                let q = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !q.isEmpty,
+                      !next.contains(where: { $0.caseInsensitiveCompare(q) == .orderedSame })
+                else { continue }
+                next.append(q)
+                if next.count == Self.maxRecents { break }
+            }
+            recents = next
         }
         // Restored scope is validated like a live one (review-misc6: a
         // corrupt/foreign value used to stick itself as the chip).
@@ -55,7 +82,20 @@ public final class SearchRecentsStore: ObservableObject {
         {
             lastScope = scope
         }
-        lastQuery = defaults?.string(forKey: queryKey) ?? ""
+        lastQuery = defaults?.string(forKey: queryKey)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
+    /// Per-account store (d1-accounts): keys namespaced to `accountID`
+    /// (default keeps the legacy keys). Demo passes `defaults: nil`.
+    public convenience init(
+        defaults: UserDefaults?, accountID: String
+    ) {
+        self.init(
+            defaults: defaults,
+            recentsKey: Self.recentsKey(for: accountID),
+            scopeKey: Self.scopeKey(for: accountID),
+            queryKey: Self.queryKey(for: accountID))
     }
 
     /// Record a submitted query: trimmed, blank dropped, newest first,

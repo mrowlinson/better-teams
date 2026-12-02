@@ -120,9 +120,10 @@ public final class AppState: ObservableObject {
     /// Settings ▸ Advanced ▸ Rebuild Index pass (progress + cancel).
     public let searchIndexRebuild = SearchIndexRebuild()
     /// Sticky palette search memory (gap-g6g7): scope chip + last
-    /// query + 5 recents. Device-scoped (global, like picker flags).
+    /// query + 5 recents. Per-account keys (default keeps the legacy
+    /// keys); recreated on switch like the other per-account stores.
     /// Demo: memory-only (never reads or writes the real recents).
-    public let searchRecents: SearchRecentsStore
+    @Published public var searchRecents: SearchRecentsStore
     /// Indexed doc count (Diagnostics; updated on every index write).
     @Published public var searchIndexDocs = 0
     /// Last index load/save failure (Diagnostics; nil when clear).
@@ -554,7 +555,9 @@ public final class AppState: ObservableObject {
         savedMessages = isDemo
             ? SavedMessageStore(defaults: nil)
             : SavedMessageStore(key: SavedMessages.key(for: initialAccount))
-        searchRecents = isDemo ? SearchRecentsStore(defaults: nil) : SearchRecentsStore()
+        searchRecents = isDemo
+            ? SearchRecentsStore(defaults: nil, accountID: initialAccount)
+            : SearchRecentsStore(defaults: storageDefaults, accountID: initialAccount)
         call = CallStore(demo: isDemo)
         chatRoster = ChatRosterStore(demo: isDemo)
         phone = PhoneStore(demo: isDemo)
@@ -1949,6 +1952,11 @@ public final class AppState: ObservableObject {
         contacts.resetForAccount(pinKey: ContactsStore.pinKey(for: id))
         shared.resetForAccount()
         messageSearch.clear() // gap-g6g7: stale hits never cross accounts
+        // Recents are per-account: rebind to the new account's keys so
+        // one profile's searches never surface in another's palette.
+        searchRecents = isDemo
+            ? SearchRecentsStore(defaults: nil, accountID: id)
+            : SearchRecentsStore(defaults: storageDefaults, accountID: id)
         // msg-s10c: card caches key entire raw messages (personal
         // content) — purge on account switch/removal too.
         AdaptiveCard.purgeCache()
@@ -3536,12 +3544,17 @@ public final class AppState: ObservableObject {
 
     /// Index one history batch (conv.onHistory: open/seek/loadMore/demo).
     /// Awaits the in-flight index load first (launch/switch swap-in
-    /// must not wipe just-indexed docs).
+    /// must not wipe just-indexed docs). Carries the chat's channel
+    /// scope so indexed docs and rebuild mirrors keep their
+    /// team/channel coordinates (scope-less writes used to file every
+    /// channel thread as a plain chat).
     private func indexHistory(chatID: String, messages: [ChatMessage]) async {
         await searchIndexLoadTask?.value
         guard !messages.isEmpty else { return }
-        localSearch.index(chatID: chatID, messages: messages)
-        searchIndexRebuild.noteIndexed(chatID: chatID, messages: messages)
+        let scope = savedContext(for: chatID)
+        localSearch.index(chatID: chatID, teamID: scope.teamID, channelID: scope.channelID, messages: messages)
+        searchIndexRebuild.noteIndexed(
+            chatID: chatID, teamID: scope.teamID, channelID: scope.channelID, messages: messages)
         searchIndexDocs = localSearch.docCount
         searchIndexError = nil
         scheduleSearchIndexSave()
@@ -3986,14 +3999,14 @@ public final class AppState: ObservableObject {
                 cfg.owner.displayName = own
             }
             let eff = cfg.effective(forChat: chatName)
-            let mined = msg.mentions
+            let mined = Mentions.parseSpans(content: msg.raw ?? "")
             let ownerHit = Mentions.mentionsOwner(
-                mined, ownerMRI: ownerMRI ?? resolvedOwnerMRI,
+                spans: mined, ownerMRI: ownerMRI ?? resolvedOwnerMRI,
                 ownerDisplayName: eff.ownerDisplayName,
                 matchByName: eff.matchByDisplayName)
             subtitle = MentionAlert.subtitle(
                 ownerMention: ownerHit,
-                channelMention: Mentions.mentionsChannelOrEveryone(mined))
+                channelMention: Mentions.mentionsChannelOrEveryone(mined.map(\.mention)))
         }
         guard let banner = NcDelivery.makeBanner(
             for: msg, chatName: chatName,

@@ -483,11 +483,11 @@ public enum CatchUpMentions {
         let own = ownerDisplayName.trimmingCharacters(in: .whitespacesAndNewlines)
         if !own.isEmpty, m.sender == own { return nil }
         guard let raw = m.raw, !raw.isEmpty else { return nil }
-        let mentions = Mentions.parse(content: raw)
-        guard !mentions.isEmpty else { return nil }
-        if Mentions.mentionsOwner(mentions, ownerMRI: ownerMRI, ownerDisplayName: own) { return .you }
-        if Mentions.mentionsChannelOrEveryone(mentions) { return .everyone }
-        if CatchUpTags.mentionsTag(mentions, ownerTags: ownerTags) { return .tag }
+        let spans = Mentions.parseSpans(content: raw)
+        guard !spans.isEmpty else { return nil }
+        if Mentions.mentionsOwner(spans: spans, ownerMRI: ownerMRI, ownerDisplayName: own) { return .you }
+        if Mentions.mentionsChannelOrEveryone(spans.map(\.mention)) { return .everyone }
+        if CatchUpTags.mentionsTag(spans.map(\.mention), ownerTags: ownerTags) { return .tag }
         return nil
     }
 

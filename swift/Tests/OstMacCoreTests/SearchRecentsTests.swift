@@ -108,6 +108,23 @@ final class SearchRecentsTests: XCTestCase {
         XCTAssertTrue(second.recents.isEmpty)
     }
 
+    // msg-p5d: persisted rows load normalized exactly like live
+    // ones (trimmed, blanks dropped, case-insensitive dedupe with
+    // the newest casing kept, capped) — and so does the last query.
+    func testLoadNormalizesPersistedRows() {
+        let d = freshDefaults()
+        d.set(
+            ["  ship  ", "", "SHIP", "ship", "release", "extra1", "extra2", "extra3"],
+            forKey: SearchRecentsStore.recentsKey)
+        d.set("messages", forKey: SearchRecentsStore.scopeKey)
+        d.set("  last query  ", forKey: SearchRecentsStore.queryKey)
+        let store = SearchRecentsStore(defaults: d)
+        XCTAssertEqual(
+            store.recents, ["ship", "release", "extra1", "extra2", "extra3"])
+        XCTAssertEqual(store.lastScope, "messages")
+        XCTAssertEqual(store.lastQuery, "last query")
+    }
+
     func testFreshDefaultsStartBlank() {
         let store = SearchRecentsStore(defaults: freshDefaults())
         XCTAssertTrue(store.recents.isEmpty)

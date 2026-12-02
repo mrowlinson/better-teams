@@ -27,8 +27,44 @@ public struct Mention: Sendable, Equatable {
     }
 }
 
+/// One parsed mention plus its source span: ordering across syntaxes
+/// and adjacency (join eligibility) derive from ranges, never from
+/// type-concatenated lists.
+struct ParsedMention {
+    enum Syntax {
+        case span
+        case atTag
+    }
+
+    let mention: Mention
+    let range: Range<String.Index>
+    let syntax: Syntax
+    /// True when no prose sits between the previous span and this one
+    /// (tags/whitespace/punctuation only) — set at parse time, when the
+    /// base string is available.
+    let adjacentToPrevious: Bool
+}
+
 public enum Mentions {
     // MARK: Parse
+
+    /// Shared patterns (compiled once: `NSRegularExpression` matching is
+    /// thread-safe, construction is the cost — never per-message, never
+    /// per-match). Tag opens carry an exact boundary (`<span\b` never
+    /// matches `<spanner`; id attrs need a whitespace edge so
+    /// `data-itemid`/`data-id` never parse).
+    private static let spanPattern = try! NSRegularExpression(
+        pattern: #"<span\b[^>]*itemtype=["'][^"']*Mention[^"']*["'][^>]*>(.*?)</span>"#,
+        options: [.caseInsensitive, .dotMatchesLineSeparators])
+    private static let spanIDPattern = try! NSRegularExpression(
+        pattern: #"(?:\s)itemid\s*=\s*["']([^"']*)["']"#,
+        options: .caseInsensitive)
+    private static let atPattern = try! NSRegularExpression(
+        pattern: #"<at\b[^>]*>(.*?)</at>"#,
+        options: [.caseInsensitive, .dotMatchesLineSeparators])
+    private static let atIDPattern = try! NSRegularExpression(
+        pattern: #"(?:\s)id\s*=\s*["']([^"']*)["']"#,
+        options: .caseInsensitive)
 
     /// Never throws: bad data yields an empty list.
     public static func parse(properties: Any?, content: String) -> [Mention] {
@@ -38,9 +74,80 @@ public enum Mentions {
     }
 
     /// Content-only parse (the OstMac live path): Mention spans plus
-    /// `<at>` tags. Never throws.
+    /// `<at>` tags, in SOURCE order (never type-concatenated). Never throws.
     public static func parse(content: String) -> [Mention] {
-        parseFromContent(content) + parseAtTags(content)
+        parseSpans(content: content).map(\.mention)
+    }
+
+    /// Source-ordered spans with adjacency: the single ordering +
+    /// join-eligibility primitive for every owner gate (live, history,
+    /// notifications, catch-up share it — never separate orders).
+    static func parseSpans(content: String) -> [ParsedMention] {
+        var out: [ParsedMention] = []
+        let ns = content as NSString
+        let full = NSRange(location: 0, length: ns.length)
+        for m in spanPattern.matches(in: content, range: full) {
+            let whole = ns.substring(with: m.range(at: 0))
+            let wholeNS = whole as NSString
+            guard let idM = spanIDPattern.firstMatch(
+                    in: whole, range: NSRange(location: 0, length: wholeNS.length)),
+                let idR = Range(idM.range(at: 1), in: whole),
+                let innerR = Range(m.range(at: 1), in: content),
+                let wholeR = Range(m.range(at: 0), in: content)
+            else { continue }
+            out.append(ParsedMention(
+                mention: Mention(
+                    id: String(whole[idR]), mri: nil,
+                    displayName: stripInline(String(content[innerR]))),
+                range: wholeR, syntax: .span, adjacentToPrevious: true))
+        }
+        let ats = atPattern.matches(in: content, range: full)
+        for (i, m) in ats.enumerated() {
+            let whole = ns.substring(with: m.range(at: 0))
+            let wholeNS = whole as NSString
+            var id: String?
+            if let idM = atIDPattern.firstMatch(
+                in: whole, range: NSRange(location: 0, length: wholeNS.length)),
+                let idR = Range(idM.range(at: 1), in: whole)
+            {
+                id = String(whole[idR])
+            }
+            guard let innerR = Range(m.range(at: 1), in: content),
+                  let wholeR = Range(m.range(at: 0), in: content)
+            else { continue }
+            out.append(ParsedMention(
+                mention: Mention(
+                    id: id ?? "at-\(i)", mri: nil,
+                    displayName: stripInline(String(content[innerR]))),
+                range: wholeR, syntax: .atTag, adjacentToPrevious: true))
+        }
+        out.sort {
+            if $0.range.lowerBound != $1.range.lowerBound {
+                return $0.range.lowerBound < $1.range.lowerBound
+            }
+            return $0.range.upperBound > $1.range.upperBound
+        }
+        // Cross-syntax matches can nest (an `<at>` inside a Mention
+        // span): keep the outermost only, so gaps below never invert.
+        var kept: [ParsedMention] = []
+        kept.reserveCapacity(out.count)
+        for s in out {
+            if let last = kept.last, s.range.lowerBound < last.range.upperBound { continue }
+            kept.append(s)
+        }
+        out = kept
+        // Adjacency from the raw gap: tags/whitespace/punctuation only.
+        // Any letter or number between spans breaks the split-name run.
+        for k in out.indices {
+            guard k > 0 else { continue }
+            let gap = String(content[out[k - 1].range.upperBound ..< out[k].range.lowerBound])
+            let words = MessageRender.stripTags(gap).trimmingCharacters(in: .whitespacesAndNewlines)
+            let prose = words.contains(where: { $0.isLetter || $0.isNumber })
+            out[k] = ParsedMention(
+                mention: out[k].mention, range: out[k].range,
+                syntax: out[k].syntax, adjacentToPrevious: !prose)
+        }
+        return out
     }
 
     /// `properties` may be a dict or a JSON string of one; `mentions` may be
@@ -51,10 +158,9 @@ public enum Mentions {
         else { return [] }
         var out: [Mention] = []
         for entry in raw {
-            guard let item = entry as? [String: Any] else { continue }
-            let id: String?
-            if let s = item["itemid"] as? String { id = s } else if let n = item["itemid"] as? Int { id = String(n) } else if let n = item["itemid"] as? Double { id = String(Int(n)) } else { id = nil }
-            guard let id else { continue }
+            guard let item = entry as? [String: Any],
+                  let id = mentionItemID(from: item["itemid"])
+            else { continue }
             out.append(Mention(
                 id: id,
                 mri: item["mri"] as? String,
@@ -65,47 +171,43 @@ public enum Mentions {
         return out
     }
 
+    /// Exact integral item id: strings pass through trimmed; integers pass
+    /// through exactly (never via `Double` — large ids lose precision
+    /// there); integral finite doubles pass when exactly representable.
+    /// Fractionals, nonfinites, out-of-range values and booleans are not
+    /// ids (nil). Never traps.
+    static func mentionItemID(from value: Any?) -> String? {
+        if let s = value as? String {
+            let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            return t.isEmpty ? nil : t
+        }
+        // JSON booleans bridge to NSNumber like integers do — a cast
+        // cannot tell `true` from `1`, so reject by CoreFoundation type.
+        guard let n = value as? NSNumber,
+              CFGetTypeID(n) != CFBooleanGetTypeID()
+        else { return nil }
+        let d = n.doubleValue
+        guard d.isFinite, d == d.rounded(.towardZero) else { return nil }
+        let i = n.int64Value
+        guard Double(i) == d else { return nil }
+        return String(i)
+    }
+
     /// Content-span fallback. Matches `<span ... itemtype="...Mention..."
     /// ... itemid="N">Name</span>` regardless of attribute order.
     public static func parseFromContent(_ content: String) -> [Mention] {
-        var out: [Mention] = []
-        let pattern = #"<span\b[^>]*itemtype=["'][^"']*Mention[^"']*["'][^>]*>(.*?)</span>"#
-        guard let re = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive, .dotMatchesLineSeparators]) else { return [] }
-        let ns = content as NSString
-        for m in re.matches(in: content, range: NSRange(location: 0, length: ns.length)) {
-            let whole = ns.substring(with: m.range(at: 0))
-            guard let idRe = try? NSRegularExpression(pattern: #"itemid=["']([^"']*)["']"#, options: .caseInsensitive),
-                  let idM = idRe.firstMatch(in: whole, range: NSRange(location: 0, length: (whole as NSString).length))
-            else { continue }
-            let id = (whole as NSString).substring(with: idM.range(at: 1))
-            let inner = ns.substring(with: m.range(at: 1))
-            out.append(Mention(id: id, mri: nil, displayName: stripInline(inner)))
-        }
-        return out
+        // Spans only (at-tags have their own entry: callers mining one
+        // syntax must not see the other).
+        parseSpans(content: content).filter { $0.syntax == .span }.map(\.mention)
     }
 
     /// `<at …>Name</at>` fallback (the shape OstMac observes on the wire).
-    /// The id attribute is optional here: matching only reads mri/type/
-    /// displayName, so a missing id synthesizes a positional one rather
-    /// than dropping a real mention.
+    /// At-tags only (spans have their own entry). The id attribute is
+    /// optional here: matching only reads mri/type/displayName, so a
+    /// missing id synthesizes a positional one rather than dropping a
+    /// real mention. Positions count at-tags in match order (unchanged).
     public static func parseAtTags(_ content: String) -> [Mention] {
-        var out: [Mention] = []
-        let pattern = #"<at\b[^>]*>(.*?)</at>"#
-        guard let re = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive, .dotMatchesLineSeparators]) else { return [] }
-        let ns = content as NSString
-        let matches = re.matches(in: content, range: NSRange(location: 0, length: ns.length))
-        for (i, m) in matches.enumerated() {
-            let whole = ns.substring(with: m.range(at: 0))
-            var id: String?
-            if let idRe = try? NSRegularExpression(pattern: #"\bid=["']([^"']*)["']"#, options: .caseInsensitive),
-               let idM = idRe.firstMatch(in: whole, range: NSRange(location: 0, length: (whole as NSString).length))
-            {
-                id = (whole as NSString).substring(with: idM.range(at: 1))
-            }
-            let inner = ns.substring(with: m.range(at: 1))
-            out.append(Mention(id: id ?? "at-\(i)", mri: nil, displayName: stripInline(inner)))
-        }
-        return out
+        parseSpans(content: content).filter { $0.syntax == .atTag }.map(\.mention)
     }
 
     // MARK: Classify
@@ -137,6 +239,44 @@ public enum Mentions {
             if matchByName, !wantName.isEmpty, bareName(m.displayName).lowercased() == wantName {
                 return true
             }
+            let tokens = matchByName ? nameTokens(m.displayName) : []
+            eligibleRuns.append(tokens.isEmpty ? nil : tokens)
+        }
+        if matchByName {
+            let wantTokens = nameTokens(ownerDisplayName)
+            if !wantTokens.isEmpty, joinedRunMatches(eligibleRuns, wantTokens: wantTokens) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Span-ranged owner gate: same matching as above, but split-name
+    /// runs join only ADJACENT spans (no prose between them). Unrelated
+    /// mentions in different parts of one message never join into one
+    /// owner's name, however the token counts line up. Every live,
+    /// history, notification and catch-up gate shares this entry.
+    /// Internal: callers pass spans from `parseSpans` (same module).
+    static func mentionsOwner(
+        spans: [ParsedMention], ownerMRI: String?,
+        ownerDisplayName: String, matchByName: Bool = true
+    ) -> Bool {
+        let wantName = ownerDisplayName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        var eligibleRuns: [[String]?] = []
+        eligibleRuns.reserveCapacity(spans.count)
+        for s in spans {
+            let m = s.mention
+            if let ownerMRI, !ownerMRI.isEmpty, let mri = m.mri, !mri.isEmpty {
+                if mri.caseInsensitiveCompare(ownerMRI) == .orderedSame { return true }
+                eligibleRuns.append(nil)
+                continue
+            }
+            if matchByName, !wantName.isEmpty, bareName(m.displayName).lowercased() == wantName {
+                return true
+            }
+            // A prose gap breaks the run even when both sides are
+            // otherwise name-eligible (nil = run boundary, same as MRI).
+            if !s.adjacentToPrevious { eligibleRuns.append(nil) }
             let tokens = matchByName ? nameTokens(m.displayName) : []
             eligibleRuns.append(tokens.isEmpty ? nil : tokens)
         }
@@ -198,6 +338,12 @@ public enum Mentions {
             if let t = m.mentionType?.lowercased(),
                t == "channel" || t == "everyone" || t == "team" || t == "channelmessage"
             { return true }
+            // A typed non-broadcast (e.g. a person literally named
+            // "Channel") never broadcasts by name: the name fallback
+            // applies only when the wire carried no usable type.
+            if let t = m.mentionType?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !t.isEmpty
+            { continue }
             let n = bareName(m.displayName).lowercased()
             if n == "channel" || n == "everyone" || n == "team" { return true }
         }
@@ -314,11 +460,15 @@ extension ChatMessage {
 
     /// True when this bubble mentions `ownName` (display-name backup;
     /// MRI-carrying properties are unavailable on the live path).
+    /// Split-name joins need adjacent spans (same gate as live accrual).
     /// Blank own names never match.
     public func mentionsOwner(ownName: String?) -> Bool {
         guard let own = ownName?.trimmingCharacters(in: .whitespacesAndNewlines),
               !own.isEmpty
         else { return false }
-        return Mentions.mentionsOwner(mentions, ownerMRI: nil, ownerDisplayName: own)
+        guard let raw, !raw.isEmpty else { return false }
+        return Mentions.mentionsOwner(
+            spans: Mentions.parseSpans(content: raw),
+            ownerMRI: nil, ownerDisplayName: own)
     }
 }

@@ -82,12 +82,17 @@ public final class MentionStore: ObservableObject {
         if visibleChatIDs.contains(message.chatID) { return false }
         if let open = openChatID, open == message.chatID { return false }
         if isOwnMessage(message, ownerMRI: ownerMRI, ownName: own) { return false }
+        // One parse, one gate: split-name joins need adjacent spans, so
+        // unrelated mentions in different parts never join (same gate as
+        // history, notifications and catch-up).
+        let spans = Mentions.parseSpans(content: message.raw ?? "")
         if Mentions.mentionsOwner(
-            message.mentions, ownerMRI: ownerMRI, ownerDisplayName: own) { return true }
+            spans: spans, ownerMRI: ownerMRI, ownerDisplayName: own) { return true }
         // @everyone in a chat is a mention too (Teams files it in the
         // activity feed as mentionInChat/everyone, which seeds this
         // store); channel/team blasts stay out.
-        return isChat(message.chatID) && Mentions.mentionsChannelOrEveryone(message.mentions)
+        return isChat(message.chatID)
+            && Mentions.mentionsChannelOrEveryone(spans.map(\.mention))
     }
 
     /// Flag one live event's chat when it mentions the owner. Own
@@ -113,13 +118,31 @@ public final class MentionStore: ObservableObject {
     /// mines an owner mention. Blank ids and blank owners are no-ops
     /// (no dock write). Own messages never accrue (review-misc6: the
     /// live path excluded them, the history path did not — self-mentions
-    /// notify nobody), matching the live parity rule below.
+    /// notify nobody), matching the live parity rule below. A confirmed
+    /// history mention promotes a seed-owned flag to live (ingest()
+    /// parity: a later seed that no longer lists the chat never clears
+    /// it). A chat opened after its newest mentioning message holds
+    /// nothing unseen (read-watermark check).
     public func noteThread(chatID: String, messages: [ChatMessage], ownName: String?) {
         guard !chatID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        guard messages.contains(where: {
-            !Self.isOwnHistoryMessage($0, ownName: ownName)
-                && $0.mentionsOwner(ownName: ownName)
-        }) else { return }
+        var latest: Date? = nil
+        var found = false
+        for m in messages {
+            guard !Self.isOwnHistoryMessage(m, ownName: ownName),
+                  m.mentionsOwner(ownName: ownName)
+            else { continue }
+            found = true
+            if let d = TeamsTime.parseISO(m.timestamp),
+               latest == nil || d > latest!
+            {
+                latest = d
+            }
+        }
+        guard found else { return }
+        // Unparseable stamps fail open (flag): only a verified newer
+        // read suppresses the flag, never a missing clock.
+        if let opened = readAt[chatID], opened >= (latest ?? Date()) { return }
+        seededIDs.remove(chatID)
         if mentionedIDs.insert(chatID).inserted {
             syncDock()
         }
@@ -206,9 +229,11 @@ public final class MentionStore: ObservableObject {
     }
 
     /// Chat (not channel) thread id: channel @team/@channel blasts
-    /// never flag.
+    /// never flag. One channel policy (ConversationStore parity): live
+    /// `19:…@thread.tacv2`/legacy `@thread.skype` plus demo `demo-chan-…`
+    /// channels all count as channels, so an @everyone there never flags.
     nonisolated static func isChat(_ id: String) -> Bool {
-        !id.hasSuffix("@thread.tacv2") && !id.hasSuffix("@thread.skype")
+        !ConversationStore.isChannelConversation(id)
     }
 
     private func syncDock() {

@@ -337,7 +337,7 @@ public enum ChatFilter {
             matchByName: eff.matchByDisplayName
         ) { return false }
         guard MentionAlert.isElevated(
-            mentions: message.mentions, ownerMRI: ownerMRI,
+            message: message, ownerMRI: ownerMRI,
             ownerDisplayName: eff.ownerDisplayName,
             matchByName: eff.matchByDisplayName)
         else { return false }

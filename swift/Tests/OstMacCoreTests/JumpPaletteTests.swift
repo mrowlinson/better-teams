@@ -56,6 +56,22 @@ final class JumpPaletteTests: XCTestCase {
         XCTAssertEqual(ranked.first?.id, "demo-team-eng")
     }
 
+    // msg-p5d: a target keeps its BEST candidate score, not its
+    // first matching one. T2's direct title ("xab") is weaker than
+    // T1's ("aaaaab"), but T2's qualified form ("ab xab") beats
+    // both — the old first-match rule ranked T1 first.
+    func testBestCandidateOutranksFirstMatch() {
+        let t1 = JumpTarget(
+            id: "t1", openID: "t1", openName: "T1", title: "aaaaab",
+            subtitle: "q", kind: .chat)
+        let t2 = JumpTarget(
+            id: "t2", openID: "t2", openName: "T2", title: "xab",
+            subtitle: "ab", kind: .chat)
+        XCTAssertEqual(
+            FuzzyMatch.ranked([t1, t2], query: "ab").map(\.id),
+            ["t2", "t1"])
+    }
+
     // MARK: - JumpTargets.build
 
     func testBuildCounts() {

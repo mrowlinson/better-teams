@@ -130,18 +130,20 @@ public struct MessageSearchQuery: Equatable, Sendable {
     static func tokenize(_ raw: String) -> [String] {
         var out: [String] = []
         var cur = ""
-        var quoted: Character?
+        var quoted = false
         var has = false
         for ch in raw {
-            if let q = quoted {
-                if ch == q {
-                    quoted = nil
+            if quoted {
+                // Any quote mark closes (smart “…” pairs with ”;
+                // same-char pairing used to strand the closer).
+                if ch == "\"" || ch == "”" || ch == "“" {
+                    quoted = false
                 } else {
                     cur.append(ch)
                 }
                 has = true
             } else if ch == "\"" || ch == "”" || ch == "“" {
-                quoted = ch
+                quoted = true
                 has = true
             } else if ch.isWhitespace {
                 if has {

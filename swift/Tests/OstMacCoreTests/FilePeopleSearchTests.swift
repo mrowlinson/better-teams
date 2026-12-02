@@ -1,6 +1,7 @@
 // FilePeopleSearchTests.swift — om-jb-filesearch lane: file + people search.
 // Store follows the om-ja-search pattern (generation guard, blank clears,
 // per-section errors); rows reuse SharedFile + TeamMember shapes.
+import Foundation
 import XCTest
 
 @testable import OstMacCore
@@ -96,6 +97,36 @@ final class FilePeopleSearchTests: XCTestCase {
         XCTAssertEqual(store.fileError, "drive down")
         XCTAssertTrue(store.files.isEmpty)
         XCTAssertEqual(store.people.map(\.id), ["u1"])
+        XCTAssertNil(store.peopleError)
+    }
+
+    // msg-p5d: the two sections run concurrently — people rows
+    // publish while the files window is still blocked (the old
+    // sequential hop held people hostage behind files).
+    func testPeoplePublishWhileFilesBlocked() async {
+        let releaseFiles = LockedBox(false)
+        let store = FilePeopleSearchStore(
+            fileSearcher: { _, _ in
+                // Synchronous spin (the searcher contract is blocking):
+                // people must still publish while this window is stuck.
+                while !releaseFiles.value {
+                    Thread.sleep(forTimeInterval: 0.01)
+                }
+                return FileSearchResponse(ok: true, query: "x", files: [])
+            },
+            peopleSearcher: { q, _ in
+                PeopleSearchResponse(
+                    ok: true, query: q,
+                    people: [TeamMember(id: "u1", displayName: "Ava")])
+            })
+        let flight = Task { await store.search(query: "x") }
+        let peopleLanded = await TestWait.until(ceiling: 10) {
+            store.people.count == 1
+        }
+        XCTAssertTrue(peopleLanded, "people publish independently of the blocked files window")
+        releaseFiles.mutate { $0 = true }
+        await flight.value
+        XCTAssertFalse(store.isSearching)
         XCTAssertNil(store.peopleError)
     }
 

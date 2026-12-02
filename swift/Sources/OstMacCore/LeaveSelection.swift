@@ -14,7 +14,8 @@ public enum LeaveSelection {
     ///   else the previous row, else nil (it was the only row).
     /// - Removed id absent from `chats` with the selection on it (a
     ///   direct-opened thread): the first row, else nil.
-    /// Never returns `removedID`.
+    /// Never returns `removedID` — duplicate adjacent rows carrying the
+    /// removed id are skipped in both directions, not returned.
     public static func fallback(
         removedID: String, chats: [ChatItem], selectedID: String?
     ) -> String? {
@@ -22,9 +23,16 @@ public enum LeaveSelection {
         guard let i = chats.firstIndex(where: { $0.id == removedID }) else {
             return chats.first?.id
         }
-        let next = chats.index(after: i)
-        if next < chats.endIndex { return chats[next].id }
-        if i > chats.startIndex { return chats[chats.index(before: i)].id }
+        var j = chats.index(after: i)
+        while j < chats.endIndex {
+            if chats[j].id != removedID { return chats[j].id }
+            j = chats.index(after: j)
+        }
+        var k = i
+        while k > chats.startIndex {
+            k = chats.index(before: k)
+            if chats[k].id != removedID { return chats[k].id }
+        }
         return nil
     }
 }

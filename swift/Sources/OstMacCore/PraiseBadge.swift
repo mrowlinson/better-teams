@@ -56,14 +56,16 @@ public enum PraiseBadge: String, Sendable, Equatable, CaseIterable, Codable {
         }
     }
 
-    /// Token lookup (mining, send path). Matches the raw token and,
-    /// case-insensitively, the display name (badge altText spells it
-    /// "Kind Heart").
+    /// Token lookup (mining, send path). Matches the raw token —
+    /// case-insensitively, like the display name (badge altText spells
+    /// it "Kind Heart"; a folded wire token such as "kindheart" or
+    /// "KINDHEART" is the same badge, not unknown).
     public init?(wireToken: String) {
         let t = wireToken.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty else { return nil }
         if let exact = Self(rawValue: t) { self = exact; return }
         let folded = t.lowercased()
+        for b in Self.allCases where b.rawValue.lowercased() == folded { self = b; return }
         for b in Self.allCases where b.displayName.lowercased() == folded { self = b; return }
         return nil
     }

@@ -35,22 +35,31 @@ public enum PraiseCard {
 
     /// The Praise post in `raw` (attachment envelope, bare card, or a
     /// message envelope), or nil when no Praise marker is present.
-    /// Fields are best-effort: badge from the badge Image altText (then
-    /// card texts), sender from the marker line, recipient the line
-    /// after the marker, note the remaining text.
+    /// One JSON parse; every Adaptive Card attachment is a candidate
+    /// and the marker line picks the card (a first attachment is never
+    /// mined when the marker belongs to another one). Fields are
+    /// best-effort: badge from structured tokens only (badge Image
+    /// altText, then whole-text wire tokens), sender from the marker
+    /// line, recipient the line after the marker, note the rest.
     public static func mine(fromRaw raw: String?) -> PraisePost? {
         guard let raw, !raw.isEmpty else { return nil }
         guard raw.localizedCaseInsensitiveContains(sentMarker) else { return nil }
-        let texts = cardTexts(fromRaw: raw)
-        guard let markerIndex = texts.firstIndex(where: { $0.localizedCaseInsensitiveContains(sentMarker) }) else {
-            return nil
+        guard let data = raw.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return nil }
+        for card in candidateCards(from: json) {
+            let texts = cardStrings(card)
+            guard let markerIndex = texts.firstIndex(where: { $0.localizedCaseInsensitiveContains(sentMarker) }) else {
+                continue
+            }
+            let marker = texts[markerIndex]
+            let sender = senderName(fromMarker: marker)
+            let recipient = markerIndex + 1 < texts.count ? texts[markerIndex + 1] : ""
+            let note = markerIndex + 2 < texts.count ? texts[(markerIndex + 2)...].joined(separator: "\n") : ""
+            return PraisePost(badge: structuredBadge(texts: texts, card: card), sender: sender,
+                              recipient: recipient, note: note)
         }
-        let marker = texts[markerIndex]
-        let sender = senderName(fromMarker: marker)
-        let recipient = markerIndex + 1 < texts.count ? texts[markerIndex + 1] : ""
-        let note = markerIndex + 2 < texts.count ? texts[(markerIndex + 2)...].joined(separator: "\n") : ""
-        return PraisePost(badge: badge(in: texts, raw: raw), sender: sender,
-                          recipient: recipient, note: note)
+        return nil
     }
 
     /// Ordered TextBlock strings of the praise card (depth-first, one
@@ -58,33 +67,51 @@ public enum PraiseCard {
     static func cardTexts(fromRaw raw: String) -> [String] {
         guard let data = raw.data(using: .utf8),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let card = praiseCardObject(from: json)
+              let card = candidateCards(from: json).first
         else { return [] }
+        return cardStrings(card)
+    }
+
+    /// Every Adaptive Card object inside an envelope, in wire order:
+    /// a bare card, each adaptive attachment (object or string content),
+    /// or a message envelope whose attachments may be an array or the
+    /// single-attachment dictionary the outgoing envelope writes. The
+    /// miner evaluates each candidate instead of trusting the first.
+    static func candidateCards(from json: [String: Any]) -> [[String: Any]] {
+        if let type_ = json["type"] as? String, type_.caseInsensitiveCompare("AdaptiveCard") == .orderedSame {
+            return [json]
+        }
+        if let atts = json["attachments"] as? [[String: Any]] {
+            return atts.compactMap { adaptiveContent(of: $0) }
+        }
+        if let single = json["attachments"] as? [String: Any],
+           let content = adaptiveContent(of: single)
+        {
+            return [content]
+        }
+        return []
+    }
+
+    /// The card object of one adaptive attachment (object content, or
+    /// string content parsed as JSON); nil for other content types.
+    static func adaptiveContent(of attachment: [String: Any]) -> [String: Any]? {
+        let ct = (attachment["contentType"] as? String) ?? ""
+        guard ct.caseInsensitiveCompare(adaptiveContentType) == .orderedSame else { return nil }
+        if let content = attachment["content"] as? [String: Any] { return content }
+        if let s = attachment["content"] as? String,
+           let d = s.data(using: .utf8),
+           let content = try? JSONSerialization.jsonObject(with: d) as? [String: Any]
+        {
+            return content
+        }
+        return nil
+    }
+
+    /// Ordered, trimmed, nonempty TextBlock strings of one card.
+    static func cardStrings(_ card: [String: Any]) -> [String] {
         var out: [String] = []
         collectTexts(card["body"], into: &out)
         return out.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-    }
-
-    /// The card object inside an envelope (attachments array, bare
-    /// card, or message envelope).
-    static func praiseCardObject(from json: [String: Any]) -> [String: Any]? {
-        if let type_ = json["type"] as? String, type_.caseInsensitiveCompare("AdaptiveCard") == .orderedSame {
-            return json
-        }
-        if let atts = json["attachments"] as? [[String: Any]] {
-            for a in atts {
-                let ct = (a["contentType"] as? String) ?? ""
-                guard ct.caseInsensitiveCompare(adaptiveContentType) == .orderedSame else { continue }
-                if let content = a["content"] as? [String: Any] { return content }
-                if let s = a["content"] as? String,
-                   let d = s.data(using: .utf8),
-                   let content = try? JSONSerialization.jsonObject(with: d) as? [String: Any]
-                {
-                    return content
-                }
-            }
-        }
-        return nil
     }
 
     /// Depth-first TextBlock collection: ColumnSet columns and
@@ -115,24 +142,19 @@ public enum PraiseCard {
         return String(marker[..<r.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// Badge: badge Image altText first (the real layout), then any
-    /// card text naming a badge.
-    static func badge(in texts: [String], raw: String) -> PraiseBadge? {
-        if let data = raw.data(using: .utf8),
-           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let card = praiseCardObject(from: json)
-        {
-            var alts: [String] = []
-            collectAltTexts(card["body"], into: &alts)
-            for alt in alts {
-                if let b = PraiseBadge(wireToken: alt) { return b }
-            }
+    /// Badge from structured tokens only: the badge Image altText
+    /// first (the real layout), then whole-text wire tokens (the text
+    /// badge the ship shape posts as its own TextBlock). Prose that
+    /// merely names a badge ("You are awesome today") never grants
+    /// one — substring inference is gone.
+    static func structuredBadge(texts: [String], card: [String: Any]) -> PraiseBadge? {
+        var alts: [String] = []
+        collectAltTexts(card["body"], into: &alts)
+        for alt in alts {
+            if let b = PraiseBadge(wireToken: alt) { return b }
         }
         for text in texts {
             if let b = PraiseBadge(wireToken: text) { return b }
-            for badge in PraiseBadge.allCases where text.localizedCaseInsensitiveContains(badge.displayName) {
-                return badge
-            }
         }
         return nil
     }

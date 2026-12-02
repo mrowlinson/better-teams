@@ -125,14 +125,17 @@ public final class MessageSearchStore: ObservableObject {
         lastServerTotal = nil
         let parsed = MessageSearchQuery.parse(q)
         // `/saved` serves the saved-messages list, not search hits: no
-        // local pass, no server window. Free text filters sender/preview.
+        // local pass, no server window. Free text filters
+        // sender/preview; `from:`/`in:`/`date:`/`/unread` narrow saved
+        // rows with the same predicates as every other surface.
         if parsed.slash == .saved {
             let all = savedHits?() ?? []
             let needle = MessageSearchQuery.fold(parsed.text)
-            let rows = needle.isEmpty ? all : all.filter {
-                MessageSearchQuery.fold(
+            let rows = all.filter {
+                (needle.isEmpty || MessageSearchQuery.fold(
                     "\($0.sender) \($0.preview) \($0.subject ?? "")"
-                ).contains(needle)
+                ).contains(needle))
+                    && parsed.matches($0, chatName: chatName, isUnread: isUnread)
             }
             hits = rows
             total = rows.count

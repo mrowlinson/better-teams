@@ -182,15 +182,17 @@ public enum MessageActions {
         return "\(stem).txt"
     }
 
-    /// Filename-safe: runs of anything outside [A-Za-z0-9._-] become one
-    /// `-`, leading/trailing dots + dashes trimmed, stem capped at 60
-    /// chars (extension added by the caller).
+    /// Filename-safe: runs of anything outside ASCII [A-Za-z0-9._-]
+    /// become one `-` (Unicode letters are not filename-safe across
+    /// filesystems, despite what the character count suggests),
+    /// leading/trailing dots + dashes trimmed, stem capped at 60 UTF-8
+    /// bytes on a scalar boundary (extension added by the caller).
     public static func sanitizedFilename(_ raw: String) -> String {
         var out = ""
         out.reserveCapacity(raw.count)
         var dash = false
         for ch in raw {
-            let ok = ch.isLetter || ch.isNumber || ch == "." || ch == "_" || ch == "-"
+            let ok = ch.isASCII && (ch.isLetter || ch.isNumber || ch == "." || ch == "_" || ch == "-")
             if ok {
                 out.append(ch)
                 dash = false
@@ -201,7 +203,8 @@ public enum MessageActions {
         }
         while out.hasPrefix(".") || out.hasPrefix("-") { out.removeFirst() }
         while out.hasSuffix(".") || out.hasSuffix("-") { out.removeLast() }
-        if out.count > 60 { out = String(out.prefix(60)) }
+        // Byte cap (ASCII-only output, so bytes == scalars == chars).
+        while out.utf8.count > 60, !out.isEmpty { out.removeLast() }
         while out.hasSuffix(".") || out.hasSuffix("-") { out.removeLast() }
         return out
     }

@@ -100,6 +100,32 @@ final class LeaveBlockTests: XCTestCase {
             LeaveSelection.fallback(removedID: "a", chats: chats, selectedID: "a"))
     }
 
+    // msg-p5d: duplicate rows carrying the removed id are never
+    // returned (the next/previous DIFFERENT row wins, else nil).
+    func testFallbackSkipsDuplicateRemovedIDs() {
+        let dupNext = [
+            ChatItem(chatId: "a", name: "A", is_group: true),
+            ChatItem(chatId: "b", name: "B", is_group: true),
+            ChatItem(chatId: "b", name: "B copy", is_group: true),
+            ChatItem(chatId: "c", name: "C", is_group: true),
+        ]
+        XCTAssertEqual(
+            LeaveSelection.fallback(removedID: "b", chats: dupNext, selectedID: "b"), "c")
+        let dupTail = [
+            ChatItem(chatId: "a", name: "A", is_group: true),
+            ChatItem(chatId: "b", name: "B", is_group: true),
+            ChatItem(chatId: "b", name: "B copy", is_group: true),
+        ]
+        XCTAssertEqual(
+            LeaveSelection.fallback(removedID: "b", chats: dupTail, selectedID: "b"), "a")
+        let allDup = [
+            ChatItem(chatId: "b", name: "B", is_group: true),
+            ChatItem(chatId: "b", name: "B copy", is_group: true),
+        ]
+        XCTAssertNil(
+            LeaveSelection.fallback(removedID: "b", chats: allDup, selectedID: "b"))
+    }
+
     func testFallbackAbsentRemovedFallsToFirst() {
         let chats = [
             ChatItem(chatId: "a", name: "A", is_group: true),

@@ -84,6 +84,69 @@ final class PraiseTests: XCTestCase {
         XCTAssertEqual(PraiseCard.mine(fromRaw: raw)?.badge, .kindHeart)
     }
 
+    // msg-p5d: every adaptive attachment is a mining candidate —
+    // the marker picks the card, never attachment order.
+    func testMineUsesMarkerAttachmentNotFirst() throws {
+        func card(_ texts: [String]) -> [String: Any] {
+            [
+                "type": "AdaptiveCard", "version": "1.0",
+                "body": texts.map { ["type": "TextBlock", "text": $0] },
+            ]
+        }
+        let rawAttachments: [[String: Any]] = [
+            [
+                "contentType": PraiseCard.adaptiveContentType,
+                "content": card(["A plain project update"]),
+            ],
+            [
+                "contentType": PraiseCard.adaptiveContentType,
+                "content": card(["Sam sent praise to", "Jane", "Nice work"]),
+            ],
+        ]
+        let data = try JSONSerialization.data(
+            withJSONObject: ["attachments": rawAttachments])
+        let post = PraiseCard.mine(
+            fromRaw: String(data: data, encoding: .utf8))
+        XCTAssertEqual(post?.sender, "Sam")
+        XCTAssertEqual(post?.recipient, "Jane")
+        XCTAssertEqual(post?.note, "Nice work")
+    }
+
+    // msg-p5d: prose that merely names a badge never grants one —
+    // only structured tokens (altText, whole-text wire tokens) do.
+    func testMineIgnoresProseBadgeMention() {
+        let raw = """
+        {"attachments":[{"contentType":"application/vnd.microsoft.card.adaptive","content":{"type":"AdaptiveCard","version":"1.0","body":[{"type":"TextBlock","text":"Sam sent praise to"},{"type":"TextBlock","text":"Jane"},{"type":"TextBlock","text":"You are awesome today"}]}}]}
+        """
+        let post = PraiseCard.mine(fromRaw: raw)
+        XCTAssertEqual(post?.recipient, "Jane")
+        XCTAssertNil(post?.badge)
+    }
+
+    // msg-p5d: wire tokens fold like display names ("Kind Heart"
+    // already matched; "kindheart" and "KINDHEART" are the same badge).
+    func testWireTokenFoldsCase() {
+        XCTAssertEqual(PraiseBadge(wireToken: "kindheart"), .kindHeart)
+        XCTAssertEqual(PraiseBadge(wireToken: "KINDHEART"), .kindHeart)
+        XCTAssertEqual(PraiseBadge(wireToken: "THANKYOU"), .thankYou)
+        XCTAssertNil(PraiseBadge(wireToken: "Nope"))
+        XCTAssertNil(PraiseBadge(wireToken: ""))
+    }
+
+    // msg-p5d: the miner reads the single-attachment dictionary the
+    // outgoing envelope writes (not just attachment arrays).
+    func testMineReadsSingleDictionaryEnvelope() throws {
+        let env = PraiseCard.envelope(
+            badge: .awesome, recipient: "Jane", note: "Nice work",
+            sender: "Sam", attachmentID: "11111111-2222-3333-4444-555555555555")
+        let data = try JSONSerialization.data(withJSONObject: env)
+        let post = PraiseCard.mine(
+            fromRaw: String(data: data, encoding: .utf8))
+        XCTAssertEqual(post?.sender, "Sam")
+        XCTAssertEqual(post?.recipient, "Jane")
+        XCTAssertEqual(post?.badge, .awesome)
+    }
+
     // MARK: - outgoing shape
 
     func testOutgoingEnvelopeShape() {

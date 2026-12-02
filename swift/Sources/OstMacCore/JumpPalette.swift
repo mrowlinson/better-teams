@@ -97,42 +97,60 @@ public enum FuzzyMatch {
         let q = Array(query)
         guard !q.isEmpty else { return 0 }
         let t = Array(target)
+        return scoreFolded(
+            qOrig: q, qFold: q.map { $0.lowercased() },
+            tOrig: t, tFold: t.map { $0.lowercased() })
+    }
+
+    /// Folded-array scorer: the caller precomputes the four arrays once
+    /// per (query, candidate) pair instead of rebuilding strings and
+    /// re-lowercasing per character per candidate. Folds are [String]
+    /// (Character init from a folded string could trap on exotic
+    /// mappings; String equality cannot).
+    static func scoreFolded(
+        qOrig: [Character], qFold: [String],
+        tOrig: [Character], tFold: [String]
+    ) -> Int? {
         var qi = 0
         var total = 0
         var prevMatch = -2
         var ti = 0
-        while ti < t.count, qi < q.count {
-            let qc = q[qi]
+        while ti < tOrig.count, qi < qOrig.count {
+            let qc = qFold[qi]
             // Scan forward for the next query char (case-insensitive).
             var found: Int?
             var j = ti
-            while j < t.count {
-                if t[j].lowercased() == qc.lowercased() { found = j; break }
+            while j < tFold.count {
+                if tFold[j] == qc { found = j; break }
                 j += 1
             }
             guard let m = found else { return nil }
             total -= (m - ti) // skipped chars
             total += 10
-            if m == 0 || t[m - 1] == " " || t[m - 1] == "-" || t[m - 1] == "_" || t[m - 1] == ">" || t[m - 1] == "#" {
+            if m == 0 || tOrig[m - 1] == " " || tOrig[m - 1] == "-" || tOrig[m - 1] == "_" || tOrig[m - 1] == ">" || tOrig[m - 1] == "#" {
                 total += 8 // word-boundary start
             }
-            if String(t[m]) == String(qc) { total += 4 } // exact case
+            if tOrig[m] == qOrig[qi] { total += 4 } // exact case
             if m == prevMatch + 1 { total += 2 } // adjacency
             prevMatch = m
             ti = m + 1
             qi += 1
         }
-        return qi == q.count ? total : nil
+        return qi == qOrig.count ? total : nil
     }
 
     /// Targets matching `query`, best first (ties keep input order).
     /// Empty query returns all targets in order. Matches against the
-    /// title, then both team-qualified orders, so "eng ship" finds
-    /// Engineering > #Shipping either way round. Qualified hits rank
-    /// below direct title hits.
+    /// title and both team-qualified orders, so "eng ship" finds
+    /// Engineering > #Shipping either way round; the target keeps its
+    /// BEST candidate score (a direct title hit still outranks a
+    /// qualified one via the penalty). Qualified hits rank below
+    /// direct title hits.
     public static func ranked(_ targets: [JumpTarget], query: String) -> [JumpTarget] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return targets }
+        let qOrig = Array(q)
+        let qFold = qOrig.map { $0.lowercased() }
         var scored: [(Int, Int, JumpTarget)] = []
         for (i, t) in targets.enumerated() {
             let candidates = [
@@ -140,12 +158,18 @@ public enum FuzzyMatch {
                 ("\(t.subtitle) \(t.title)", -5),
                 ("\(t.title) \(t.subtitle)", -5),
             ]
+            var best: Int?
             for (cand, penalty) in candidates {
-                if let s = score(query: q, target: cand) {
-                    scored.append((s + penalty, i, t))
-                    break
+                let c = Array(cand)
+                if let s = scoreFolded(
+                    qOrig: qOrig, qFold: qFold,
+                    tOrig: c, tFold: c.map { $0.lowercased() }
+                ) {
+                    let v = s + penalty
+                    if best == nil || v > best! { best = v }
                 }
             }
+            if let b = best { scored.append((b, i, t)) }
         }
         return scored.sorted { $0.0 == $1.0 ? $0.1 < $1.1 : $0.0 > $1.0 }.map(\.2)
     }
