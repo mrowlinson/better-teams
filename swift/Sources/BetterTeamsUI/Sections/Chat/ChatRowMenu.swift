@@ -149,10 +149,10 @@ enum ChatRowActions {
                    action: "Delete", perform: { Task { await chats.delete(chatID: id) } })
     }
 
-    /// Teams chat link (the /l/chat form CardActions opens).
+    /// Teams chat link (the /l/chat form CardActions opens). One
+    /// segment-encoded id: `/`-admitting charsets would break the route.
     static func link(_ id: String) -> String {
-        let enc = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(CharacterSet(charactersIn: ":@"))) ?? id
-        return "https://teams.microsoft.com/l/chat/\(enc)/conversations"
+        "https://teams.microsoft.com/l/chat/\(CardActions.encodeLinkSegment(id))/conversations"
     }
 
     static func copyLink(_ id: String) {

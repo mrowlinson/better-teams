@@ -21,9 +21,16 @@ enum ContactActions {
                    userId: ref.userID, email: ref.email)
     }
 
+    /// User-id equality for owner checks: any `8:orgid:` MRI prefix
+    /// dropped, case folded (`ContactRef` already normalizes its side;
+    /// the stored own id may still be raw).
+    static func normalizedID(_ id: String) -> String {
+        (Mri.oid(from: id) ?? id).lowercased()
+    }
+
     static func isOwn(_ ref: ContactRef, _ m: WindowModel?) -> Bool {
         guard let own = m?.app?.ownUserID, let id = ref.userID else { return false }
-        return own.caseInsensitiveCompare(id) == .orderedSame
+        return normalizedID(own) == normalizedID(id)
     }
 
     private static func leaveCard(_ m: WindowModel) {
@@ -97,9 +104,15 @@ enum ContactActions {
         else { return nil }
         let diff = zone.secondsFromGMT(for: now) - viewer.secondsFromGMT(for: now)
         guard diff != 0 else { return clock(now, in: zone) + " - Same time zone as you" }
-        let hours = Double(abs(diff)) / 3600
-        let amount = hours == hours.rounded() ? String(Int(hours)) : String(format: "%.1f", hours)
-        return clock(now, in: zone) + " - \(amount) hr " + (diff > 0 ? "ahead of you" : "behind you")
+        // Whole hours + minutes (a %.1f fraction like "5.5 hr" is not
+        // a clock reading): "5 hr ahead", "5 hr 30 min behind".
+        let totalMinutes = abs(diff) / 60
+        let amount: String = switch (totalMinutes / 60, totalMinutes % 60) {
+        case let (h, 0): "\(h) hr"
+        case let (0, m): "\(m) min"
+        case let (h, m): "\(h) hr \(m) min"
+        }
+        return clock(now, in: zone) + " - \(amount) " + (diff > 0 ? "ahead of you" : "behind you")
     }
 
     /// "Free all day", "Free at 4:30 PM" (busy until then), "Out of
@@ -292,11 +305,26 @@ private struct ContactActionBar: View {
 
 /// Quick-message state, owned by the card so the hover card's hidden
 /// sizing copy (`CappedScroll`) sees the same text and result line.
+/// Bound to one recipient: navigating to another card resets it (a
+/// half-typed message or a pending send must never surface under a
+/// different person's name), and a late send completion only lands
+/// when its recipient is still showing.
 @MainActor
 final class QuickMessageDraft: ObservableObject {
     @Published var text = ""
     @Published var sending = false
     @Published var result: Bool?
+    /// Recipient the in-flight send (if any) belongs to.
+    var sendRef: ContactRef?
+
+    /// Recipient change: drop text, result, and ownership of any
+    /// pending send (its late completion is then ignored).
+    func reset() {
+        text = ""
+        sending = false
+        result = nil
+        sendRef = nil
+    }
 }
 
 /// "Send a quick message": posts to the 1:1 chat without leaving the
@@ -346,9 +374,15 @@ private struct QuickMessageField: View {
     private func send() {
         guard let app = model?.app, !draft.sending, canSend else { return }
         draft.sending = true
+        draft.sendRef = ref
         let body = draft.text
         Task { @MainActor in
             let id = await app.sendQuickMessage(body, to: ContactActions.member(ref))
+            // The card may have navigated to another recipient while
+            // the send was pending: only that send's recipient may
+            // consume its result.
+            guard draft.sendRef == ref else { return }
+            draft.sendRef = nil
             draft.sending = false
             draft.result = id != nil
             if id != nil { draft.text = "" }
@@ -665,6 +699,7 @@ struct ContactCardSheet: View {
             .onChange(of: ref) { _, next in
                 tab = .overview
                 moreContact = false
+                draft.reset()
                 store.load(next, org: true)
             }
         }

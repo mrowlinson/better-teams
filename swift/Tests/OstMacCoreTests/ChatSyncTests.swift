@@ -16,7 +16,7 @@ final class FakePropertyWriter: @unchecked Sendable {
     var puts: [(chat: String, name: String, value: Any)] { lock.lock(); defer { lock.unlock() }; return _puts }
 
     var writer: ReadSync.Writer {
-        { [self] chat, name, body in
+        { [self] chat, name, body, _ in
             if fail { throw CoreCallError.failed("read_state: \(name) HTTP 500") }
             let obj = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any]
             lock.lock(); _puts.append((chat, name, obj?[name] ?? NSNull())); lock.unlock()

@@ -164,7 +164,9 @@ final class TimelineActions {
     }
 
     func copyLink(_ m: ChatMessage) {
-        let url = CardActions.fallbackURL(chatID: chatID, messageID: m.id)
+        // msg-s10c: a message Copy Link names the message (the chat
+        // conversations route drops it).
+        let url = CardActions.messageURL(chatID: chatID, messageID: m.id)
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setString(url.absoluteString, forType: .string)
@@ -313,7 +315,12 @@ final class TimelineActions {
     func save(image media: RemoteImageModel, alt: String, choose: Bool) {
         guard let m = model else { return }
         let window = FilesSection.window(m)
-        let original = FullResImageModel(thumbURL: media.url, messageID: media.messageID)
+        // Demo stays offline: the same canned fetcher the viewer uses,
+        // never a live network load from the save path.
+        let demo = m.options.demo
+        let original = FullResImageModel(
+            thumbURL: media.url, messageID: media.messageID,
+            fetcher: demo ? { @Sendable url in try DemoMedia.data(for: url) } : nil)
         let decoded = media.image
         Task { [weak self] in
             guard let (data, type) = await ImageSave.bytes(original: original, fallback: decoded) else { return }
@@ -333,22 +340,24 @@ final class TimelineActions {
             m.graph.chats.chats.first { $0.id == id }?.name ?? FilesSection.channelName(id, app.teams.teams)
         } ?? "Chat"
         let transfers = app.transfers
-        let record: (URL) -> Void = { dest in
-            let id = transfers.begin(FileTransfer(name: dest.lastPathComponent, direction: .download, origin: origin,
-                                                  originID: chat, path: dest.path, size: UInt64(png.count)))
-            if (try? png.write(to: dest)) != nil {
-                transfers.finish(id, path: dest.path)
-            } else {
+        // Automatic destinations claim an exclusive file (O_EXCL +
+        // Finder-style " 2" suffix on collision), never
+        // existence-check-then-overwrite: two racing saves, or a file
+        // swapped in between, can't alias or clobber each other.
+        let record: (URL, String) -> Void = { dir, leaf in
+            let id = transfers.begin(FileTransfer(name: leaf, direction: .download, origin: origin,
+                                                  originID: chat, path: dir.appendingPathComponent(leaf).path,
+                                                  size: UInt64(png.count)))
+            guard let url = SaveDestinations.reserveAndWrite(dir: dir, leaf: leaf, bytes: png) else {
                 transfers.fail(id, message: "The image couldn\u{2019}t be saved.")
+                return
             }
+            transfers.finish(id, path: url.path)
         }
         let demoDir = URL(fileURLWithPath: (UnifiedFilesStore.demoSaveDestination(filename: name) as NSString)
             .deletingLastPathComponent)
-        let unique: (URL, String) -> URL = { dir, filename in
-            ImageSave.uniqueDestination(dir: dir, name: filename) { FileManager.default.fileExists(atPath: $0) }
-        }
         guard choose else {
-            return record(unique(demo ? demoDir : TeamsFrameDownloads.defaultDirectory(), name))
+            return record(demo ? demoDir : TeamsFrameDownloads.defaultDirectory(), name)
         }
         guard let window else { return }
         let panel = NSSavePanel()
@@ -357,7 +366,22 @@ final class TimelineActions {
         panel.directoryURL = TeamsFrameDownloads.defaultDirectory()
         panel.beginSheetModal(for: window) { r in
             guard r == .OK, let url = panel.url else { return }
-            record(demo ? unique(demoDir, url.lastPathComponent) : url)
+            // An explicit user-picked path carries the user's own
+            // overwrite consent (the panel confirms replacement), so it
+            // writes that exact path; the demo still redirects into its
+            // tmp dir with an exclusive claim.
+            if demo {
+                record(demoDir, url.lastPathComponent)
+            } else {
+                let id = transfers.begin(FileTransfer(name: url.lastPathComponent, direction: .download,
+                                                      origin: origin, originID: chat, path: url.path,
+                                                      size: UInt64(png.count)))
+                if (try? png.write(to: url)) != nil {
+                    transfers.finish(id, path: url.path)
+                } else {
+                    transfers.fail(id, message: "The image couldn\u{2019}t be saved.")
+                }
+            }
         }
     }
 }

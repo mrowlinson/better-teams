@@ -307,6 +307,9 @@ final class ShellToolbarController: NSObject, NSToolbarDelegate, NSSearchFieldDe
     /// ↑/↓ move through the results without leaving the field (§5.5).
     func control(_ control: NSControl, textView: NSTextView, doCommandBy sel: Selector) -> Bool {
         guard control === searchItem?.searchField, let m = owner?.model else { return false }
+        // IME composition (marked text): arrows/Return belong to the
+        // input method, never to find-stepping or result navigation.
+        guard !textView.hasMarkedText() else { return false }
         if m.frameHost.findKey != nil {
             // Return / ⇧Return step through matches; Esc leaves Find in Page.
             switch sel {

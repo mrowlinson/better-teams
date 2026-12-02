@@ -21,7 +21,7 @@ private final class RecordingReadWriter: @unchecked Sendable {
     private var _names: [String] = []
     var names: [String] { lock.withLock { _names } }
     var writer: ReadSync.Writer {
-        { [self] _, name, _ in lock.withLock { _names.append(name) } }
+        { [self] _, name, _, _ in lock.withLock { _names.append(name) } }
     }
 }
 

@@ -116,6 +116,9 @@ public final class AccountWindowGraph: ObservableObject {
     /// chat is a no-op.
     public func open(chatID id: String, chatName: String?) {
         guard id != openChatID else { return }
+        // msg-s10c: same blocked-chat check as the main open path
+        // (AppState.open): a blocked thread never opens here either.
+        guard !chats.blocked.isBlocked(chatID: id) else { return }
         openChatID = id
         unread.markRead(chatID: id)
         conv.open(chatID: id, chatName: chatName)

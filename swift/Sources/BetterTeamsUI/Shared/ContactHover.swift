@@ -180,11 +180,18 @@ struct ContactHoverModifier: ViewModifier {
                 .background { PopoverAnchorReader(box: anchorBox) }
                 .onHover { inside in hover.pointer(inside, anchor: anchor) }
                 .onAppear { if claimsEvidencePin { hover.claimPin(anchor: anchor, name: ref.name) } }
+                // The evidence pin can land after this anchor appears
+                // (`settle` names it once the row is on screen): retry
+                // the claim whenever it changes, not just on appear.
+                .onChange(of: hover.pinnedName) { _, _ in
+                    if claimsEvidencePin { hover.claimPin(anchor: anchor, name: ref.name) }
+                }
                 .popover(isPresented: Binding(
                     get: { hover.isShown(anchor) },
                     set: { if !$0, hover.isShown(anchor) { hover.dismiss() } }
                 ), arrowEdge: arrowEdge) {
                     ContactHoverCard(ref: ref, hover: hover)
+                        .id(ref)
                         .background { PopoverWindowClamp(anchor: anchorBox) }
                         .environment(\.windowModel, model)
                         .onHover { hover.card($0) }
@@ -200,7 +207,7 @@ enum ContactHoverRules {
     /// Bots, feeds and placeholder senders get no card.
     static func isPerson(_ name: String) -> Bool {
         let n = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard n.count > 1, n != "?", n.first?.isLetter == true else { return false }
+        guard !n.isEmpty, n != "?", n.first?.isLetter == true else { return false }
         let lower = n.lowercased()
         return !(lower.hasSuffix(" bot") || lower.hasSuffix(" rss") || lower == "polly" || lower == "facilitator")
     }
@@ -228,10 +235,21 @@ enum ContactLinks {
             .queryItems?.first { $0.name == "name" }?.value.flatMap { $0.isEmpty ? nil : $0 }
     }
 
+    /// Schemes that only ever run as an intentional app action: a call
+    /// or email button, a downloaded-file reveal, and the Settings
+    /// buttons all call `TeamsLinkRouter` directly. Message or service
+    /// content has no legitimate use for them (a remote author could
+    /// plant a local-file or Settings link in chat), so the content
+    /// path stops them before they reach the system.
+    static let contentBlockedSchemes: Set<String> = ["file", "x-apple.systempreferences"]
+
     static func open(_ url: URL, _ m: WindowModel?) -> OpenURLAction.Result {
         guard url.scheme == scheme else {
-            // Every other link: Microsoft links on their native screen
-            // (or refused), the rest to the system (TeamsLinkRouter).
+            // Untrusted content: local-file and Settings links stop
+            // here. Every other link: Microsoft links on their native
+            // screen (or refused), the rest to the system
+            // (TeamsLinkRouter).
+            if let scheme = url.scheme?.lowercased(), contentBlockedSchemes.contains(scheme) { return .handled }
             TeamsLinkRouter.open(url, window: m)
             return .handled
         }

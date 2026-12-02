@@ -49,12 +49,15 @@ public final class ChannelTabsStore: ObservableObject {
         self.removeFetcher = remove
     }
 
-    /// Channel ids are `19:...@thread.tacv2` (ost files.rs parity).
-    /// Plain chat ids never open the tabs row. Nonisolated: pure
-    /// string test, callable from any context (views, stores, tests).
+    /// Channel ids are `19:...@thread.tacv2` (ost files.rs parity),
+    /// including legacy `19:...@thread.skype` (ost
+    /// `is_channel_conversation_id`). Plain chat ids never open the
+    /// tabs row. Nonisolated: pure string test, callable from any
+    /// context (views, stores, tests).
     public nonisolated static func isChannelID(_ id: String) -> Bool {
-        let t = id.trimmingCharacters(in: .whitespaces)
-        return t.hasPrefix("19:") && t.hasSuffix("@thread.tacv2")
+        let t = id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return t.hasPrefix("19:")
+            && (t.hasSuffix("@thread.tacv2") || t.hasSuffix("@thread.skype"))
     }
 
     /// Open a channel: fetch its tabs via core, replace the row.

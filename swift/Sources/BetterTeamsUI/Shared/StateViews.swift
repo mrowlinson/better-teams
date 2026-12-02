@@ -40,7 +40,7 @@ struct LoadingPane: View {
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel(Self.accessibilityLabel(label))
                 .onAppear { delay.schedule { visible = true } }
-                .onDisappear { delay.cancel() }
+                .onDisappear { delay.cancel(); visible = false }
         } else {
             spinnerBody
         }
@@ -60,8 +60,9 @@ struct LoadingPane: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(Self.accessibilityLabel(label))
+            .accessibilityValue(Self.accessibilityProgress(progress))
             .onAppear { delay.schedule { visible = true } }
-            .onDisappear { delay.cancel() }
+            .onDisappear { delay.cancel(); visible = false }
     }
 
     @ViewBuilder private var indicator: some View {
@@ -80,6 +81,13 @@ struct LoadingPane: View {
         guard let label, !label.isEmpty else { return "Loading" }
         return label.hasSuffix("\u{2026}") ? String(label.dropLast()) : label
     }
+
+    /// Determinate loads expose their percent alongside the label
+    /// ("42 percent"); indeterminate loads expose no value.
+    static func accessibilityProgress(_ progress: Double?) -> String {
+        guard let progress else { return "" }
+        return "\(Int((min(max(progress, 0), 1) * 100).rounded())) percent"
+    }
 }
 
 /// Placeholder row identity: its position in the list (R4).
@@ -87,12 +95,14 @@ private struct SkeletonRow: Identifiable { let id: Int }
 
 /// Placeholder rows (avatar + two text bars) for a list with nothing to
 /// show yet. Tinted with the quaternary label color so it follows the
-/// theme; a slow opacity pulse unless Reduce Motion is on.
+/// theme; a slow opacity pulse unless Reduce Motion is on. Evidence
+/// captures never pulse (deterministic stills).
 struct SkeletonRows: View {
     var count = 9
     private static let titleWidths: [CGFloat] = [210, 160, 240, 180, 140, 225, 170]
     private static let detailWidths: [CGFloat] = [150, 110, 180, 90, 130, 160, 120]
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.windowModel) private var model
     @State private var dim = false
 
     var body: some View {
@@ -118,14 +128,21 @@ struct SkeletonRows: View {
         .padding(.horizontal, 14)
         .padding(.top, 14)
         .opacity(dim ? 0.5 : 1)
-        .onAppear {
-            guard !reduceMotion else { return }
-            withAnimation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true)) { dim = true }
-        }
-        .onChange(of: reduceMotion) { _, now in
-            if now { dim = false }
-        }
+        .onAppear { updatePulse() }
+        .onChange(of: reduceMotion) { _, _ in updatePulse() }
         .accessibilityHidden(true)
+    }
+
+    /// The pulse runs only with motion allowed and outside evidence
+    /// captures. Turning Reduce Motion back off restarts it (the old
+    /// code parked at full opacity forever); turning it on — or
+    /// capturing — parks at full.
+    private func updatePulse() {
+        guard !reduceMotion, model?.options.evidence != true else {
+            dim = false
+            return
+        }
+        withAnimation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true)) { dim = true }
     }
 }
 
@@ -149,6 +166,17 @@ struct RefreshStatus: ViewModifier {
         label.hasSuffix("\u{2026}") ? label : label + "\u{2026}"
     }
 
+    /// Failure tooltip: the typed recovery copy per category, redacted
+    /// for anything else — never the raw core string.
+    static func failureHelp(_ failure: String) -> String {
+        switch ReauthPrompt.classify(failure) {
+        case .expiredCredentials: return ReauthPrompt.message
+        case .needsConsent: return ReauthPrompt.needsConsentMessage
+        case .accessDenied: return ReauthPrompt.accessDeniedMessage
+        case .other: return "Couldn\u{2019}t refresh: \(ReauthPrompt.sanitized(failure))"
+        }
+    }
+
     func body(content: Content) -> some View {
         content
             .overlay(alignment: alignment) {
@@ -169,17 +197,24 @@ struct RefreshStatus: ViewModifier {
                         .accessibilityLabel(label)
                         .accessibilityHidden(!visible)
                     } else if let failure {
-                        Button {
-                            retry?()
-                        } label: {
+                        // No dead buttons: without a retry action the
+                        // glyph is informational only, never a control.
+                        if let retry {
+                            Button(action: retry) {
+                                Image(systemName: "exclamationmark.triangle")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.borderless)
+                            // AUTH-UX: an expired session reads as the short
+                            // prompt here too, never the raw core string.
+                            .help(Self.failureHelp(failure))
+                            .accessibilityLabel("Couldn\u{2019}t Refresh")
+                        } else {
                             Image(systemName: "exclamationmark.triangle")
                                 .foregroundStyle(.secondary)
+                                .help(Self.failureHelp(failure))
+                                .accessibilityHidden(true)
                         }
-                        .buttonStyle(.borderless)
-                        // AUTH-UX: an expired session reads as the short
-                        // prompt here too, never the raw core string.
-                        .help(ReauthPrompt.isReauth(failure) ? ReauthPrompt.message : "Couldn\u{2019}t refresh: \(failure)")
-                        .accessibilityLabel("Couldn\u{2019}t Refresh")
                     }
                 }
                 .padding(10)
@@ -222,8 +257,18 @@ struct ErrorPane: View {
                 Button(ReauthPrompt.retryTitle, action: retry)
             }
         } else {
-            EmptyPane(title, systemImage: "exclamationmark.triangle", message: message) {
-                Button("Try Again", action: retry)
+            // Consent/policy failures get their own recovery copy (a
+            // sign-in prompt would mislead: signing in again changes
+            // nothing). Anything else renders redacted, never raw —
+            // redaction is independent of the recovery choice.
+            let copy: String = switch ReauthPrompt.classify(message) {
+            case .needsConsent: ReauthPrompt.needsConsentMessage
+            case .accessDenied: ReauthPrompt.accessDeniedMessage
+            case .expiredCredentials: ReauthPrompt.message // unreachable: branched above
+            case .other: ReauthPrompt.sanitized(message)
+            }
+            EmptyPane(title, systemImage: "exclamationmark.triangle", message: copy) {
+                Button(ReauthPrompt.retryTitle, action: retry)
             }
         }
     }

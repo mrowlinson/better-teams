@@ -42,6 +42,9 @@ struct SearchField: NSViewRepresentable {
         init(text: Binding<String>) { self.text = text }
 
         func control(_ control: NSControl, textView: NSTextView, doCommandBy sel: Selector) -> Bool {
+            // IME composition (marked text): arrows/Return belong to the
+            // input method, never to result navigation or submit.
+            guard !textView.hasMarkedText() else { return false }
             if let onMove {
                 switch sel {
                 case #selector(NSResponder.moveUp(_:)): return onMove(0, -1)

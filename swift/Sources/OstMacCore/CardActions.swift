@@ -60,7 +60,9 @@ public enum CardActions {
     /// Memoized per raw payload (om-perf-swift-render): one JSON parse
     /// per content change instead of one per body-eval.
     public static func actions(fromRaw raw: String?) -> CardActionSet {
-        guard let raw else { return .empty }
+        // msg-s10c: hostile-blob byte bound before any parse; oversize
+        // raws yield nothing and are never retained as cache keys.
+        guard let raw, raw.utf8.count <= maxRawBytes else { return .empty }
         actionsLock.lock()
         if let hit = actionsCache[raw] {
             actionsLock.unlock()
@@ -70,8 +72,13 @@ public enum CardActions {
         let out = actionsUncached(fromRaw: raw)
         actionsLock.lock()
         actionsComputes += 1
-        if actionsCache.count >= maxActionsCacheEntries { actionsCache.removeAll() }
+        let bytes = raw.utf8.count
+        if actionsCache.count >= maxActionsCacheEntries || cacheBytes + bytes > maxCacheBytes {
+            actionsCache.removeAll()
+            cacheBytes = 0
+        }
         actionsCache[raw] = out
+        cacheBytes += bytes
         actionsLock.unlock()
         return out
     }
@@ -93,8 +100,16 @@ public enum CardActions {
     }
 
     static let maxActionsCacheEntries = 1000
+    /// msg-s10c: pre-work input bound + byte-budgeted cache (raws are
+    /// entire messages, incl. personal content — never unbounded).
+    static let maxRawBytes = 256 * 1024
+    static let maxCacheBytes = 4 * 1024 * 1024
+    /// Rendered-button + mined-URL string budgets (hostile-blob caps).
+    static let maxTitleLength = 140
+    static let maxURLLength = 2048
     private static let actionsLock = NSLock()
     private static var actionsCache: [String: CardActionSet] = [:]
+    private static var cacheBytes = 0
 
     /// Actual mines, excluding cache hits (perf-guard tests only).
     static var actionsComputes = 0
@@ -104,17 +119,30 @@ public enum CardActions {
         actionsLock.lock()
         defer { actionsLock.unlock() }
         actionsCache.removeAll()
+        cacheBytes = 0
         actionsComputes = 0
+    }
+
+    /// Drop the cached mines (logout/account-switch purge: cached raws
+    /// are personal content). The compute counter is test-only state
+    /// and survives.
+    public static func purgeCache() {
+        actionsLock.lock()
+        defer { actionsLock.unlock() }
+        actionsCache.removeAll()
+        cacheBytes = 0
     }
 
     /// Top object plus each `attachments[]` element's `content`
     /// (Adaptive cards nest there — same shape as bot-post mining).
+    /// msg-s10c: attachment fan-out is capped before mining.
+    static let maxCandidates = 32
     static func cardCandidates(from json: Any) -> [Any] {
         var out: [Any] = [json]
         if let top = json as? [String: Any],
            let attachments = top["attachments"] as? [Any]
         {
-            for a in attachments {
+            for a in attachments.prefix(maxCandidates) {
                 if let dict = a as? [String: Any], let content = dict["content"] {
                     out.append(content)
                 } else {
@@ -151,6 +179,10 @@ public enum CardActions {
         }
         if let actions = dict["actions"] as? [Any] {
             for action in actions {
+                // msg-s10c: stop at the cap — post-cap actions must not
+                // keep appending. Truncation marks fallback: unexamined
+                // actions may need Teams.
+                guard buttons.count < maxButtons else { fallback = true; break }
                 mineAction(action, depth: depth - 1, buttons: &buttons, fallback: &fallback)
             }
         }
@@ -177,23 +209,34 @@ public enum CardActions {
         _ action: Any, depth: Int,
         buttons: inout [CardActionButton], fallback: inout Bool
     ) {
+        // msg-s10c: a single action never grows the row past the cap.
+        guard buttons.count < maxButtons else { return }
         guard let dict = action as? [String: Any] else { return }
         let type = ((dict["type"] as? String) ?? "").lowercased()
         switch type {
         case "action.openurl":
-            if let s = dict["url"] as? String,
-               let url = httpURL(from: s)
-            {
-                let title = ((dict["title"] as? String) ?? "")
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                buttons.append(CardActionButton(
-                    title: title.isEmpty ? (url.host ?? s) : title, url: url))
-            } else {
+            // msg-s10c: https-only, matching what CardLinks.open can
+            // actually open — an http button would be dead. Over-long
+            // URLs and any other shape need Teams instead.
+            guard let s = dict["url"] as? String,
+                  s.count <= maxURLLength,
+                  let url = httpURL(from: s),
+                  url.scheme == "https"
+            else {
                 fallback = true
+                return
             }
+            let title = String((((dict["title"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)).prefix(maxTitleLength))
+            buttons.append(CardActionButton(
+                title: title.isEmpty ? (url.host ?? s) : title, url: url))
         case "action.showcard":
             if let card = dict["card"] {
-                mine(card, depth: depth, buttons: &buttons, fallback: &fallback)
+                // msg-s10c: nested cards consume depth like any other
+                // nesting — the cap must actually bound ShowCard chains.
+                mine(card, depth: depth - 1, buttons: &buttons, fallback: &fallback)
+            } else {
+                fallback = true
             }
         case "action.togglevisibility":
             break
@@ -208,19 +251,23 @@ public enum CardActions {
         _ action: Any,
         buttons: inout [CardActionButton], fallback: inout Bool
     ) {
+        // msg-s10c: a single action never grows the row past the cap.
+        guard buttons.count < maxButtons else { return }
         guard let dict = action as? [String: Any] else { return }
         let type = ((dict["@type"] as? String) ?? "").lowercased()
         guard type == "openuri" else {
             fallback = true
             return
         }
-        let name = ((dict["name"] as? String) ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let name = String((((dict["name"] as? String) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)).prefix(maxTitleLength))
         if let targets = dict["targets"] as? [Any] {
             for target in targets {
                 if let t = target as? [String: Any],
                    let s = t["uri"] as? String,
-                   let url = httpURL(from: s)
+                   s.count <= maxURLLength,
+                   let url = httpURL(from: s),
+                   url.scheme == "https"
                 {
                     buttons.append(CardActionButton(
                         title: name.isEmpty ? (url.host ?? s) : name, url: url))
@@ -240,26 +287,50 @@ public enum CardActions {
         return url
     }
 
+    /// One `/l/…` path segment: every character that could break the
+    /// route (`/`, `?`, `#`) is escaped, while the chat id's own
+    /// `:`/`@` survive, so the router's percent-decode recovers them.
+    public static func encodeLinkSegment(_ id: String) -> String {
+        var allowed = CharacterSet.urlPathAllowed
+        allowed.remove(charactersIn: "/?#")
+        return id.addingPercentEncoding(withAllowedCharacters: allowed) ?? id
+    }
+
     /// "Open in Teams" target (browser form — see header): per-message
     /// path for channels, conversations path for chats, home when an
     /// id is missing. Tenant/group params omitted (not plumbed).
     public static func fallbackURL(chatID: String?, messageID: String) -> URL {
+        let msg = messageID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let chat = chatID?.trimmingCharacters(in: .whitespacesAndNewlines),
               !chat.isEmpty,
-              !messageID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !msg.isEmpty,
               let home = URL(string: "https://teams.microsoft.com")
         else { return teamsHomeURL }
         let path = isChannelID(chat)
-            ? "/l/message/\(chat)/\(messageID)"
-            : "/l/chat/\(chat)/conversations"
+            ? "/l/message/\(encodeLinkSegment(chat))/\(encodeLinkSegment(msg))"
+            : "/l/chat/\(encodeLinkSegment(chat))/conversations"
         return URL(string: path, relativeTo: home) ?? teamsHomeURL
     }
 
-    /// Channel ids are `19:...@thread.tacv2` (ChannelTabsStore parity;
-    /// local copy: that helper is MainActor-bound, this model is not).
+    /// Message route for a message's "Copy Link": `/l/message/<chat>/`
+    /// `<msg>` for channels AND chats (the chat conversations route
+    /// names no message, so a chat Copy Link must not use it). Home
+    /// when either id is missing.
+    public static func messageURL(chatID: String?, messageID: String) -> URL {
+        let msg = messageID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let chat = chatID?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !chat.isEmpty,
+              !msg.isEmpty,
+              let home = URL(string: "https://teams.microsoft.com")
+        else { return teamsHomeURL }
+        let path = "/l/message/\(encodeLinkSegment(chat))/\(encodeLinkSegment(msg))"
+        return URL(string: path, relativeTo: home) ?? teamsHomeURL
+    }
+
+    /// Channel ids (ChannelTabsStore parity, incl. legacy `.skype`):
+    /// the one normalized check, so mining and the tabs row agree.
     static func isChannelID(_ id: String) -> Bool {
-        let t = id.trimmingCharacters(in: .whitespaces)
-        return t.hasPrefix("19:") && t.hasSuffix("@thread.tacv2")
+        ChannelTabsStore.isChannelID(id)
     }
 }
 

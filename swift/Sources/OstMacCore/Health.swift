@@ -103,7 +103,9 @@ public final class HealthStore: ObservableObject {
             st = try await Self.race(timeoutSeconds, statusFn)
         } catch {
             guard gen == generation else { return }
-            self.error = Self.message(for: error)
+            // Scrubbed: raw core text can carry URLs, tokens or bodies —
+            // the report renders in Settings diagnostics.
+            self.error = Log.sanitizedError(Self.message(for: error))
             return
         }
         let tokens = Self.tokenSlots(st)
@@ -122,7 +124,7 @@ public final class HealthStore: ObservableObject {
             } catch {
                 probes.append(HealthProbe(
                     name: "graph_me", ok: false,
-                    detail: Self.message(for: error).prefix(200).description,
+                    detail: Log.sanitizedError(Self.message(for: error), limit: 200),
                     durationMs: Self.ms(since: t0)))
             }
         }
@@ -138,7 +140,7 @@ public final class HealthStore: ObservableObject {
             } catch {
                 probes.append(HealthProbe(
                     name: "graph_joined_teams", ok: false,
-                    detail: Self.message(for: error).prefix(200).description,
+                    detail: Log.sanitizedError(Self.message(for: error), limit: 200),
                     durationMs: Self.ms(since: t0)))
             }
         }
@@ -154,7 +156,7 @@ public final class HealthStore: ObservableObject {
             } catch {
                 probes.append(HealthProbe(
                     name: "chatsvc_list", ok: false,
-                    detail: Self.message(for: error).prefix(200).description,
+                    detail: Log.sanitizedError(Self.message(for: error), limit: 200),
                     durationMs: Self.ms(since: t0)))
             }
         }

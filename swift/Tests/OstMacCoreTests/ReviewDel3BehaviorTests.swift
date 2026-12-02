@@ -140,7 +140,10 @@ final class ReviewDel3BehaviorTests: XCTestCase {
             id: "m1", sender: "Intruder", timestamp: "t", content: "other text")
         s.attachLiveForTesting(chatID: "19:other@thread.v2", messages: [other], ownName: "Owner")
         runner.gate.signal()
-        await TestWait.until { s.error != nil }
+        // Superseded attempts stay silent (message.md P2 §3): the error
+        // banner belongs to the attempt's own thread, which is gone.
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertNil(s.error, "an obsolete edit stays silent")
         XCTAssertEqual(
             s.messages.first(where: { $0.id == "m1" }), other,
             "a late failure must not rewrite another chat's row")
@@ -159,7 +162,11 @@ final class ReviewDel3BehaviorTests: XCTestCase {
         let other = ChatMessage(id: "m1", sender: "Intruder", timestamp: "t", content: "other text")
         s.attachLiveForTesting(chatID: "19:other@thread.v2", messages: [other], ownName: "Owner")
         wire.gate.signal()
-        await TestWait.until { s.error != nil }
+        // Superseded attempts stay silent (message.md P2 §3): no error,
+        // no failed flag on the new thread.
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertNil(s.error, "an obsolete delete stays silent")
+        XCTAssertFalse(s.deleteFailedIDs.contains("m1"))
         XCTAssertEqual(
             s.messages.first(where: { $0.id == "m1" }), other,
             "a late failure must not rewrite another chat's row")

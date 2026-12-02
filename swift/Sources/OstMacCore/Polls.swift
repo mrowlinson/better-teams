@@ -587,9 +587,9 @@ public extension ConversationStore {
             return last.id
         }()
         if let bubbleID {
-            PollRegistry.register(poll, messageID: bubbleID)
+            PollRegistry.register(poll, messageID: bubbleID, chatID: chatID)
         } else {
-            PollRegistry.register(poll, messageID: poll.id)
+            PollRegistry.register(poll, messageID: poll.id, chatID: chatID)
         }
         return poll
     }

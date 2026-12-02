@@ -717,16 +717,18 @@ final class TimelineViewController: NSViewController, NSTableViewDataSource, NST
     }
 
     /// The card vote/error lines folded into the row revision (one
-    /// computation shared by the reuse key and the rebuild).
-    private static func pollState(for m: ChatMessage, id: String) -> String? {
+    /// computation shared by the reuse key and the rebuild). Chat
+    /// scoped: the same message id in two chats resolves (and tallies)
+    /// each chat's own ballot, never the other's.
+    private static func pollState(for m: ChatMessage, id: String, chatID: String?) -> String? {
         let content = MessageRender.bubbleText(for: m)
-        guard PollInfo.isFallbackText(content) || PollRegistry.poll(messageID: id) != nil,
-              let poll = PollRegistry.resolve(messageID: id, content: content, raw: m.raw)
+        guard PollInfo.isFallbackText(content) || PollRegistry.poll(messageID: id, chatID: chatID) != nil,
+              let poll = PollRegistry.resolve(messageID: id, content: content, raw: m.raw, chatID: chatID)
         else { return nil }
-        let mine = PollRegistry.myVote(messageID: id).sorted().joined(separator: ",")
-        let counts = (PollRegistry.tally(messageID: id) ?? [])
+        let mine = PollRegistry.myVote(messageID: id, chatID: chatID).sorted().joined(separator: ",")
+        let counts = (PollRegistry.tally(messageID: id, chatID: chatID) ?? [])
             .map { "\($0.option.id)=\($0.votes)" }.joined(separator: ",")
-        let voters = PollRegistry.ballotCount(messageID: id)
+        let voters = PollRegistry.ballotCount(messageID: id, chatID: chatID)
         return "\(poll.question)|\(poll.options.map(\.text).joined(separator: "|"))"
             + "|\(poll.allowMultiple)|\(poll.closed)|\(mine)|\(counts)|\(voters)"
     }
@@ -792,7 +794,7 @@ final class TimelineViewController: NSViewController, NSTableViewDataSource, NST
             let sav = saves?.isSaved(chatID: chat, messageID: id) ?? false
             let entry = services?.translation.entry(for: id)
             let rcpt: ReceiptDisplay = id == receiptTarget ? receipt : .none
-            let poll = Self.pollState(for: m, id: id)
+            let poll = Self.pollState(for: m, id: id, chatID: chat)
             let refs = InlineDocs.refs(fromRaw: m.raw)
             let chips = refs.isEmpty || docs.isEmpty ? [] : InlineDocs.resolve(refs: refs, filesByAttachmentID: docs)
             let key = RowSideKey(rev: rev, send: send, deleteFailed: delF, pinned: pin, saved: sav,

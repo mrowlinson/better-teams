@@ -216,7 +216,9 @@ public enum KlipyClient {
         do {
             (data, response) = try await fetcher(url)
         } catch {
-            throw KlipyError.network(String(describing: error))
+            // Fixed category: the fetcher error describes the request,
+            // whose URL carries the API key in its path — never echo it.
+            throw KlipyError.network("request failed")
         }
         if let http = response as? HTTPURLResponse, http.statusCode != 200 {
             throw KlipyError.badResponse("HTTP \(http.statusCode)")
@@ -224,7 +226,9 @@ public enum KlipyClient {
         do {
             return try decode(data)
         } catch {
-            throw KlipyError.badResponse(String(describing: error))
+            // Fixed category: decode errors can quote the offending
+            // response bytes — never surface them.
+            throw KlipyError.badResponse("decode failed")
         }
     }
 

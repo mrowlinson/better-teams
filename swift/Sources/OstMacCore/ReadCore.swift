@@ -647,7 +647,11 @@ public enum CoreReads {
         var b = base
         while b.hasSuffix("/") { b.removeLast() }
         guard (try? CredentialedOrigin.validated(b, for: service)) != nil,
-              var comps = URLComponents(string: b)
+              var comps = URLComponents(string: b),
+              // Base SHAPE as well as origin: a server-provided base
+              // carrying its own query/fragment must fail closed, never
+              // merge attacker/ambient parameters into a credentialed URL.
+              comps.query == nil, comps.fragment == nil
         else { return nil }
         var segments: [String] = []
         for p in path {

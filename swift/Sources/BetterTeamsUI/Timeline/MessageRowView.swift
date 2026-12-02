@@ -240,9 +240,11 @@ struct MessageRowView: View {
     private var card: some View {
         VStack(alignment: .leading, spacing: 6) {
             banner
-            if let q = row.quote { QuoteBlock(quote: q, jump: { actions?.jump(to: $0) }) }
+            // msg-s10c: tombstoned messages render the tombstone only —
+            // quote and translation are content that deletion removes.
+            if !message.deleted, let q = row.quote { QuoteBlock(quote: q, jump: { actions?.jump(to: $0) }) }
             content
-            if let t = row.translation, t.isVisible { translation(t) }
+            if !message.deleted, let t = row.translation, t.isVisible { translation(t) }
             if !row.showsHeader && message.edited && !message.deleted {
                 Text("Edited").font(AppFont.caption(scale)).foregroundStyle(.secondary)
             }
@@ -341,9 +343,15 @@ struct MessageRowView: View {
                 .foregroundStyle(.secondary)
         } else {
             let text = MessageRender.bubbleText(for: message)
-            // Own polls render as the vote card, not the raw lines.
+            // Own polls render as the vote card, not the raw lines — but
+            // only when the fallback actually resolves to a poll. An
+            // unresolvable poll-looking shape keeps its ordinary text so
+            // the message is never blanked by a failed parse.
             let pollText = PollInfo.isFallbackText(text)
-            if !pollText, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let poll = pollText
+                ? PollRegistry.resolve(messageID: message.id, content: text, raw: message.raw, chatID: row.chatID)
+                : nil
+            if (!pollText || poll == nil), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 ForEach(Self.segments(MessageRender.attributedBody(text: text, raw: message.raw,
                                                                    highlighting: row.ownName),
                                       scale: scale)) { seg in
@@ -394,8 +402,8 @@ struct MessageRowView: View {
                 // Identity per message: the ballot model is row state, so a
                 // recycled cell or the shared measure host must not reuse
                 // another message's model (stale poll, stale vote).
-                PollCardBlock(messageID: message.id, content: text, raw: message.raw)
-                    .id("poll-\(message.id)")
+                PollCardBlock(messageID: message.id, content: text, raw: message.raw, chatID: row.chatID)
+                    .id("poll-\(row.chatID ?? "-")-\(message.id)")
                 let posts = MessageRender.botPosts(fromRaw: message.raw ?? message.content)
                 if MessageBubbleState.shouldShowFallbackRows(posts: posts, cards: cards) {
                     BotPostRows(posts: posts)
@@ -525,19 +533,47 @@ struct MessageRowView: View {
         }
     }
 
+    /// VoiceOver label inputs, pure for tests. msg-s10c: tombstoned
+    /// messages announce sender + time + the tombstone only — never
+    /// subject, body, files or reactions (deletion removes content).
+    /// Row states (send/delete-failed/sending) still announce: they
+    /// describe the row, not the removed content.
+    static func accessibilityParts(
+        isOwn: Bool, sender: String, timestamp: String, deleted: Bool,
+        importanceLabel: String?, subject: String, body: String,
+        docs: [(name: String, sizeLabel: String)], reactionCount: Int,
+        sendFailed: Bool, deleteFailed: Bool, sending: Bool
+    ) -> [String] {
+        var parts = [isOwn ? "You" : sender, timestamp]
+        if deleted {
+            parts.append("Deleted message")
+        } else {
+            if let l = importanceLabel { parts.append(l) }
+            if !subject.isEmpty { parts.append("Subject: \(subject)") }
+            parts.append(body)
+            for d in docs { parts.append("File \(d.name), \(d.sizeLabel)") }
+            if reactionCount > 0 {
+                parts.append(reactionCount == 1 ? "1 reaction" : "\(reactionCount) reactions")
+            }
+        }
+        if sendFailed { parts.append("Not Sent") }
+        if deleteFailed { parts.append("Couldn't delete, retry available") }
+        if sending { parts.append("Sending") }
+        return parts
+    }
+
     private var accessibilityText: String {
-        var parts = [message.isOwn ? "You" : message.sender, Self.time(message.timestamp)]
         let cells = Self.bannerCells(for: message)
-        if cells.0 != .normal { parts.append(cells.0.label) }
-        if !cells.1.isEmpty { parts.append("Subject: \(cells.1)") }
-        parts.append(message.deleted ? "Deleted message" : MessageRender.bubbleText(for: message))
-        for d in row.docs { parts.append("File \(d.name), \(d.sizeLabel)") }
-        let n = message.reactions.reduce(0) { $0 + $1.count }
-        if n > 0 { parts.append(n == 1 ? "1 reaction" : "\(n) reactions") }
-        if row.send == .failed { parts.append("Not Sent") }
-        if row.deleteFailed { parts.append("Couldn't delete, retry available") }
-        if row.send == .sending { parts.append("Sending") }
-        return parts.joined(separator: ", ")
+        return Self.accessibilityParts(
+            isOwn: message.isOwn, sender: message.sender,
+            timestamp: Self.time(message.timestamp), deleted: message.deleted,
+            importanceLabel: cells.0 == .normal ? nil : cells.0.label,
+            subject: cells.1, body: MessageRender.bubbleText(for: message),
+            docs: row.docs.map { (name: $0.name, sizeLabel: $0.sizeLabel) },
+            reactionCount: message.reactions.reduce(0) { $0 + $1.count },
+            sendFailed: row.send == .failed, deleteFailed: row.deleteFailed,
+            sending: row.send == .sending
+        ).joined(separator: ", ")
     }
 
     /// Splits the semantic body into prose and code-block segments and

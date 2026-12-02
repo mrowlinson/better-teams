@@ -136,21 +136,29 @@ public enum ChatListFilter {
         isEmpty: String?, hasLastMessage: Bool = true,
         clearHistoryTime: String? = nil, lastMessageMs: Int64? = nil
     ) -> Exclusion? {
+        let tid = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lowerID = tid.lowercased()
         let type = threadType?.lowercased() ?? ""
-        let product = productThreadType ?? ""
-        if isSelfChat(id) { return nil }
-        if id.hasPrefix("48:") || type.hasPrefix("streamof") { return .systemStream }
-        if type == "space" || type == "topic" || product.hasPrefix("Teams")
-            || id.hasSuffix("@thread.tacv2") || id.hasSuffix("@thread.skype")
+        let product = productThreadType?.lowercased() ?? ""
+        if isSelfChat(tid) { return nil }
+        if tid.hasPrefix("48:") || type.hasPrefix("streamof") { return .systemStream }
+        if type == "space" || type == "topic" || product.hasPrefix("teams")
+            || lowerID.hasSuffix("@thread.tacv2") || lowerID.hasSuffix("@thread.skype")
         {
             return .channel
         }
         if isTrue(hidden) { return .hidden }
-        if let leave = lastLeaveAt, !leave.isEmpty {
-            // Left and not rejoined since (epoch-ms strings).
-            let l = Int64(leave) ?? 0
-            let j = lastJoinAt.flatMap { Int64($0) } ?? 0
-            if l >= j { return .left }
+        if let leave = lastLeaveAt?.trimmingCharacters(in: .whitespacesAndNewlines), !leave.isEmpty {
+            // Left and not rejoined since (epoch-ms strings). msg-s10c:
+            // malformed stamps are unknown: no left verdict, and the
+            // remaining checks still run.
+            let join = (lastJoinAt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "")
+            if let l = Int64(leave),
+               let j: Int64 = join.isEmpty ? 0 : Int64(join),
+               l >= j
+            {
+                return .left
+            }
         }
         // Teams lists no conversation that never had a message (unused
         // meeting chats, never-started 1:1s): no lastMessage = empty.

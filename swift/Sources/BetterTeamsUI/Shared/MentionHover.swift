@@ -109,10 +109,13 @@ final class MentionTrackingView: NSView {
     override func mouseMoved(with event: NSEvent) { pointer(at: convert(event.locationInWindow, from: nil)) }
     override func mouseExited(with event: NSEvent) { pointer(at: nil) }
 
-    /// Pointer at `point` (view coordinates) or gone (nil).
+    /// Pointer at `point` (view coordinates) or gone (nil). The whole
+    /// hit compares, not just range + name: a mention that wraps onto
+    /// another line keeps its range but moves its rect, and the card
+    /// anchor must follow it there.
     func pointer(at point: CGPoint?) {
         let hit = point.flatMap { layout()?.hit(at: $0) }
-        guard hit?.range != current?.range || hit?.name != current?.name else { return }
+        guard hit != current else { return }
         let left = current
         current = hit
         onChange?(left, hit)
@@ -185,6 +188,11 @@ struct MentionHoverModifier: ViewModifier {
                 .overlay(alignment: .topLeading) {
                     if let shown { anchorView(shown) }
                 }
+                // Like name/avatar anchors: the evidence pin can land
+                // after this text appears, so claim it then too.
+                .onChange(of: hover.pinnedName) { _, _ in
+                    if let shown { hover.claimPin(anchor: Self.anchor(base: base, shown), name: shown.name) }
+                }
         } else {
             content
         }
@@ -201,6 +209,7 @@ struct MentionHoverModifier: ViewModifier {
                 set: { if !$0, hover.isShown(key) { hover.dismiss() } }
             ), arrowEdge: .bottom) {
                 ContactHoverCard(ref: ContactRef(name: hit.name), hover: hover)
+                    .id(hit.name)
                     .background { PopoverWindowClamp() }
                     .environment(\.windowModel, model)
                     .onHover { hover.card($0) }

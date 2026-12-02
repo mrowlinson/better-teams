@@ -125,6 +125,20 @@ public final class ConversationStore: ObservableObject {
     /// or a realtime change wins over the stale snapshot).
     private var pendingEditBodies: [String: String] = [:]
     private var pendingDeletes: [String: PendingMutation] = [:]
+    /// In-flight reaction mutation per message id + emoji: the pending
+    /// direction, its claim, and the ownership the attempt took over.
+    /// A failure restores exactly the captured hold; a server patch
+    /// treats a pending emoji as unknown, never absent. A thread reset
+    /// drops every claim, so a late failure stays silent.
+    private struct PendingReaction: Sendable {
+        let token: UUID
+        let added: Bool
+        let chatID: String?
+        let accountID: String?
+        let generation: Int
+        let heldBefore: Set<String>?
+    }
+    private var pendingReactions: [String: [String: PendingReaction]] = [:]
     /// Emojis this session optimistically added per message id (D8): the
     /// toggle consults this first, because server reactor lists may be
     /// partial (counts without names) or not yet carry our add.
@@ -446,7 +460,11 @@ public final class ConversationStore: ObservableObject {
                     if seekFound {
                         self.seekLanded += 1
                         self.jumpTargetID = seek
-                    } else if !seekPageError {
+                    } else if !seekPageError, self.pageToken == nil {
+                        // Definitive miss: the id is absent with no older
+                        // page left. Hitting `seekMaxPages` with a cursor
+                        // still remaining proves nothing — the run counts
+                        // an attempt with no verdict, like a page error.
                         self.seekMissed += 1
                         self.jumpMissedID = seek
                         self.lastMissedID = seek
@@ -553,6 +571,14 @@ public final class ConversationStore: ObservableObject {
         pendingJournalEdits = [:]
         journalingOpen = false
         emptyQuietPolls = 0
+        // D7/D8: in-flight mutation claims and optimistic reaction state
+        // die with the thread. A changed open (or close, or account
+        // switch) must not inherit them, and a late completion finds no
+        // claim to act on — so it stays silent instead of rewriting the
+        // new thread.
+        pendingEdits = [:]; pendingDeletes = [:]; pendingEditBodies = [:]
+        ownReacted = [:]
+        pendingReactions = [:]
     }
 
     /// §106: own-send rows the page can't replace yet — local rows
@@ -592,30 +618,41 @@ public final class ConversationStore: ObservableObject {
     /// falls back to `open`; an open already running is left to land.
     public func refresh(limit: Int32 = 50, quiet: Bool = false) {
         guard !isDemo, let id = chatID else { return }
+        // Cursor-chain serialization: an in-flight open owns the newest
+        // page (a refresh while loading is redundant); a background poll
+        // never races an open/seek/load-more chain — the poll timer
+        // retries on its next tick. An explicit loud refresh while older
+        // pages page in is allowed: it merges only the newest window and
+        // consumes no cursor.
+        if loading || (quiet && loadingMore) { return }
+        // The in-flight test comes before the empty-chat budget: a
+        // skipped poll consumes nothing.
+        if quiet {
+            guard !pollInFlight else { return }
+        }
         if messages.isEmpty {
             if quiet {
                 // D5: an empty chat that missed its first push still gets
                 // a bounded number of quiet polls (past the bound only a
                 // loud refresh/open retry or a realtime push fills it).
-                guard !loading, emptyQuietPolls < Self.maxEmptyQuietPolls else { return }
+                guard emptyQuietPolls < Self.maxEmptyQuietPolls else { return }
                 emptyQuietPolls += 1
-            } else if !loading {
-                open(chatID: id, limit: limit)
-                return
             } else {
+                open(chatID: id, limit: limit)
                 return
             }
         } else {
             emptyQuietPolls = 0
         }
         let gen = openGeneration
+        let epoch = historyEpoch
         // §106: `quiet` = the open-chat fallback poll. It never publishes
         // `refreshing` (no spinner every few seconds), never shows a
         // failure, and runs one at a time. D5: quiet and loud share one
-        // generation rule — the newest request wins, so an older quiet
-        // poll can never overwrite a newer loud refresh.
+        // freshness generation — the newest request wins, so an older
+        // quiet poll can never overwrite a newer loud refresh — but each
+        // flight owns only its own flag.
         if quiet {
-            guard !pollInFlight else { return }
             pollInFlight = true
         } else {
             refreshing = true
@@ -627,6 +664,11 @@ public final class ConversationStore: ObservableObject {
             defer {
                 if quiet {
                     self.pollInFlight = false
+                    // A quiet poll that superseded the loud flight owns
+                    // the spinner now: the loud defer was disowned by the
+                    // shared freshness bump, so the newest flight to
+                    // finish clears it.
+                    if rgen == self.refreshGeneration { self.refreshing = false }
                 } else if rgen == self.refreshGeneration {
                     self.refreshing = false
                 }
@@ -635,7 +677,8 @@ public final class ConversationStore: ObservableObject {
                 let resp = try await Task.blocking(priority: .userInitiated) {
                     try hop.run { try RustCore.messages(chatID: id, limit: limit, profile: hop.accountID) }
                 }.value
-                guard gen == self.openGeneration, rgen == self.refreshGeneration else { return }
+                guard gen == self.openGeneration, epoch == self.historyEpoch,
+                      rgen == self.refreshGeneration else { return }
                 let stamped = Self.stampOwnership(resp.messages, ownName: self.ownDisplayName)
                 let before = Set(self.messages.map(\.id))
                 let next = Self.mergedNewest(stamped, into: self.messages, keeping: self.unseenSentIDs)
@@ -652,7 +695,8 @@ public final class ConversationStore: ObservableObject {
                 if self.refreshError != nil { self.refreshError = nil }
                 if !quiet || changed { self.persistHistory() }
             } catch {
-                guard gen == self.openGeneration, rgen == self.refreshGeneration else { return }
+                guard gen == self.openGeneration, epoch == self.historyEpoch,
+                      rgen == self.refreshGeneration else { return }
                 if !quiet { self.refreshError = String(describing: error) }
             }
         }
@@ -709,12 +753,10 @@ public final class ConversationStore: ObservableObject {
         refreshError = nil
         error = nil
         didLoad = false
-        // D6: failed/pending rows, undo/forward state, fades, journals
-        // and poll budgets die with the thread (never leak into the
-        // next open). D7/D8 fields postdate clearThreadState and reset here.
+        // D6: failed/pending rows, undo/forward state, fades, journals,
+        // poll budgets and D7/D8 mutation claims die with the thread
+        // (never leak into the next open) — all inside clearThreadState.
         clearThreadState()
-        pendingEdits = [:]; pendingDeletes = [:]; pendingEditBodies = [:]
-        ownReacted = [:]
         replyTarget = nil
         jumpTargetID = nil
         jumpMissedID = nil
@@ -789,7 +831,9 @@ public final class ConversationStore: ObservableObject {
             } else if self.messages.contains(where: { $0.id == id }) {
                 self.seekLanded += 1
                 self.jumpTargetID = id
-            } else {
+            } else if self.pageToken == nil {
+                // A remaining cursor at the page cap is not proof of
+                // absence (see the open-chain seek above): no verdict.
                 self.seekMissed += 1
                 self.jumpMissedID = id
                 self.lastMissedID = id
@@ -847,12 +891,10 @@ public final class ConversationStore: ObservableObject {
         error = nil
         didLoad = false
         // D6: the full per-thread reset — failed/pending rows, undo
-        // (deletedDraft), forward state (lastForward), fades, journals
-        // and poll budgets, not just paging. D7/D8 fields postdate
-        // clearThreadState and reset here.
+        // (deletedDraft), forward state (lastForward), fades, journals,
+        // poll budgets and D7/D8 mutation claims, not just paging — all
+        // inside clearThreadState.
         clearThreadState()
-        pendingEdits = [:]; pendingDeletes = [:]
-        ownReacted = [:]
         replyTarget = nil
         jumpTargetID = nil
         jumpMissedID = nil
@@ -1017,6 +1059,17 @@ public final class ConversationStore: ObservableObject {
         chatID: String, chatName: String, messages: [ChatMessage],
         failed: Set<String> = []
     ) {
+        // Demo entry invalidates prior live work: the generation bump
+        // orphans every in-flight open/refresh/edit/delete/forward/react
+        // completion (each finds no claim and stays silent), and the
+        // thread reset drops failed rows, drafts, fades, poll budgets
+        // and mutation claims so none leak into the demo thread.
+        openGeneration += 1
+        clearThreadState()
+        pollInFlight = false
+        refreshing = false
+        refreshError = nil
+        loadingMore = false
         self.chatID = chatID
         self.chatName = chatName
         self.messages = messages
@@ -1430,6 +1483,8 @@ public final class ConversationStore: ObservableObject {
             return
         }
         let hop = coreHop
+        let gen = openGeneration
+        let acct = accountID
         Task {
             do {
                 _ = try await Task.blocking {
@@ -1437,9 +1492,13 @@ public final class ConversationStore: ObservableObject {
                     // turns into a second forwarded copy).
                     try hop.run { try SendPipeline.postVerified(chatID: dest, text: body) }
                 }.value
+                // A chat/account switch (or reopened list) owns nothing:
+                // the old forward must not repopulate the new session.
+                guard gen == self.openGeneration, self.accountID == acct else { return }
                 self.lastForward = MessageActions.ForwardRecord(messageID: message.id, destChatID: dest, body: body)
                 self.lastForwardDestName = destName
             } catch {
+                guard gen == self.openGeneration, self.accountID == acct else { return }
                 self.error = "forward failed: \(error)"
             }
         }
@@ -1571,7 +1630,12 @@ public final class ConversationStore: ObservableObject {
         guard Self.isReactable(emoji) else { return }
         let before = messages[i].reactions
         messages[i].reactions = Self.withReactionAdded(before, emoji: emoji)
-        ownReacted[messageID, default: []].insert(emoji)
+        // Seed the session hold from the server list this add took over:
+        // a first local add must not mask other emoji the server already
+        // holds for us (a partial list seeds only what it names — the
+        // patch path keeps the rest).
+        let heldBefore = ownReacted[messageID]
+        ownReacted[messageID, default: Self.ownerEmojis(in: before, ownID: ownUserID)].insert(emoji)
         // A11: the demo check comes first — a demo react must never
         // touch the default account's real recents.
         if isDemo {
@@ -1584,14 +1648,36 @@ public final class ConversationStore: ObservableObject {
             ReactionRecents.record(emoji)
         }
         guard let id = chatID else { return }
+        let token = UUID()
+        pendingReactions[messageID, default: [:]][emoji] = PendingReaction(
+            token: token, added: true, chatID: id, accountID: accountID,
+            generation: openGeneration, heldBefore: heldBefore)
         let hop = coreHop
         Task {
             do {
                 _ = try await Task.blocking {
                     try hop.run { try RustCore.react(chatID: id, messageID: messageID, emoji: emoji) }
                 }.value
+                if self.pendingReactions[messageID]?[emoji]?.token == token,
+                   var ops = self.pendingReactions[messageID] {
+                    ops.removeValue(forKey: emoji)
+                    self.pendingReactions[messageID] = ops
+                }
             } catch {
-                self.revertReaction(messageID: messageID, emoji: emoji, added: true, before: before)
+                // Only the current attempt on the current thread reverts:
+                // a superseding toggle, a server patch, or a chat/account
+                // switch owns the row now.
+                guard let op = self.pendingReactions[messageID]?[emoji], op.token == token,
+                      op.generation == self.openGeneration,
+                      self.chatID == op.chatID, self.accountID == op.accountID
+                else { return }
+                if var ops = self.pendingReactions[messageID] {
+                    ops.removeValue(forKey: emoji)
+                    self.pendingReactions[messageID] = ops
+                }
+                self.revertReaction(
+                    messageID: messageID, emoji: emoji, added: true, before: before,
+                    heldBefore: op.heldBefore)
                 self.error = "react failed: \(error)"
             }
         }
@@ -1631,28 +1717,25 @@ public final class ConversationStore: ObservableObject {
                     self.pendingEditBodies.removeValue(forKey: messageID)
                 }
             } catch {
-                defer { self.error = "edit failed: \(error)" }
-                // Roll back only this attempt's still-pending mutation: a
-                // superseding edit, a realtime change, or a chat/account
-                // switch drops the claim and the late failure rewrites
-                // nothing.
+                // Currency first: a superseded attempt (newer edit, a
+                // chat/account switch, a reopened list) owns nothing, so
+                // it stays silent and rewrites nothing — not even the
+                // error banner on the new thread.
                 guard let claim = self.pendingEdits[messageID], claim.token == token,
                       claim.generation == self.openGeneration,
-                      self.chatID == claim.chatID, self.accountID == claim.accountID,
-                      self.pendingEditBodies[messageID] == body,
-                      let j = self.messages.firstIndex(where: { $0.id == messageID }),
-                      self.messages[j].content == body
-                else {
-                    if self.pendingEdits[messageID]?.token == token {
-                        self.pendingEdits.removeValue(forKey: messageID)
-                        self.pendingEditBodies.removeValue(forKey: messageID)
-                    }
-                    return
-                }
-                self.messages[j].content = old
-                self.messages[j].edited = wasEdited
+                      self.chatID == claim.chatID, self.accountID == claim.accountID
+                else { return }
                 self.pendingEdits.removeValue(forKey: messageID)
                 self.pendingEditBodies.removeValue(forKey: messageID)
+                self.error = "edit failed: \(error)"
+                // Roll back only when the row still carries the body this
+                // attempt applied — a realtime change that landed
+                // mid-flight wins over the stale snapshot.
+                if let j = self.messages.firstIndex(where: { $0.id == messageID }),
+                   self.messages[j].content == body {
+                    self.messages[j].content = old
+                    self.messages[j].edited = wasEdited
+                }
             }
         }
     }
@@ -1667,21 +1750,43 @@ public final class ConversationStore: ObservableObject {
         guard let i = messages.firstIndex(where: { $0.id == messageID }) else { return }
         guard messages[i].reactions.contains(where: { $0.emoji == emoji }) else { return }
         let before = messages[i].reactions
-        messages[i].reactions = Self.withReactionRemoved(before, emoji: emoji)
+        messages[i].reactions = Self.withReactionRemoved(before, emoji: emoji, ownID: ownUserID)
+        let heldBefore = ownReacted[messageID]
         if var held = ownReacted[messageID] {
             held.remove(emoji)
             ownReacted[messageID] = held
         }
         if isDemo { return }
         guard let id = chatID else { return }
+        let token = UUID()
+        pendingReactions[messageID, default: [:]][emoji] = PendingReaction(
+            token: token, added: false, chatID: id, accountID: accountID,
+            generation: openGeneration, heldBefore: heldBefore)
         let hop = coreHop
         Task {
             do {
                 _ = try await Task.blocking {
                     try hop.run { try RustCore.removeReaction(chatID: id, messageID: messageID, emoji: emoji) }
                 }.value
+                if self.pendingReactions[messageID]?[emoji]?.token == token,
+                   var ops = self.pendingReactions[messageID] {
+                    ops.removeValue(forKey: emoji)
+                    self.pendingReactions[messageID] = ops
+                }
             } catch {
-                self.revertReaction(messageID: messageID, emoji: emoji, added: false, before: before)
+                // Same currency as the add path: only the current attempt
+                // on the current thread reverts and reports.
+                guard let op = self.pendingReactions[messageID]?[emoji], op.token == token,
+                      op.generation == self.openGeneration,
+                      self.chatID == op.chatID, self.accountID == op.accountID
+                else { return }
+                if var ops = self.pendingReactions[messageID] {
+                    ops.removeValue(forKey: emoji)
+                    self.pendingReactions[messageID] = ops
+                }
+                self.revertReaction(
+                    messageID: messageID, emoji: emoji, added: false, before: before,
+                    heldBefore: op.heldBefore)
                 self.error = "react failed: \(error)"
             }
         }
@@ -1693,34 +1798,35 @@ public final class ConversationStore: ObservableObject {
     /// that landed in between wins, and is never blindly reversed.
     /// Own-held state follows the restored row (or re-derives from the
     /// newer server list when one superseded us).
-    func revertReaction(messageID: String, emoji: String, added: Bool, before: [ReactionCount]) {
+    func revertReaction(
+        messageID: String, emoji: String, added: Bool, before: [ReactionCount],
+        heldBefore: Set<String>? = nil
+    ) {
         guard let i = messages.firstIndex(where: { $0.id == messageID }) else { return }
         let optimistic = added
             ? Self.withReactionAdded(before, emoji: emoji)
-            : Self.withReactionRemoved(before, emoji: emoji)
+            : Self.withReactionRemoved(before, emoji: emoji, ownID: ownUserID)
         guard messages[i].reactions == optimistic else {
-            if ownUserID != nil {
+            // A newer server patch superseded the optimistic row (its own
+            // applyReactions already reconciled holds). Re-derive only
+            // when no sibling op is still in flight — never strand one.
+            if ownUserID != nil, pendingReactions[messageID]?.isEmpty ?? true {
                 ownReacted[messageID] = Self.ownerEmojis(in: messages[i].reactions, ownID: ownUserID)
             }
             return
         }
         messages[i].reactions = before
-        if added {
-            if var held = ownReacted[messageID] {
-                held.remove(emoji)
-                ownReacted[messageID] = held
-            }
-        } else if !before.contains(where: { $0.emoji == emoji }) {
-            // Removing the last of a bucket we optimistically dropped:
-            // our hold is gone with the bucket only when the pre-mutation
-            // list truly lacked our emoji... the server list may still
-            // name us, so re-derive instead of assuming.
-            if ownUserID != nil {
-                ownReacted[messageID] = Self.ownerEmojis(in: before, ownID: ownUserID)
-            } else if var held = ownReacted[messageID] {
-                held.remove(emoji)
-                ownReacted[messageID] = held
-            }
+        // Captured-ownership restore: the failure hands back the hold
+        // this attempt took over, plus whatever the restored server list
+        // still names — never a bare re-derivation from `before`, which
+        // may be partial (an unnamed or absent bucket is not proof we
+        // hold nothing). An empty restore removes the key so later reads
+        // fall back to the server list.
+        let restored = (heldBefore ?? []).union(Self.ownerEmojis(in: before, ownID: ownUserID))
+        if restored.isEmpty {
+            ownReacted.removeValue(forKey: messageID)
+        } else {
+            ownReacted[messageID] = restored
         }
     }
 
@@ -1732,8 +1838,28 @@ public final class ConversationStore: ObservableObject {
     public func applyReactions(id: String, reactions: [ReactionCount]) {
         guard let i = messages.firstIndex(where: { $0.id == id }) else { return }
         messages[i].reactions = reactions
-        if ownUserID != nil {
-            ownReacted[id] = Self.ownerEmojis(in: reactions, ownID: ownUserID)
+        // Unknown owner: no identity to reconcile against (fail closed,
+        // as before — the key is left exactly as it was).
+        guard ownUserID != nil else { return }
+        // Unknown-vs-absent split: a bucket the wire names us in is a
+        // confirmed hold; a bucket that counts reactions WITHOUT naming
+        // us is partial (the wire omits unnamed reactors) — our hold and
+        // any in-flight op on that emoji survive. Only an absent bucket,
+        // or a complete reactor list (names >= count) without us, refutes
+        // the hold.
+        let pending = pendingReactions[id] ?? [:]
+        var next = Self.ownerEmojis(in: reactions, ownID: ownUserID)
+        for held in ownReacted[id] ?? [] {
+            if next.contains(held) { continue }
+            guard let bucket = reactions.first(where: { $0.emoji == held }) else { continue }
+            if bucket.reactors.count < bucket.count || pending[held] != nil {
+                next.insert(held)
+            }
+        }
+        if next.isEmpty {
+            ownReacted.removeValue(forKey: id)
+        } else {
+            ownReacted[id] = next
         }
     }
 
@@ -1751,12 +1877,21 @@ public final class ConversationStore: ObservableObject {
     }
 
     /// Pure remove: decrement the emoji bucket; drop it at zero.
-    /// Missing emoji leaves the list untouched.
-    public static func withReactionRemoved(_ list: [ReactionCount], emoji: String) -> [ReactionCount] {
+    /// Missing emoji leaves the list untouched. With a known owner, our
+    /// own reactor entry leaves with the optimistic remove, so the
+    /// tooltip never names us after we let go (the wire confirms or the
+    /// failure path restores the snapshot).
+    public static func withReactionRemoved(
+        _ list: [ReactionCount], emoji: String, ownID: String? = nil
+    ) -> [ReactionCount] {
         var out = list
         guard let i = out.firstIndex(where: { $0.emoji == emoji }) else { return out }
         if out[i].count > 1 {
-            out[i] = ReactionCount(emoji: emoji, count: out[i].count - 1, reactors: out[i].reactors)
+            var reactors = out[i].reactors
+            if let own = RosterOwnership.normalized(ownID) {
+                reactors = reactors.filter { RosterOwnership.normalized($0.id) != own }
+            }
+            out[i] = ReactionCount(emoji: emoji, count: out[i].count - 1, reactors: reactors)
         } else {
             out.remove(at: i)
         }
@@ -1858,36 +1993,42 @@ public final class ConversationStore: ObservableObject {
                 try await Task.blocking {
                     try hop.run { try wire(chat, id) }
                 }.value
-                // A superseding retry owns the row now; only the current
-                // attempt confirms, fires the index drop, and starts the
-                // 1:1 fade.
-                guard self.pendingDeletes[id]?.token == token else { return }
+                // Only the current attempt on the current thread confirms:
+                // a newer retry owns the row, and a chat/account switch
+                // (or reopened list) owns nothing — no index drop, no fade
+                // into another thread.
+                guard let claim = self.pendingDeletes[id], claim.token == token,
+                      claim.generation == self.openGeneration,
+                      self.chatID == claim.chatID, self.accountID == claim.accountID
+                else { return }
                 self.pendingDeletes.removeValue(forKey: id)
                 self.fadeTasks.removeValue(forKey: id)?.cancel()
                 self.onDelete?(chat, id)
                 if isOneToOne { self.scheduleTombstoneFade(id: id) }
             } catch {
-                // A retry already owns the row: it carries the UX.
-                guard let claim = self.pendingDeletes[id], claim.token == token else { return }
-                // Not confirmed: the original bubble comes back (same
-                // row, fields intact) and the row offers Retry — but only
-                // when this attempt is still the pending mutation on the
-                // same chat/account/generation. A newer edit, another
-                // chat's row, or a reopened list is never rewritten.
-                // Nothing was deleted, so there is nothing to undo.
-                self.deletedDraft = nil
-                defer { self.error = "delete failed: \(error)" }
-                guard claim.generation == self.openGeneration,
-                      self.chatID == claim.chatID, self.accountID == claim.accountID,
-                      let j = self.messages.firstIndex(where: { $0.id == id })
-                else {
-                    self.pendingDeletes.removeValue(forKey: id)
-                    self.deleteFailedIDs.insert(id)
-                    return
-                }
+                // Currency first: a superseded attempt (newer retry, a
+                // chat/account switch, a reopened list) stays silent — it
+                // must not clear the new thread's undo draft or flag the
+                // id failed there.
+                guard let claim = self.pendingDeletes[id], claim.token == token,
+                      claim.generation == self.openGeneration,
+                      self.chatID == claim.chatID, self.accountID == claim.accountID
+                else { return }
                 self.pendingDeletes.removeValue(forKey: id)
                 self.fadeTasks.removeValue(forKey: id)?.cancel()
-                self.messages[j] = Self.restoringAfterFailedDelete(before: before, current: self.messages[j])
+                // Not confirmed: the original bubble comes back (same
+                // row, fields intact) and the row offers Retry. Nothing
+                // was deleted, so there is nothing to undo — but only
+                // withdraw the draft this attempt armed (a newer delete's
+                // draft wins).
+                if !before.content.isEmpty,
+                   self.deletedDraft?.chatID == chat, self.deletedDraft?.text == before.content {
+                    self.deletedDraft = nil
+                }
+                self.error = "delete failed: \(error)"
+                if let j = self.messages.firstIndex(where: { $0.id == id }) {
+                    self.messages[j] = Self.restoringAfterFailedDelete(before: before, current: self.messages[j])
+                }
                 self.deleteFailedIDs.insert(id)
             }
         }
@@ -1904,11 +2045,19 @@ public final class ConversationStore: ObservableObject {
     private func scheduleTombstoneFade(id: String) {
         fadeTasks.removeValue(forKey: id)?.cancel()
         let nanos = tombstoneFadeNanos
+        let gen = openGeneration
+        let chat = chatID
+        let acct = accountID
         fadeTasks[id] = Task { [weak self] in
             try? await Task.sleep(nanoseconds: nanos)
             guard !Task.isCancelled, let self else { return }
             self.fadeTasks[id] = nil
-            guard self.messages.contains(where: { $0.id == id && $0.deleted }) else { return }
+            // A fade belongs to the thread that armed it: a chat/account
+            // switch (or reopened list) since disowns the timer.
+            guard gen == self.openGeneration,
+                  self.chatID == chat, self.accountID == acct,
+                  self.messages.contains(where: { $0.id == id && $0.deleted })
+            else { return }
             self.messages = Self.removing(id: id, from: self.messages)
         }
     }

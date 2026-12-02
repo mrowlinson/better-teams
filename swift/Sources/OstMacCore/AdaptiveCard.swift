@@ -41,11 +41,15 @@ public struct AdaptiveCard: Sendable, Equatable {
         public let wrap: Bool
         /// Element id (ToggleVisibility targets; "" when absent).
         public let id: String
+        /// msg-s10c: the card's initial `isVisible` (false = hidden
+        /// until a toggle shows it; the old parse dropped this, so
+        /// hidden elements rendered).
+        public let isVisible: Bool
 
         public init(
             text: String, size: Size = .default, weight: Weight = .default,
             color: Color = .default, isSubtle: Bool = false, wrap: Bool = false,
-            id: String = ""
+            id: String = "", isVisible: Bool = true
         ) {
             self.text = text
             self.size = size
@@ -54,6 +58,7 @@ public struct AdaptiveCard: Sendable, Equatable {
             self.isSubtle = isSubtle
             self.wrap = wrap
             self.id = id
+            self.isVisible = isVisible
         }
     }
 
@@ -69,9 +74,12 @@ public struct AdaptiveCard: Sendable, Equatable {
     public struct FactSet: Sendable, Equatable {
         public let id: String
         public let facts: [Fact]
-        public init(id: String = "", facts: [Fact]) {
+        /// msg-s10c: initial `isVisible` (see TextBlock).
+        public let isVisible: Bool
+        public init(id: String = "", facts: [Fact], isVisible: Bool = true) {
             self.id = id
             self.facts = facts
+            self.isVisible = isVisible
         }
     }
 
@@ -80,28 +88,37 @@ public struct AdaptiveCard: Sendable, Equatable {
         public let altText: String
         /// Element id (ToggleVisibility targets; "" when absent).
         public let id: String
-        public init(url: String, altText: String = "", id: String = "") {
+        /// msg-s10c: initial `isVisible` (see TextBlock).
+        public let isVisible: Bool
+        public init(url: String, altText: String = "", id: String = "", isVisible: Bool = true) {
             self.url = url
             self.altText = altText
             self.id = id
+            self.isVisible = isVisible
         }
     }
 
     public struct CardContainer: Sendable, Equatable {
         public let id: String
         public let items: [Element]
-        public init(id: String = "", items: [Element]) {
+        /// msg-s10c: initial `isVisible` (see TextBlock).
+        public let isVisible: Bool
+        public init(id: String = "", items: [Element], isVisible: Bool = true) {
             self.id = id
             self.items = items
+            self.isVisible = isVisible
         }
     }
 
     public struct CardColumns: Sendable, Equatable {
         public let id: String
         public let columns: [[Element]]
-        public init(id: String = "", columns: [[Element]]) {
+        /// msg-s10c: initial `isVisible` (see TextBlock).
+        public let isVisible: Bool
+        public init(id: String = "", columns: [[Element]], isVisible: Bool = true) {
             self.id = id
             self.columns = columns
+            self.isVisible = isVisible
         }
     }
 
@@ -113,6 +130,18 @@ public struct AdaptiveCard: Sendable, Equatable {
         case container(CardContainer)
         /// Shallow column set: each column holds leaves only.
         case columns(CardColumns)
+
+        /// Parsed initial visibility (ToggleVisibility mutates the
+        /// view's hidden set, not this flag).
+        public var isVisible: Bool {
+            switch self {
+            case .text(let t): return t.isVisible
+            case .facts(let s): return s.isVisible
+            case .image(let i): return i.isVisible
+            case .container(let c): return c.isVisible
+            case .columns(let c): return c.isVisible
+            }
+        }
     }
 
     public struct OpenURLAction: Sendable, Equatable {
@@ -269,7 +298,9 @@ public struct AdaptiveCard: Sendable, Equatable {
     /// parses each message once per content change instead of 2-3x
     /// per body-eval (cards + fallback gating + placeholder check).
     public static func cards(fromRaw raw: String?) -> [AdaptiveCard] {
-        guard let raw else { return [] }
+        // msg-s10c: hostile-blob byte bound before any parse; oversize
+        // raws yield nothing and are never retained as cache keys.
+        guard let raw, raw.utf8.count <= maxRawBytes else { return [] }
         cardsLock.lock()
         if let hit = cardsCache[raw] {
             cardsLock.unlock()
@@ -279,8 +310,13 @@ public struct AdaptiveCard: Sendable, Equatable {
         let out = cardsUncached(fromRaw: raw)
         cardsLock.lock()
         cardsComputes += 1
-        if cardsCache.count >= maxCardCacheEntries { cardsCache.removeAll() }
+        let bytes = raw.utf8.count
+        if cardsCache.count >= maxCardCacheEntries || cacheBytes + bytes > maxCacheBytes {
+            cardsCache.removeAll()
+            cacheBytes = 0
+        }
         cardsCache[raw] = out
+        cacheBytes += bytes
         cardsLock.unlock()
         return out
     }
@@ -290,12 +326,26 @@ public struct AdaptiveCard: Sendable, Equatable {
               let data = raw.data(using: .utf8),
               let json = try? JSONSerialization.jsonObject(with: data)
         else { return [] }
-        return cardObjects(from: json).compactMap { parse(card: $0) }.prefix(10).map { $0 }
+        // msg-s10c: cap-then-parse, not parse-all-then-prefix: at most
+        // maxCards parses no matter how many attachments arrive.
+        return Array(cardObjects(from: json).lazy
+            .compactMap { parse(card: $0) }
+            .prefix(maxCards))
     }
 
     static let maxCardCacheEntries = 1000
+    /// msg-s10c: pre-work input bound (maxCards parses per raw) +
+    /// byte-budgeted cache (raws are entire messages, incl. personal
+    /// content — never unbounded).
+    static let maxCards = 10
+    static let maxRawBytes = 256 * 1024
+    static let maxCacheBytes = 4 * 1024 * 1024
+    /// Rendered-link + image string budgets (hostile-blob caps).
+    static let maxURLLength = 2048
+    static let maxAltText = 500
     private static let cardsLock = NSLock()
     private static var cardsCache: [String: [AdaptiveCard]] = [:]
+    private static var cacheBytes = 0
 
     /// Actual parses, excluding cache hits (perf-guard tests only).
     static var cardsComputes = 0
@@ -305,7 +355,18 @@ public struct AdaptiveCard: Sendable, Equatable {
         cardsLock.lock()
         defer { cardsLock.unlock() }
         cardsCache.removeAll()
+        cacheBytes = 0
         cardsComputes = 0
+    }
+
+    /// Drop the cached parses (logout/account-switch purge: cached raws
+    /// are personal content). The compute counter is test-only state
+    /// and survives.
+    public static func purgeCache() {
+        cardsLock.lock()
+        defer { cardsLock.unlock() }
+        cardsCache.removeAll()
+        cacheBytes = 0
     }
 
     /// Bare card dicts from any envelope shape: message envelope
@@ -351,15 +412,21 @@ public struct AdaptiveCard: Sendable, Equatable {
         }
         var actions: [CardAction] = []
         var approval: ApprovalLink?
-        for raw in ((obj["actions"] as? [Any]) ?? []).prefix(maxActions) {
+        // msg-s10c: maxActions caps ALL actions on the card — per-set
+        // prefixes alone are not a card cap (so no prefix here: the
+        // guard owns the stop and marks fallback for unexamined rest).
+        for raw in (obj["actions"] as? [Any]) ?? [] {
+            guard actions.count < maxActions else { fallback = true; break }
             parseAction(raw, actions: &actions, fallback: &fallback, depth: depth, approval: &approval)
         }
         // ActionSet elements may carry actions too (shallow).
         for raw in ((obj["body"] as? [Any]) ?? []).prefix(maxBody) {
+            guard actions.count < maxActions else { fallback = true; break }
             if let el = raw as? [String: Any],
                (el["type"] as? String)?.lowercased() == "actionset"
             {
-                for sub in ((el["actions"] as? [Any]) ?? []).prefix(maxActions) {
+                for sub in (el["actions"] as? [Any]) ?? [] {
+                    guard actions.count < maxActions else { fallback = true; break }
                     parseAction(sub, actions: &actions, fallback: &fallback, depth: depth, approval: &approval)
                 }
             }
@@ -403,12 +470,42 @@ public struct AdaptiveCard: Sendable, Equatable {
         return out
     }
 
+    /// Ids of elements with initial `isVisible == false` (own scope).
+    /// msg-s10c: the view seeds its hidden set from these, so hidden
+    /// elements never render visible before the first toggle.
+    public var initiallyHiddenIDs: Set<String> {
+        var out = Set<String>()
+        func walk(_ el: Element) {
+            switch el {
+            case .text(let t):
+                if !t.id.isEmpty, !t.isVisible { out.insert(t.id) }
+            case .facts(let s):
+                if !s.id.isEmpty, !s.isVisible { out.insert(s.id) }
+            case .image(let i):
+                if !i.id.isEmpty, !i.isVisible { out.insert(i.id) }
+            case .container(let c):
+                if !c.id.isEmpty, !c.isVisible { out.insert(c.id) }
+                c.items.forEach(walk)
+            case .columns(let c):
+                if !c.id.isEmpty, !c.isVisible { out.insert(c.id) }
+                c.columns.forEach { $0.forEach(walk) }
+            }
+        }
+        body.forEach(walk)
+        return out
+    }
+
     /// One body element. Nested (inside Container/Column): leaves only;
-    /// deeper containers/sets drop. Input.* marks fallback, never parses.
+    /// deeper containers/sets drop WITH a fallback signal (Teams still
+    /// owns what we cannot render). Input.* marks fallback, never
+    /// parses. `isVisible: false` elements parse hidden (the view seeds
+    /// its hidden set from them) instead of rendering visible.
     static func parseElement(_ value: Any, nested: Bool, fallback: inout Bool) -> Element? {
         guard let obj = value as? [String: Any],
               let type = (obj["type"] as? String)?.lowercased()
         else { return nil }
+        // msg-s10c: initial visibility is modeled, not dropped.
+        let visible = obj["isVisible"] as? Bool ?? true
         switch type {
         case "textblock":
             guard let text = nonEmptyString(obj["text"]) else { return nil }
@@ -418,12 +515,19 @@ public struct AdaptiveCard: Sendable, Equatable {
                 color: color(of: obj),
                 isSubtle: obj["isSubtle"] as? Bool ?? false,
                 wrap: obj["wrap"] as? Bool ?? false,
-                id: elementID(obj)))
+                id: elementID(obj), isVisible: visible))
         case "image":
-            guard let url = nonEmptyString(obj["url"]) else { return nil }
+            guard let url = nonEmptyString(obj["url"]),
+                  url.count <= maxURLLength
+            else {
+                fallback = true
+                return nil
+            }
+            let alt = (obj["altText"] as? String ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
             return .image(CardImage(
-                url: url, altText: (obj["altText"] as? String ?? ""),
-                id: elementID(obj)))
+                url: url, altText: String(alt.prefix(maxAltText)),
+                id: elementID(obj), isVisible: visible))
         case "factset":
             let facts = ((obj["facts"] as? [Any]) ?? []).prefix(maxFacts).compactMap { raw -> Fact? in
                 guard let f = raw as? [String: Any],
@@ -434,22 +538,25 @@ public struct AdaptiveCard: Sendable, Equatable {
                     title: String(title.prefix(maxText)),
                     value: String(value.prefix(maxText)))
             }
-            return facts.isEmpty ? nil : .facts(FactSet(id: elementID(obj), facts: facts))
+            return facts.isEmpty ? nil : .facts(FactSet(id: elementID(obj), facts: facts, isVisible: visible))
         case "container":
-            guard !nested else { return nil }
+            // msg-s10c: a nested container is content we drop — the
+            // fallback row keeps Teams owning it.
+            guard !nested else { fallback = true; return nil }
             let items = ((obj["items"] as? [Any]) ?? []).prefix(maxBody).compactMap {
                 parseElement($0, nested: true, fallback: &fallback)
             }
-            return .container(CardContainer(id: elementID(obj), items: items))
+            return .container(CardContainer(id: elementID(obj), items: items, isVisible: visible))
         case "columnset":
-            guard !nested else { return nil }
+            // msg-s10c: same fallback signal for nested sets.
+            guard !nested else { fallback = true; return nil }
             let cols = ((obj["columns"] as? [Any]) ?? []).prefix(maxColumns).map { raw -> [Element] in
                 guard let col = raw as? [String: Any] else { return [] }
                 return ((col["items"] as? [Any]) ?? []).prefix(maxBody).compactMap {
                     parseElement($0, nested: true, fallback: &fallback)
                 }
             }
-            return .columns(CardColumns(id: elementID(obj), columns: cols))
+            return .columns(CardColumns(id: elementID(obj), columns: cols, isVisible: visible))
         case "actionset":
             // Actions mined in parse(card:); no body element.
             return nil
@@ -475,11 +582,20 @@ public struct AdaptiveCard: Sendable, Equatable {
         switch type {
         case "action.openurl":
             guard let url = nonEmptyString(obj["url"] ?? obj["uri"]),
-                  AdaptiveCard.linkTarget(for: url) != nil
-            else { return }
-            let title = nonEmptyString(obj["title"]) ?? url
-            actions.append(.openURL(OpenURLAction(
-                title: String(title.prefix(140)), url: url)))
+                  url.count <= maxURLLength
+            else { fallback = true; return }
+            if AdaptiveCard.linkTarget(for: url) != nil {
+                let title = nonEmptyString(obj["title"]) ?? url
+                actions.append(.openURL(OpenURLAction(
+                    title: String(title.prefix(140)), url: url)))
+            } else if URL(string: url)?.scheme?.lowercased() == "http" {
+                // msg-s10c: an http link is real web navigation our
+                // opener can't take — Teams owns it (fallback), not a
+                // dead button. Non-web schemes stay silently dropped
+                // (test-pinned: not fallback-worthy on their own).
+                fallback = true
+            }
+            // else: silent drop (non-web scheme, unparseable target).
         case "action.submit":
             let title = nonEmptyString(obj["title"]) ?? "Submit"
             mineApproval(from: obj["data"], approval: &approval)
@@ -574,10 +690,13 @@ public struct AdaptiveCard: Sendable, Equatable {
         return String(s.prefix(maxElementID))
     }
 
-    /// http(s)-only link target (nil for any other scheme).
+    /// https-only link target (nil for any other scheme): the one
+    /// parse/render capability gate — CardLinks.open only opens https,
+    /// so parsing a broader set would mint dead buttons. An http card
+    /// link marks fallback instead (Teams owns it).
     public static func linkTarget(for raw: String) -> URL? {
         guard let url = URL(string: raw),
-              url.scheme == "http" || url.scheme == "https"
+              url.scheme == "https"
         else { return nil }
         return url
     }

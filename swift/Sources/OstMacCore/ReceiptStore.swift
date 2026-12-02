@@ -31,6 +31,15 @@ public final class ReceiptStore: ObservableObject {
     /// sign-out). In-flight sends captured theirs and ignore their
     /// completion when it no longer matches (C14).
     private var session = 0
+    /// Account identity reader (default: the active profile). Captured
+    /// at send time; a send fires only while it still matches, so a
+    /// queued send never uses the next account's transport (C14).
+    private let profile: @Sendable () -> String
+    /// Newest position with a send currently in flight per thread. A
+    /// send never fires while a newer-or-equal one is airborne, so
+    /// parallel taps cannot land out of order (pre-server monotonicity;
+    /// the post-server newest-wins adoption below stays as backstop).
+    private var inflight: [String: String] = [:]
 
     /// Ghost-mode gate (f1-ghost): when set and suppressing receipts,
     /// `sendReadPosition` counts a suppression and sends nothing
@@ -46,7 +55,8 @@ public final class ReceiptStore: ObservableObject {
     /// (nonisolated) inits; all members stay main-actor-isolated.
     public nonisolated init(
         sender: (@Sendable (String, String) throws -> Void)? = nil,
-        fetcher: (@Sendable (String) throws -> [ReadReceipt])? = nil
+        fetcher: (@Sendable (String) throws -> [ReadReceipt])? = nil,
+        profile: (@Sendable () -> String)? = nil
     ) {
         self.sender = sender ?? { chatID, messageID in
             _ = try RustCore.markRead(chatID: chatID, messageID: messageID)
@@ -54,6 +64,7 @@ public final class ReceiptStore: ObservableObject {
         self.fetcher = fetcher ?? { threadID in
             try RustCore.receipts(threadID: threadID).receipts
         }
+        self.profile = profile ?? { CoreLocal.activeProfileID() }
     }
 
     /// Threads with at least one peer position (Diagnostics count).
@@ -125,10 +136,23 @@ public final class ReceiptStore: ObservableObject {
         }
         let send = sender
         let sessionAtSend = session
+        let account = profile()
+        // Pre-server monotonicity: never fire while a newer-or-equal
+        // send is airborne (parallel taps land in order); the
+        // post-server newest-wins adoption below stays as backstop.
+        if let cur = inflight[chat], !Self.isNewerPosition(latest, than: cur) { return }
+        inflight[chat] = latest
         Task {
+            // Owner bind at execution: a switch queued ahead of this
+            // send must not fire it under the next account.
+            guard account == self.profile() else {
+                if self.inflight[chat] == latest { self.inflight[chat] = nil }
+                return
+            }
             do {
                 try await Task.blocking { try send(chat, latest) }.value
                 guard sessionAtSend == self.session else { return }
+                if self.inflight[chat] == latest { self.inflight[chat] = nil }
                 // Newest wins: a newer send may have landed while this
                 // one was in flight (C14 monotonic).
                 if Self.isNewerPosition(latest, than: self.sent[chat]) {
@@ -136,6 +160,7 @@ public final class ReceiptStore: ObservableObject {
                 }
             } catch {
                 guard sessionAtSend == self.session else { return }
+                if self.inflight[chat] == latest { self.inflight[chat] = nil }
                 self.lastError = "read position failed: \(error)"
             }
         }
@@ -166,11 +191,18 @@ public final class ReceiptStore: ObservableObject {
         let thread = threadID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !thread.isEmpty else { return }
         let fetch = fetcher
+        // Generation + owner bind: a stale fetch (switch/sign-out while
+        // airborne) adopts nothing and reports nothing.
+        let sessionAtFetch = session
+        let account = profile()
         Task {
+            guard account == self.profile() else { return }
             do {
                 let list = try await Task.blocking { try fetch(thread) }.value
+                guard sessionAtFetch == self.session else { return }
                 self.apply(threadID: thread, receipts: list)
             } catch {
+                guard sessionAtFetch == self.session else { return }
                 self.lastError = "receipts failed: \(error)"
             }
         }
@@ -266,6 +298,7 @@ public final class ReceiptStore: ObservableObject {
     /// Bumps the session so in-flight sends ignore their completion.
     public func clear() {
         session += 1
+        inflight.removeAll()
         guard !map.isEmpty || !sent.isEmpty || lastError != nil else { return }
         map.removeAll()
         sent.removeAll()

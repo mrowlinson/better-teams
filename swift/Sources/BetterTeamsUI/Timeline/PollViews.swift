@@ -11,15 +11,17 @@ import SwiftUI
 @MainActor
 final class PollBallotModel: ObservableObject {
     let messageID: String
+    let chatID: String?
     let poll: Poll?
     @Published var myVote: Set<String> = []
     @Published var tally: [(option: PollOption, votes: Int)] = []
     @Published var voters = 0
     @Published var error: String?
 
-    init(messageID: String, content: String, raw: String?) {
+    init(messageID: String, content: String, raw: String?, chatID: String? = nil) {
         self.messageID = messageID
-        self.poll = PollRegistry.resolve(messageID: messageID, content: content, raw: raw)
+        self.chatID = chatID
+        self.poll = PollRegistry.resolve(messageID: messageID, content: content, raw: raw, chatID: chatID)
         refresh()
         // Votes are device-local until the server invoke lands: any
         // registry change (this bubble or another voter) re-reads.
@@ -30,9 +32,9 @@ final class PollBallotModel: ObservableObject {
 
     func refresh() {
         guard let poll else { return }
-        myVote = PollRegistry.myVote(messageID: messageID)
-        tally = PollRegistry.tally(messageID: messageID) ?? poll.options.map { ($0, 0) }
-        voters = PollRegistry.ballotCount(messageID: messageID)
+        myVote = PollRegistry.myVote(messageID: messageID, chatID: chatID)
+        tally = PollRegistry.tally(messageID: messageID, chatID: chatID) ?? poll.options.map { ($0, 0) }
+        voters = PollRegistry.ballotCount(messageID: messageID, chatID: chatID)
     }
 
     /// Toggle one option: single-choice replaces, multi-choice flips
@@ -51,7 +53,7 @@ final class PollBallotModel: ObservableObject {
             next = [optionID]
         }
         do {
-            try PollRegistry.vote(messageID: messageID, optionIDs: next)
+            try PollRegistry.vote(messageID: messageID, optionIDs: next, chatID: chatID)
         } catch let e as PollVoteError {
             error = e.rawValue
             return
@@ -68,14 +70,16 @@ struct PollCardBlock: View {
     let messageID: String
     let content: String
     let raw: String?
+    let chatID: String?
     @StateObject private var model: PollBallotModel
 
-    init(messageID: String, content: String, raw: String?) {
+    init(messageID: String, content: String, raw: String?, chatID: String? = nil) {
         self.messageID = messageID
         self.content = content
         self.raw = raw
+        self.chatID = chatID
         _model = StateObject(wrappedValue: PollBallotModel(
-            messageID: messageID, content: content, raw: raw))
+            messageID: messageID, content: content, raw: raw, chatID: chatID))
     }
 
     var body: some View {
@@ -189,6 +193,14 @@ private struct PollOptionRow: View {
 
 // MARK: - Create sheet
 
+/// One editable poll option: a stable identity so removing a row
+/// keeps every surviving row's text (positional `$options[i]`
+/// bindings shifted later rows' text into the removed row's field).
+struct PollOptionDraft: Identifiable, Equatable {
+    let id = UUID()
+    var text = ""
+}
+
 /// New-poll sheet: question field, option rows (add/remove), a
 /// multiple-choice toggle, and inline validation. Create posts through
 /// `ConversationStore.sendPoll` and dismisses.
@@ -196,9 +208,12 @@ struct PollComposerSheet: View {
     @ObservedObject var conv: ConversationStore
     @Environment(\.dismiss) private var dismiss
     @State private var question = ""
-    @State private var options = ["", ""]
+    @State private var options = [PollOptionDraft(), PollOptionDraft()]
     @State private var allowMultiple = false
     @State private var error: String?
+
+    /// Draft texts in row order (stable per-row identity above).
+    var optionTexts: [String] { options.map(\.text) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -206,26 +221,26 @@ struct PollComposerSheet: View {
                 .font(.headline)
             TextField("Question", text: $question)
                 .textFieldStyle(.roundedBorder)
-            ForEach(options.indices, id: \.self) { i in
+            ForEach($options) { $option in
                 HStack(spacing: 8) {
-                    TextField("Option \(i + 1)", text: $options[i])
+                    TextField("Option", text: $option.text)
                         .textFieldStyle(.roundedBorder)
                     if options.count > 2 {
                         Button {
-                            options.remove(at: i)
+                            options.removeAll { $0.id == option.id }
                             error = nil
                         } label: {
                             Image(systemName: "minus.circle")
                         }
                         .buttonStyle(.borderless)
-                        .help("Remove option \(i + 1).")
-                        .accessibilityLabel("Remove option \(i + 1).")
+                        .help("Remove option.")
+                        .accessibilityLabel("Remove option.")
                     }
                 }
             }
             if options.count < PollValidation.maxOptions {
                 Button {
-                    options.append("")
+                    options.append(PollOptionDraft())
                 } label: {
                     Label("Add Option", systemImage: "plus.circle")
                 }
@@ -252,11 +267,11 @@ struct PollComposerSheet: View {
     }
 
     private func create() {
-        if let failure = PollValidation.validate(question: question, options: options) {
+        if let failure = PollValidation.validate(question: question, options: optionTexts) {
             error = failure
             return
         }
-        guard conv.sendPoll(question: question, options: options, allowMultiple: allowMultiple) != nil
+        guard conv.sendPoll(question: question, options: optionTexts, allowMultiple: allowMultiple) != nil
         else {
             error = "Couldn't post that poll."
             return

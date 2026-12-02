@@ -51,8 +51,11 @@ public struct ReadViewGate: Sendable, Equatable {
 
 @MainActor
 public final class ReadSync: ObservableObject {
-    /// Writes one conversation property: (chatID, name, JSON body).
-    public typealias Writer = @Sendable (String, String, Data) throws -> Void
+    /// Writes one conversation property: (chatID, name, JSON body,
+    /// bound account). The account travels with the write so the
+    /// transport mints the owner's token — it never rereads the active
+    /// profile on the worker.
+    public typealias Writer = @Sendable (String, String, Data, String) throws -> Void
 
     /// Newest arrival time (ms) each chat is known read through: our own
     /// sends plus the horizons the chat list carried. A view at or behind
@@ -121,7 +124,9 @@ public final class ReadSync: ObservableObject {
 
     public nonisolated init(writer: Writer? = nil, now: (@Sendable () -> Int64)? = nil,
                             profile: (@Sendable () -> String)? = nil) {
-        self.writer = writer ?? { chat, name, body in try ReadSync.livePut(chatID: chat, name: name, body: body) }
+        self.writer = writer ?? { chat, name, body, account in
+            try ReadSync.livePut(chatID: chat, name: name, body: body, profile: account)
+        }
         self.now = now ?? { Int64((Date().timeIntervalSince1970 * 1000).rounded()) }
         self.profile = profile ?? { CoreLocal.activeProfileID() }
     }
@@ -171,8 +176,11 @@ public final class ReadSync: ObservableObject {
         "\(arrivalMs);\(nowMs);\(clientID(clientMessageID))"
     }
 
+    /// One ms behind the newest arrival (checked: saturates at 0, never
+    /// traps — Swift `Int64` subtraction traps on underflow).
     public nonisolated static func bookmarkValue(arrivalMs: Int64, nowMs: Int64, clientMessageID: String?) -> String {
-        "\(max(0, arrivalMs - 1));\(nowMs);\(clientID(clientMessageID))"
+        let (behind, overflow) = arrivalMs.subtractingReportingOverflow(1)
+        return "\(overflow ? 0 : max(0, behind));\(nowMs);\(clientID(clientMessageID))"
     }
 
     public nonisolated static func clearedBookmark(nowMs: Int64) -> String { "0;\(nowMs);0" }
@@ -256,7 +264,12 @@ public final class ReadSync: ObservableObject {
             try await write(chat, [("consumptionHorizonBookmark", Self.body("consumptionHorizonBookmark", value))],
                             session: sessionAtEnqueue, account: account)
         } catch {
-            if holdWhileOpen { holds[chat] = heldBefore }
+            // Restore the hold only while this session still owns the
+            // state; after a reset the hold map belongs to the new
+            // session and a stale restore would resurrect it.
+            if holdWhileOpen, sessionAtEnqueue == session, account == profile() {
+                holds[chat] = heldBefore
+            }
             throw error
         }
         bookmarked.insert(chat)
@@ -274,7 +287,16 @@ public final class ReadSync: ObservableObject {
     public func deleteChat(chatID: String, lastMessageMs: Int64?) async throws {
         let chat = chatID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !chat.isEmpty else { return }
-        let at = lastMessageMs.map { $0 + 1 } ?? now()
+        // Checked: Swift `Int64` addition traps on overflow; a cleared
+        // history through `.max` stays `.max` instead of trapping.
+        // No stamp (`nil`) still means "through right now".
+        let at: Int64
+        if let ms = lastMessageMs {
+            let (next, overflow) = ms.addingReportingOverflow(1)
+            at = overflow ? Int64.max : next
+        } else {
+            at = now()
+        }
         // Bound synchronously: this await may resume after a reset.
         let sessionAtEnqueue = session
         let account = profile()
@@ -314,10 +336,14 @@ public final class ReadSync: ObservableObject {
         return Task {
             do {
                 try await self.write(chat, list, horizon: arrival,
-                                     session: sessionAtEnqueue, account: account)
+                                     session: sessionAtEnqueue, account: account,
+                                     automatic: true)
                 if clearBookmark { self.bookmarked.remove(chat) }
             } catch {
                 guard !(error is StaleReadSession) else { return }
+                // A gated automatic send keeps its claim (desiredView
+                // stays queued; the next view resends it).
+                guard !(error is PrivacySuppressed) else { return }
                 // A resend (R6) that already landed keeps its claim.
                 guard (self.horizonSent[chat] ?? 0) < arrival else { return }
                 if self.readThrough[chat] == arrival { self.readThrough[chat] = before }
@@ -346,6 +372,14 @@ public final class ReadSync: ObservableObject {
         public init() {}
     }
 
+    /// An automatic (view-driven) write gated AT EXECUTION by ghost
+    /// mode or the receipts toggle: nothing was written, nothing is
+    /// rolled back, and the desired position stays queued for the next
+    /// view. Explicit menu actions never produce this error.
+    public struct PrivacySuppressed: Error, Equatable {
+        public init() {}
+    }
+
     /// One serial chain per chat. A horizon write (`horizon` = its arrival
     /// ms) is dropped when Teams already has, or a newer one is queued
     /// behind, a later position: positions only move forward. The chain
@@ -353,13 +387,20 @@ public final class ReadSync: ObservableObject {
     /// caller — `write` itself may run after a reset); `perform` refuses
     /// to write under a newer one (C14).
     private func write(_ chat: String, _ list: [(String, Data)], horizon: Int64? = nil,
-                       session sessionAtEnqueue: Int, account: String) async throws {
+                       session sessionAtEnqueue: Int, account: String,
+                       automatic: Bool = false) async throws {
+        // Bound BEFORE mutating: a stale link must not move the queued
+        // marker before perform rejects it.
+        guard sessionAtEnqueue == session, account == profile() else {
+            throw StaleReadSession()
+        }
         if let h = horizon { horizonQueued[chat] = max(horizonQueued[chat] ?? 0, h) }
         let prev = chains[chat]
         let job = Task<Result<Void, Error>, Never> { [self] in
             await prev?.value
             return await perform(chat, list, horizon: horizon,
-                                 session: sessionAtEnqueue, account: account)
+                                 session: sessionAtEnqueue, account: account,
+                                 automatic: automatic)
         }
         let token = UUID()
         chainTokens[chat] = token
@@ -380,16 +421,32 @@ public final class ReadSync: ObservableObject {
     /// succeeds. A bookmark failure therefore keeps its retry instead
     /// of losing the write.
     private func perform(_ chat: String, _ list: [(String, Data)], horizon: Int64?,
-                         session sessionAtEnqueue: Int, account: String) async -> Result<Void, Error> {
+                         session sessionAtEnqueue: Int, account: String,
+                         automatic: Bool = false) async -> Result<Void, Error> {
         guard sessionAtEnqueue == session, account == profile() else {
             return .failure(StaleReadSession())
+        }
+        if automatic {
+            // Execution-time privacy: ghost mode or the receipts toggle
+            // may have flipped between enqueue and this PUT. A gated
+            // automatic send writes nothing, rolls nothing back, and
+            // stays queued — the next view resends it. Explicit menu
+            // actions (automatic == false) are the owner's intent and
+            // always send.
+            if let ghost, ghost.shouldSuppressReceipts {
+                ghost.noteSuppressedReceipt()
+                return .failure(PrivacySuppressed())
+            }
+            if let privacy, !privacy.sendReadReceipts {
+                return .failure(PrivacySuppressed())
+            }
         }
         let w = writer
         do {
             for (name, body) in list {
                 if name == "consumptionhorizon", let h = horizon,
                    h < (horizonSent[chat] ?? 0) || h < (horizonQueued[chat] ?? 0) { continue }
-                try await Task.blocking { try w(chat, name, body) }.value
+                try await Task.blocking { try w(chat, name, body, account) }.value
                 guard sessionAtEnqueue == session, account == profile() else {
                     return .failure(StaleReadSession())
                 }
@@ -406,6 +463,15 @@ public final class ReadSync: ObservableObject {
             return .success(())
         } catch {
             guard !(error is StaleReadSession) else { return .failure(error) }
+            // A gated automatic send keeps its claim: the desired view
+            // stays queued (the next view resends it) with no marker or
+            // diagnostics churn.
+            if error is PrivacySuppressed { return .failure(error) }
+            // A rotation that landed mid-write owns the state now: no
+            // rollback, no retry, no error under the new session.
+            guard sessionAtEnqueue == session, account == profile() else {
+                return .failure(StaleReadSession())
+            }
             if let h = horizon, horizonQueued[chat] == h { horizonQueued[chat] = horizonSent[chat] ?? 0 }
             lastError = "read state: \(error)"
             if horizon != nil { scheduleRetry(chat, session: sessionAtEnqueue, account: account) }
@@ -457,7 +523,8 @@ public final class ReadSync: ObservableObject {
         retries += 1
         do {
             try await write(chat, pairs(arrival: d.arrival, clientID: d.clientID, clearBookmark: d.clearBookmark),
-                            horizon: d.arrival, session: sessionAtEnqueue, account: account)
+                            horizon: d.arrival, session: sessionAtEnqueue, account: account,
+                            automatic: true)
             readThrough[chat] = max(readThrough[chat] ?? 0, d.arrival)
             if d.clearBookmark { bookmarked.remove(chat) }
         } catch {
@@ -471,10 +538,14 @@ public final class ReadSync: ObservableObject {
     // MARK: live transport
 
     /// PUT one conversation property on the chat service (skype token).
-    nonisolated static func livePut(chatID: String, name: String, body: Data) throws {
+    /// The token is minted for the bound `profile`, never the ambient
+    /// active profile: a queued write keeps its owner's credential even
+    /// when the account flips before the worker runs.
+    nonisolated static func livePut(chatID: String, name: String, body: Data,
+                                    profile: String = CoreLocal.activeProfileID()) throws {
         let ctx = try CoreReads.production()
         let (skype, slots) = try CoreReads.skypeToken(
-            profile: CoreLocal.activeProfileID(), code: "read_state", ctx: ctx)
+            profile: profile, code: "read_state", ctx: ctx)
         guard let url = validatedPropertyURL(
             base: CoreReads.chatServiceURL(slots), chatID: chatID, name: name) else {
             throw CoreCallError.failed("read_state: bad chat id")
@@ -489,26 +560,25 @@ public final class ReadSync: ObservableObject {
     }
 
     /// Chat service property URL (id path-escaped; ids carry only `:`,
-    /// `@`, `.`, `_` — anything shaped like a breakout (`/ ? # \`)
-    /// yields "" so callers fail closed instead of PUTing elsewhere).
+    /// `@`, `.`, `_` — anything shaped like a breakout (`/ ? # \`,
+    /// dot segments) yields "" so callers fail closed instead of
+    /// PUTing elsewhere). Built by the single component builder, like
+    /// every other credentialed URL.
     public nonisolated static func propertyURL(base: String, chatID: String, name: String) -> String {
-        let b = base.hasSuffix("/") ? String(base.dropLast()) : base
-        guard let id = CredentialedOrigin.pathSegment(chatID) else { return "" }
-        return "\(b)/v1/users/ME/conversations/\(id)/properties?name=\(name)"
+        validatedPropertyURL(base: base, chatID: chatID, name: name)?.absoluteString ?? ""
     }
 
-    /// S1: origin-gated property URL. The chat-service base is
-    /// server-provided (region JSON) — re-checked at every send; nil
-    /// when the origin is not the chat service or the id breaks out.
+    /// S1: origin- and shape-gated property URL. The chat-service base
+    /// is server-provided (region JSON) — re-checked at every send, and
+    /// rejected when it carries its own query/fragment; nil when the
+    /// origin is not the chat service or the id breaks out. The property
+    /// name rides as a real query item, never string interpolation.
     public nonisolated static func validatedPropertyURL(
         base: String, chatID: String, name: String
     ) -> URL? {
-        var b = base
-        while b.hasSuffix("/") { b.removeLast() }
-        guard (try? CredentialedOrigin.validated(b, for: .chatService)) != nil,
-              let id = CredentialedOrigin.pathSegment(chatID),
-              let url = URL(string: "\(b)/v1/users/ME/conversations/\(id)/properties?name=\(name)")
-        else { return nil }
-        return url
+        CoreReads.serviceURL(
+            base: base, service: .chatService,
+            path: ["v1", "users", "ME", "conversations", chatID, "properties"],
+            query: [("name", name)])
     }
 }

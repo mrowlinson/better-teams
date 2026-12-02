@@ -1920,6 +1920,10 @@ public final class AppState: ObservableObject {
         contacts.resetForAccount(pinKey: ContactsStore.pinKey(for: id))
         shared.resetForAccount()
         messageSearch.clear() // gap-g6g7: stale hits never cross accounts
+        // msg-s10c: card caches key entire raw messages (personal
+        // content) — purge on account switch/removal too.
+        AdaptiveCard.purgeCache()
+        CardActions.purgeCache()
         copilot.newChat() // A4: the Copilot thread belongs to one account
         catchUp.invalidateForAccountChange() // A4/ai1: session + per-period texts are per-account
         catchUpDigest.resetForAccount() // A4: threads/entries are per-account
@@ -3662,7 +3666,7 @@ public final class AppState: ObservableObject {
         }
         // TEAMSYNC: a post in a channel the tree doesn't know means a
         // channel was added (or a team joined) elsewhere.
-        if msg.chatID.hasSuffix("@thread.tacv2"),
+        if ChannelTabsStore.isChannelID(msg.chatID),
            !teams.teams.contains(where: { $0.channels.contains { $0.channelId == msg.chatID } }) {
             teamsSync.kick()
         }
@@ -4752,6 +4756,10 @@ public final class AppState: ObservableObject {
                 catchUp.invalidateForAccountChange()
                 catchUpDigest.invalidateForAccountChange()
                 actionItems.invalidateForAccountChange()
+                // msg-s10c: card caches key entire raw messages (personal
+                // content) — purge on explicit sign-out.
+                AdaptiveCard.purgeCache()
+                CardActions.purgeCache()
             }
             unread.markAllRead() // om-notifbadge: counts clear on sign-out
             mentions.markAllRead() // om-mention-alerts: flags + dock clear on sign-out

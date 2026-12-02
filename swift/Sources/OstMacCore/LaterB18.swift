@@ -61,8 +61,12 @@ public enum DeviceAuth {
         private static var epoch: [String: UInt64] = [:]
 
         /// True when the session's device code has lapsed (overflow-safe).
+        /// The boundary is inclusive (`>=`): at `createdAt + expiresIn`
+        /// the code is dead. A clock that moved backward (`now <
+        /// createdAt`) also reads expired — fail closed instead of
+        /// extending the session.
         static func expired(_ p: Pending, now: UInt64) -> Bool {
-            now >= p.createdAt && now - p.createdAt > p.expiresIn
+            now < p.createdAt || now - p.createdAt >= p.expiresIn
         }
 
         /// Register a pending session. A new start supersedes other pending
@@ -213,6 +217,17 @@ public enum DeviceAuth {
     /// regardless; this only keeps a hostile interval out of the sleep.
     static let maxInterval: UInt64 = 3600
 
+    /// Cap for the stored device-code lifetime. The returned `expires_in`
+    /// Int was already clamped; the session itself was not, so an absurd
+    /// server value kept the session (and its prune immunity) alive
+    /// indefinitely. Lifetimes past this are a server error, not a lease.
+    static let maxExpiresIn: UInt64 = 3600
+
+    /// Clamp a server lifetime into a sane session bound.
+    static func clampedExpiresIn(_ v: UInt64) -> UInt64 {
+        min(v, maxExpiresIn)
+    }
+
     /// Clamp a server interval into a sane poll cadence.
     static func clampedInterval(_ v: UInt64) -> UInt64 {
         min(max(v, 1), maxInterval)
@@ -222,6 +237,21 @@ public enum DeviceAuth {
     /// trapping on absurd server values.
     static func checkedInt(_ v: UInt64, fallback: Int) -> Int {
         v <= UInt64(Int.max) ? Int(v) : fallback
+    }
+
+    /// Terminal device-flow refusals worth naming (RFC 8628 §3.5 plus
+    /// the common verification-code failures). The poll `error` field is
+    /// server-controlled: anything outside this set maps to the fixed
+    /// `unknown` category instead of a character-filtered echo (a filter
+    /// passes secrets through; a category cannot).
+    private static let terminalCodes: Set<String> = [
+        "access_denied", "expired_token", "bad_verification_code",
+        "code_expired", "invalid_grant", "invalid_request",
+        "unauthorized_client",
+    ]
+
+    static func terminalCategory(_ code: String) -> String {
+        terminalCodes.contains(code) ? code : "unknown"
     }
 
     /// Strict application/x-www-form-urlencoded encoding: every byte
@@ -306,9 +336,13 @@ public enum DeviceAuth {
             )
         }
         func get(_ k: String) throws -> String {
-            // Rust `get`: string-typed passes (even empty); missing or
-            // non-string fails.
-            guard let s = obj[k] as? String else {
+            // Required keys must be present AND nonblank: an empty
+            // device/user code or verification URI can never complete a
+            // ceremony (deliberate deviation from the Rust `get`, which
+            // passes empty strings through).
+            guard let s = obj[k] as? String,
+                  !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            else {
                 throw CoreCallError.failed("device_start: devicecode missing \(k)")
             }
             return s
@@ -319,8 +353,10 @@ public enum DeviceAuth {
         let userCode = try get("user_code")
         let verificationURI = try get("verification_uri")
         // Checked conversions: absurd server values fall back instead of
-        // trapping, and the cadence is clamped before it reaches a sleep.
-        let expiresIn = u64(obj["expires_in"]) ?? 900
+        // trapping, the cadence is clamped before it reaches a sleep,
+        // and the stored lifetime is clamped too (not just the
+        // returned Int).
+        let expiresIn = clampedExpiresIn(u64(obj["expires_in"]) ?? 900)
         let interval = clampedInterval(u64(obj["interval"]) ?? 5)
         let started = now()
         guard let id = Sessions.insert(
@@ -372,8 +408,16 @@ public enum DeviceAuth {
         }
         Sessions.prune(now: seen)
         // Single-flight: a second poll for the same session while one is
-        // already awaiting the network returns pending without firing.
+        // already awaiting the network returns pending without firing. A
+        // nil here must NOT conflate "already polling" with "session
+        // removed" (a logout/drop between the get above and here): a
+        // gone session is no_session, never another pending.
         guard let p = Sessions.beginPoll(session) else {
+            guard Sessions.get(session) != nil else {
+                throw CoreCallError.failed(
+                    "no_session: unknown or finished session"
+                )
+            }
             let cur = Sessions.get(session)?.interval ?? 5
             return DevicePoll(
                 ok: true, status: "pending",
@@ -392,7 +436,8 @@ public enum DeviceAuth {
         ])
         // Transport and parse failures are transient: pending with a
         // backed-off interval (connection-timeout frequency reduction).
-        // Only a terminal error code fails the flow.
+        // Only a terminal error code fails the flow. Cancellation is
+        // never converted into pending — the cancelled poll must die.
         let resp: TokenHTTPResponse?
         do {
             resp = try await fetcher.post(
@@ -401,6 +446,7 @@ public enum DeviceAuth {
                 body: form
             )
         } catch {
+            if error is CancellationError { throw error }
             let backoff = Sessions.noteBackoff(session) ?? p.interval
             return DevicePoll(
                 ok: true, status: "pending",
@@ -426,9 +472,11 @@ public enum DeviceAuth {
             )
         }
         let okStatus = (200 ... 299).contains(resp!.status)
-        // Strict success: HTTP success AND a nonblank token. A blank token
-        // is absence, never a credential (it must not reach signed_in).
-        if okStatus, let tok = obj["access_token"] as? String, !tok.isEmpty {
+        // Strict success: HTTP success AND a nonblank token. A blank (or
+        // whitespace-only) token is absence, never a credential (it must
+        // not reach signed_in).
+        if okStatus, let tok = obj["access_token"] as? String,
+           !tok.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             // Commit-time validation: a logout/drop (or a newer login for
             // the same profile) during the await supersedes this copy, so
             // it must not persist anything.
@@ -476,10 +524,13 @@ public enum DeviceAuth {
                 )
             }
             Sessions.remove(session)
-            // Code only: the raw JSON can carry device secrets and
-            // user content, so even the description stays out.
+            // Fixed category only: the raw JSON can carry device secrets
+            // and user content, so even the description stays out — and
+            // the code itself is server-controlled text, so only known
+            // terminal refusals pass through by name. Anything else is
+            // "unknown" (the HTTP status above already says 4xx/terminal).
             throw CoreCallError.failed(
-                "device_poll: \(Log.sanitizedCode(code))"
+                "device_poll: \(Self.terminalCategory(code))"
             )
         }
     }

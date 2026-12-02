@@ -69,11 +69,18 @@ public struct UnreadSeed: Sendable, Equatable {
 
 public enum ChatListSeed {
     /// Parsed read horizon: read time and last-read message id (0 when
-    /// a field is missing or not a number). Blank input is nil.
+    /// the id field is absent or not an epoch-ms message id). Blank
+    /// input is nil. msg-s10c: malformed nonblank input is nil too
+    /// (unknown), never a zero horizon that reads as unread.
     public static func horizon(_ raw: String?) -> (readMs: Int64, messageID: Int64)? {
         guard let raw, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         let parts = raw.split(separator: ";", omittingEmptySubsequences: false)
-        let read = parts.first.flatMap { Int64($0.trimmingCharacters(in: .whitespaces)) } ?? 0
+        // Wire shape: "<readMs>;<clientMs>[;<msgId>]". Every present
+        // field must be numeric; anything else is unknown.
+        guard parts.count >= 2, parts.count <= 3,
+              let read = Int64(parts[0].trimmingCharacters(in: .whitespaces)),
+              Int64(parts[1].trimmingCharacters(in: .whitespaces)) != nil
+        else { return nil }
         let msg = parts.count > 2 ? Int64(parts[2].trimmingCharacters(in: .whitespaces)) ?? 0 : 0
         // The Teams web client writes the message's clientmessageid in
         // the third field (worker: `${originalArrivalTime};${timeStamp};

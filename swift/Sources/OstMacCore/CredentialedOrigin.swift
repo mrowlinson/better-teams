@@ -132,11 +132,14 @@ public enum CredentialedOrigin {
 
     /// One path segment (chat id, tenant/organizer/thread/message id):
     /// never empty, never carries `/ ? # \` (no breakout into a new
-    /// path, query or fragment), percent-encoded otherwise so ids with
-    /// `: @` (chat ids) survive untouched and anything else is inert.
+    /// path, query or fragment), never a dot segment (`.` / `..` survive
+    /// encoding and normalize away at the server), percent-encoded
+    /// otherwise so ids with `: @` (chat ids) survive untouched and
+    /// anything else is inert.
     public static func pathSegment(_ raw: String) -> String? {
         let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !s.isEmpty else { return nil }
+        guard s != ".", s != ".." else { return nil }
         guard s.rangeOfCharacter(from: CharacterSet(charactersIn: "/?#\\")) == nil
         else { return nil }
         var allowed = CharacterSet.alphanumerics

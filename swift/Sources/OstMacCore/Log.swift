@@ -97,10 +97,24 @@ public enum Log {
     private static let graphHost: String =
         URL(string: TeamsAuthClient.graphBase)?.host?.lowercased() ?? ""
 
+    /// Hostname out of a raw authority: strips userinfo (`user:pass@`)
+    /// and any explicit port. The template must never echo credentials
+    /// or ports, even when the remainder matches an allowlisted suffix.
+    static func hostOnly(_ authority: Substring) -> String {
+        var h = authority.lowercased()
+        if let at = h.lastIndex(of: "@") { h = String(h[h.index(after: at)...]) }
+        if h.hasPrefix("[") {
+            if let end = h.firstIndex(of: "]") { h = String(h[...end]) }
+        } else if let colon = h.firstIndex(of: ":") {
+            h = String(h[..<colon])
+        }
+        return h
+    }
+
     static func redactedHost(_ host: Substring) -> String {
-        let h = host.lowercased()
+        let h = hostOnly(host)
         if h == graphHost || h.hasSuffix(".teams.microsoft.com") {
-            return String(host)
+            return h
         }
         return "{host}"
     }
@@ -196,7 +210,10 @@ public enum FriendlyError {
                 return "Teams is having trouble right now (\(code)). Try again in a moment."
             }
         }
-        return raw
+        // Unknown input is never returned verbatim: raw core strings can
+        // carry signed URLs, tokens or response bodies. Scrubbed text
+        // keeps the safe remainder (pinned: plain strings pass through).
+        return Log.sanitizedError(raw)
     }
 
     public static func message(for error: Error) -> String {

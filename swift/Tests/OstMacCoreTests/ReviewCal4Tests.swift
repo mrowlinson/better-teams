@@ -166,7 +166,7 @@ final class ReviewCal4Tests: XCTestCase {
             lock.withLock { _puts }
         }
         var writer: ReadSync.Writer {
-            { [self] chat, name, _ in
+            { [self] chat, name, _, _ in
                 lock.withLock { _puts.append((chat, name)) }
                 let fail = lock.withLock { () -> Bool in
                     guard name == "consumptionHorizonBookmark", _remaining > 0 else { return false }
@@ -210,7 +210,7 @@ final class ReviewCal4Tests: XCTestCase {
         let open = ReadViewGate(isOpen: true, windowActive: true, atLatest: true, loaded: true)
         let gate = LockedBox(false)
         let puts = LockedBox(0)
-        let s = ReadSync(writer: { _, _, _ in
+        let s = ReadSync(writer: { _, _, _, _ in
             let n = puts.mutate { (n: inout Int) -> Int in n += 1; return n }
             if n == 1 { while !gate.value { Thread.sleep(forTimeInterval: 0.01) } }
         }, now: { 1_760_000_000_999 })

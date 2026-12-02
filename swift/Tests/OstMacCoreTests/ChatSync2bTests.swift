@@ -20,7 +20,7 @@ final class FlakyPropertyWriter: @unchecked Sendable {
     var horizons: [String] { puts.filter { $0.name == "consumptionhorizon" }.map(\.value) }
 
     var writer: ReadSync.Writer {
-        { [self] _, name, body in
+        { [self] _, name, body, _ in
             let obj = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any]
             let value = (obj?[name]).map { "\($0)" } ?? ""
             let fail = name == "consumptionhorizon" && failHorizon(value)
@@ -327,7 +327,7 @@ extension ChatSync2bTests {
         XCTAssertEqual(w.puts.last?.value, "0;1760000000999;0")
 
         // A failed mark keeps no hold.
-        let s2 = ReadSync(writer: { _, _, _ in throw CoreCallError.failed("HTTP 500") }, now: { 1_760_000_000_999 })
+        let s2 = ReadSync(writer: { _, _, _, _ in throw CoreCallError.failed("HTTP 500") }, now: { 1_760_000_000_999 })
         do { try await s2.markUnread(chatID: chat, lastMessageMs: 1, holdWhileOpen: true); XCTFail("threw") } catch {}
         XCTAssertNil(s2.holds[chat])
     }

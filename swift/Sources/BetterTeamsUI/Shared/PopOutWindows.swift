@@ -254,7 +254,7 @@ struct FilePopoutView: View {
         return UTType(filenameExtension: (f.name as NSString).pathExtension)?.localizedDescription ?? "Document"
     }
 
-    private func open(_ f: SharedFile) { if let u = Self.url(f) { TeamsLinkRouter.open(u) } }
+    private func open(_ f: SharedFile) { if let u = Self.url(f) { TeamsLinkRouter.open(u, window: model) } }
 
     private func copy(_ f: SharedFile) {
         guard let u = Self.url(f) else { return }

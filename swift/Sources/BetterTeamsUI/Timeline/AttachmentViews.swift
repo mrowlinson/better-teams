@@ -220,8 +220,8 @@ struct AdaptiveCardView: View {
     @Environment(\.contentTextScale) private var scale
     /// Expanded ShowCard action indices.
     @State private var expanded: Set<Int>
-    /// Hidden element ids (ToggleVisibility).
-    @State private var hiddenIDs: Set<String> = []
+    /// Hidden element ids (ToggleVisibility + initial `isVisible: false`).
+    @State private var hiddenIDs: Set<String>
 
     init(
         card: AdaptiveCard, media: MediaLoader?, messageID: String,
@@ -233,6 +233,9 @@ struct AdaptiveCardView: View {
         self.messageID = messageID
         self.open = open
         self.openApproval = openApproval
+        // msg-s10c: initially-hidden elements start hidden (the old
+        // empty seed flashed them visible until the first toggle).
+        _hiddenIDs = State(initialValue: card.initiallyHiddenIDs)
         var pre: Set<Int> = []
         if CardDemo.expandShowCards {
             for (i, a) in card.actions.enumerated() {
@@ -340,7 +343,12 @@ struct AdaptiveCardView: View {
 
     private func element(_ e: AdaptiveCard.Element) -> AnyView {
         // Hidden ids collapse (ToggleVisibility), never leave a gap.
+        // Id-less elements keep their parsed visibility: no toggle can
+        // ever target them, so initial-hidden stays hidden.
         if !elementID(e).isEmpty, hiddenIDs.contains(elementID(e)) {
+            return AnyView(EmptyView())
+        }
+        if elementID(e).isEmpty, !e.isVisible {
             return AnyView(EmptyView())
         }
         switch e {
