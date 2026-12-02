@@ -251,6 +251,18 @@ public final class TranslationStore: ObservableObject {
         entries[messageID]
     }
 
+    /// Validated read for the render/menu paths: the entry only when it
+    /// still belongs to this target and this input. A message edit or a
+    /// target switch otherwise leaves a stale entry that must not paint
+    /// (toggle/translate re-derive it on demand).
+    public func entry(for message: ChatMessage) -> TranslatedEntry? {
+        guard let e = entries[message.id],
+              e.targetCode == targetLanguageCode,
+              e.sourceText == MessageTranslation.inputText(for: message)
+        else { return nil }
+        return e
+    }
+
     // MARK: - Writes
 
     /// Menu action: translate, toggle visibility, or retry a failure.

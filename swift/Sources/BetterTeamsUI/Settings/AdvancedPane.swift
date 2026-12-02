@@ -157,7 +157,10 @@ struct AdvancedPane: View {
                              "Reset") else { return }
         let store = app.store
         let web = frameHost?.dataStore
-        Task {
+        // @MainActor: WebKit website-data APIs are main-thread-only
+        // (msg-wtf; msg-p05 WTFCrash). This struct is nonisolated, so a
+        // bare Task {} would run the removal on the cooperative pool.
+        Task { @MainActor in
             await store.resetCaches()
             let types: Set<String> = [WKWebsiteDataTypeDiskCache, WKWebsiteDataTypeMemoryCache, WKWebsiteDataTypeFetchCache]
             await web?.removeData(ofTypes: types, modifiedSince: .distantPast)

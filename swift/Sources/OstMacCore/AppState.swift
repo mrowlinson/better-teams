@@ -1108,9 +1108,16 @@ public final class AppState: ObservableObject {
                     forKey: AccountProfile.webStoreKey(for: record.id)),
                     let storeID = UUID(uuidString: idString)
                 {
-                    WKWebsiteDataStore(forIdentifier: storeID).removeData(
-                        ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(),
-                        modifiedSince: .distantPast) {}
+                    // WebKit website-data APIs are main-thread-only
+                    // (msg-wtf; msg-p05 WTFCrash): this hook is a nonisolated
+                    // async closure, so awaiting it from @MainActor still
+                    // runs the body on the cooperative pool — hop back
+                    // for the removal itself.
+                    await MainActor.run {
+                        WKWebsiteDataStore(forIdentifier: storeID).removeData(
+                            ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(),
+                            modifiedSince: .distantPast) {}
+                    }
                 }
                 let failures = AccountCaches.remove(accountID: record.id)
                 if !failures.isEmpty {
@@ -1552,6 +1559,15 @@ public final class AppState: ObservableObject {
         conv.onSendSettled = { [weak self] chatID, row in
             Task { @MainActor [weak self] in self?.noteOpenChatRows(chatID: chatID, rows: [row]) }
         }
+        // message §5: a local (pending) id that settles under its server
+        // id renames poll votes and saves with it (never a second row).
+        // The stores are per-account; the tap fires on the owning chat.
+        conv.onMessageIDSettled = { [weak self] chatID, from, to in
+            Task { @MainActor [weak self] in
+                PollRegistry.settle(fromMessageID: from, toMessageID: to, chatID: chatID)
+                self?.savedMessages.settle(fromMessageID: from, toMessageID: to, chatID: chatID)
+            }
+        }
         conv.onNewRows = { [weak self] chatID, rows in
             Task { @MainActor [weak self] in self?.noteOpenChatRows(chatID: chatID, rows: rows) }
         }
@@ -1908,6 +1924,9 @@ public final class AppState: ObservableObject {
         savedMessages = isDemo
             ? SavedMessageStore(defaults: nil)
             : SavedMessageStore(key: SavedMessages.key(for: id))
+        // message §5: poll votes/closed state are device-local and keyed
+        // (chat, message) only — never carry them into the next account.
+        PollRegistry.resetForAccount()
         history = CallHistoryStore(defaults: storageDefaults, key: CallHistoryStore.key(for: id))
         wireHistory()
         meetingChat = makeMeetingChat(accountID: id)

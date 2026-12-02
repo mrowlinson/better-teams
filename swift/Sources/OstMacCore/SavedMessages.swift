@@ -151,21 +151,26 @@ public enum SavedMessages {
 
     /// Collection rows: saves in save-time order (newest-first), each
     /// resolved against the loaded window (live wins, snapshot falls
-    /// back). The window usually holds the open chat only — other chats'
-    /// rows render snapshots until their chat opens.
+    /// back). Message ids are thread-scoped, so a live bubble only
+    /// resolves a save from the same chat: pass the window's thread id
+    /// (`liveChatID`); other chats' rows render snapshots until their
+    /// chat opens. Nil keeps the legacy ungated resolve (tests only —
+    /// production always passes the window's thread).
     public static func rows(
-        saves: [SavedMessage], live: [ChatMessage]
+        saves: [SavedMessage], live: [ChatMessage], liveChatID: String? = nil
     ) -> [SavedRow] {
-        rows(saves: saves, live: live, index: MessageIndex(live))
+        rows(saves: saves, live: live, index: MessageIndex(live), liveChatID: liveChatID)
     }
 
     /// Indexed rows (om-s6-renderparse): same rows, O(saves) against a
     /// body-eval `MessageIndex` (no per-save scan).
     public static func rows(
-        saves: [SavedMessage], live: [ChatMessage], index: MessageIndex
+        saves: [SavedMessage], live: [ChatMessage], index: MessageIndex,
+        liveChatID: String? = nil
     ) -> [SavedRow] {
         saves.sorted { $0.savedAt > $1.savedAt }.map { save in
-            if let bubble = index.byID[save.messageID] {
+            if (liveChatID == nil || save.chatID == liveChatID),
+               let bubble = index.byID[save.messageID] {
                 return SavedRow(
                     chatID: save.chatID, teamID: save.teamID,
                     channelID: save.channelID, messageID: save.messageID,
@@ -349,8 +354,34 @@ public final class SavedMessageStore: ObservableObject {
     }
 
     /// Collection rows for the current query (live window resolves).
-    public func rows(live: [ChatMessage]) -> [SavedMessages.SavedRow] {
-        SavedMessages.rows(saves: filtered(), live: live)
+    /// Pass the window's thread id so a same-id bubble in another chat
+    /// never paints this save's row (message ids are thread-scoped).
+    public func rows(live: [ChatMessage], liveChatID: String? = nil) -> [SavedMessages.SavedRow] {
+        SavedMessages.rows(saves: filtered(), live: live, liveChatID: liveChatID)
+    }
+
+    /// Local-to-server ID settlement: a save taken on an optimistic
+    /// (pending) bubble follows it to the settled id. Same-chat only;
+    /// a settled id that collides with an existing save keeps the
+    /// earliest save. Persists only on change.
+    public func settle(fromMessageID from: String, toMessageID: String, chatID: String) {
+        let cid = chatID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let f = from.trimmingCharacters(in: .whitespacesAndNewlines)
+        let t = toMessageID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cid.isEmpty, !f.isEmpty, !t.isEmpty, f != t else { return }
+        guard saves.contains(where: { $0.chatID == cid && $0.messageID == f }) else { return }
+        let mapped = saves.map { s -> SavedMessage in
+            guard s.chatID == cid, s.messageID == f else { return s }
+            return SavedMessage(
+                chatID: s.chatID, teamID: s.teamID, channelID: s.channelID,
+                messageID: t, sender: s.sender, preview: s.preview,
+                content: s.content, timestamp: s.timestamp, savedAt: s.savedAt)
+        }
+        // sanitize dedupes by chat+message keeping the earliest save.
+        let next = SavedMessages.sanitize(mapped)
+        guard next != saves else { return }
+        saves = next
+        persist()
     }
 
     /// Adopt saves wholesale (demo seeding + tests).
@@ -366,7 +397,10 @@ public final class SavedMessageStore: ObservableObject {
         persist()
     }
 
+    /// Conditional save: a nil encode (never observed for sanitized
+    /// value rows, but not provable) must not delete the last good file.
     private func persist() {
-        defaults?.set(SavedMessages.encode(saves), forKey: key)
+        guard let data = SavedMessages.encode(saves) else { return }
+        defaults?.set(data, forKey: key)
     }
 }

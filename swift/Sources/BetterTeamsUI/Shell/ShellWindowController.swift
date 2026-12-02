@@ -330,6 +330,12 @@ public final class ShellWindowController: NSWindowController, NSWindowDelegate, 
         // shell's frame host serves: close credential panes and purge
         // the identifier-backed store (core already cleared its jars).
         NotificationCenter.default.publisher(for: .btPurgeWebSession)
+            // Main queue: FrameHost is @MainActor but Swift 5 mode does not
+            // enforce it at the call site, and Combine delivers on the
+            // poster's thread — the removal hook posts off-main (msg-wtf;
+            // msg-p05 WTFCrash). Without this, forgetAccount's removeData
+            // runs on the cooperative pool.
+            .receive(on: DispatchQueue.main)
             .sink { [weak self] note in
                 guard let self,
                       let profile = note.userInfo?["profile"] as? String,

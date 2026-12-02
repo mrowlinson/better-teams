@@ -333,4 +333,36 @@ final class SavedMessagesTests: XCTestCase {
         let clean = SavedMessages.sanitize([dup, blank, first])
         XCTAssertEqual(clean.map(\.preview), ["one"])
     }
+
+    // MARK: - Thread-scoped live resolve + settlement (msg-p5c row 1)
+
+    /// Same message id alive in ANOTHER chat must not paint this save:
+    /// only the owning thread's window resolves live.
+    func testLiveResolveGatedByThread() {
+        let s = store()
+        s.save(chatID: "chat-a", message: msg(id: "m1", content: "alpha save"))
+        let foreign = [msg(id: "m1", content: "other chat text")]
+        let gated = SavedMessages.rows(saves: s.saves, live: foreign, liveChatID: "chat-b")
+        XCTAssertEqual(gated.count, 1)
+        XCTAssertFalse(gated[0].isLive)
+        XCTAssertEqual(gated[0].preview, "alpha save")
+        let own = SavedMessages.rows(saves: s.saves, live: foreign, liveChatID: "chat-a")
+        XCTAssertTrue(own[0].isLive)
+        XCTAssertEqual(own[0].preview, "other chat text")
+    }
+
+    /// A save taken on an optimistic bubble follows it to the server id;
+    /// unknown ids and cross-chat renames are no-ops.
+    func testSettleAdoptsPendingSave() {
+        let s = store()
+        s.save(chatID: "chat-a", message: msg(id: "pending-x"))
+        XCTAssertTrue(s.isSaved(chatID: "chat-a", messageID: "pending-x"))
+        s.settle(fromMessageID: "pending-x", toMessageID: "srv-1", chatID: "chat-a")
+        XCTAssertFalse(s.isSaved(chatID: "chat-a", messageID: "pending-x"))
+        XCTAssertTrue(s.isSaved(chatID: "chat-a", messageID: "srv-1"))
+        s.settle(fromMessageID: "nope", toMessageID: "srv-9", chatID: "chat-a")
+        s.settle(fromMessageID: "srv-1", toMessageID: "srv-2", chatID: "chat-b")
+        XCTAssertTrue(s.isSaved(chatID: "chat-a", messageID: "srv-1"))
+        XCTAssertEqual(s.saves.count, 1)
+    }
 }

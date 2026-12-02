@@ -336,4 +336,31 @@ final class PollTests: XCTestCase {
         XCTAssertEqual(PollTally.percent(votes: 0, totalBallots: 0), 0)
         XCTAssertEqual(PollTally.percent(votes: 1, totalBallots: 4), 0.25)
     }
+
+    // MARK: - msg-p5c: failed sends + account boundary
+
+    /// No chat, no append: the failed send returns nil and registers no
+    /// phantom poll (was: registered under the unsent poll id).
+    func testSendPollWithoutChatReturnsNilAndRegistersNothing() {
+        let conv = ConversationStore()
+        XCTAssertNil(conv.chatID)
+        XCTAssertNil(
+            conv.sendPoll(question: "Lunch?", options: ["Pizza", "Salad"]))
+        XCTAssertTrue(conv.messages.isEmpty)
+        XCTAssertNil(PollRegistry.poll(messageID: "m", chatID: "c"))
+    }
+
+    /// Same (chat, message) in the next account starts clean: votes,
+    /// ballots and closed state never cross the switch.
+    func testResetForAccountDropsVotesAndClosed() throws {
+        let poll = PollValidation.make(question: "Lunch?", options: ["Pizza", "Salad"])
+        PollRegistry.register(poll, messageID: "m", chatID: "c")
+        try PollRegistry.vote(messageID: "m", optionIDs: ["o1"], chatID: "c")
+        XCTAssertEqual(PollRegistry.ballotCount(messageID: "m", chatID: "c"), 1)
+        PollRegistry.close(messageID: "m", chatID: "c")
+        PollRegistry.resetForAccount()
+        XCTAssertNil(PollRegistry.poll(messageID: "m", chatID: "c"))
+        XCTAssertEqual(PollRegistry.ballotCount(messageID: "m", chatID: "c"), 0)
+        XCTAssertThrowsError(try PollRegistry.vote(messageID: "m", optionIDs: ["o1"], chatID: "c"))
+    }
 }

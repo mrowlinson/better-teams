@@ -217,6 +217,14 @@ public enum PollRegistry {
         store = PollVoteStore()
     }
 
+    /// Account boundary: votes, closed state and parsed polls are
+    /// device-local and keyed (chat, message) only, so a switch must not
+    /// carry them into the next account's same-id chats.
+    public static func resetForAccount() {
+        polls.removeAll()
+        store = PollVoteStore()
+    }
+
     private static func key(messageID: String, chatID: String?) -> String {
         guard let chatID, !chatID.isEmpty else { return messageID }
         return chatID + ":" + messageID
@@ -575,22 +583,17 @@ public extension ConversationStore {
     /// Post a poll: validates the draft, sends the text fallback through
     /// the existing send path, and registers the poll on the optimistic
     /// bubble (same tick on this actor, so `messages.last` is ours).
-    /// Returns the posted poll, or nil when the draft is invalid.
+    /// Returns the posted poll, or nil when the draft is invalid or the
+    /// send appended nothing (no chat, empty body): a failed append
+    /// registers nothing, so no phantom poll outlives it.
     @discardableResult
     func sendPoll(question: String, options: [String], allowMultiple: Bool = false) -> Poll? {
         guard PollValidation.validate(question: question, options: options) == nil else { return nil }
         let poll = PollValidation.make(question: question, options: options, allowMultiple: allowMultiple)
         let before = messages.last?.id
         send(text: PollPayload.fallbackText(poll: poll))
-        let bubbleID: String? = {
-            guard let last = messages.last, last.id != before else { return nil }
-            return last.id
-        }()
-        if let bubbleID {
-            PollRegistry.register(poll, messageID: bubbleID, chatID: chatID)
-        } else {
-            PollRegistry.register(poll, messageID: poll.id, chatID: chatID)
-        }
+        guard let last = messages.last, last.id != before else { return nil }
+        PollRegistry.register(poll, messageID: last.id, chatID: chatID)
         return poll
     }
 }

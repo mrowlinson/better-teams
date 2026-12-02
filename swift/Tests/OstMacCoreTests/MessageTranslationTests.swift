@@ -279,6 +279,23 @@ final class MessageTranslationTests: XCTestCase {
         await store.translate(msg(content: "Bonjour"))
         XCTAssertEqual(store.entry(for: "m1")?.text, "Hello")
     }
+
+    // MARK: - Validated reads (msg-p5c row 1)
+
+    /// The render/menu read only serves an entry that still belongs to
+    /// this target and this input: an edit or target switch hides the
+    /// stale entry instead of painting it.
+    func testValidatedEntryGatesStaleInputAndTarget() async {
+        let stub = StubMessageTranslator(mapping: ["Hola equipo": "Hello team"])
+        let store = TranslationStore(provider: stub, defaults: .emptyTranslationDefaults())
+        store.targetLanguageCode = "en"
+        let m = msg(content: "Hola equipo")
+        await store.translate(m)
+        XCTAssertNotNil(store.entry(for: m))
+        XCTAssertNil(store.entry(for: msg(content: "Hola equipo editado")))
+        store.targetLanguageCode = "fr"
+        XCTAssertNil(store.entry(for: m))
+    }
 }
 
 /// Slow provider: holds a translate in flight so the test can switch

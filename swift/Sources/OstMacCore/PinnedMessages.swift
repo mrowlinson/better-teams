@@ -376,6 +376,20 @@ public final class PinnedMessageStore: ObservableObject {
     /// never re-adds them). Persisted beside the pins.
     public private(set) var dismissed: [String: Set<String>] = [:]
     private var dismissedKey: String { key + ".dismissed" }
+    /// In-flight for-all PUTs by "thread\nmessage". Unpin-during-pin
+    /// serializes on these: the PUT may still land after the local
+    /// hide, so the unpin awaits it and compensates on the server.
+    private var pinTasks: [String: Task<Void, Never>] = [:]
+    /// Sequence per pin key: a superseded PUT never clears its
+    /// replacement's task entry.
+    private var pinSeqs: [String: UInt64] = [:]
+    /// Pin keys whose PUT demonstrably landed. A racing unpin
+    /// compensates only for these (a PUT that never landed needs no
+    /// server undo).
+    private var pinLanded: Set<String> = []
+    /// Server-read generation per thread: a superseded fetch drops its
+    /// result instead of overwriting newer intent.
+    private var readGens: [String: UInt64] = [:]
 
     /// Main-actor init (Swift 6): View inits are main-actor, so views
     /// can still take a default; the stored state is main-actor-isolated.
@@ -405,9 +419,14 @@ public final class PinnedMessageStore: ObservableObject {
               let id = chatID?.trimmingCharacters(in: .whitespacesAndNewlines),
               !id.isEmpty
         else { return }
+        let gen = (readGens[id] ?? 0) + 1
+        readGens[id] = gen
         let result: Result<[PinnedMessage], Error> = await Task.blocking(operation: {
             Result { try server.fetchPins(chatID: id) }
         }).value
+        // A newer fetch for this thread owns the merge now: the stale
+        // read drops instead of overwriting newer intent.
+        guard readGens[id] == gen else { return }
         switch result {
         case .success(let fetched):
             if loadFailures[id] != nil { loadFailures[id] = nil }
@@ -479,10 +498,20 @@ public final class PinnedMessageStore: ObservableObject {
         guard !mid.isEmpty else { return }
         var cur = map[id] ?? []
         guard !cur.contains(where: { $0.messageID == mid }) else { return }
+        clearDismissal(chatID: id, messageID: mid)
         cur.append(PinnedMessage.from(message: message, at: at))
         cur.sort { $0.pinnedAt < $1.pinnedAt }
         map[id] = cur
         persist()
+    }
+
+    /// A (re-)pin revokes an old dismissal for the same pin: the next
+    /// refresh must see the server copy again instead of pruning it.
+    private func clearDismissal(chatID id: String, messageID mid: String) {
+        guard dismissed[id]?.remove(mid) != nil else { return }
+        if dismissed[id]?.isEmpty == true { dismissed[id] = nil }
+        pinLanded.remove("\(id)\n\(mid)")
+        persistDismissed()
     }
 
     /// Pin from a snapshot (callers holding ids, not bubbles). Blank
@@ -498,6 +527,7 @@ public final class PinnedMessageStore: ObservableObject {
         guard !mid.isEmpty else { return }
         var cur = map[id] ?? []
         guard !cur.contains(where: { $0.messageID == mid }) else { return }
+        clearDismissal(chatID: id, messageID: mid)
         cur.append(PinnedMessage(
             messageID: mid, sender: sender, preview: preview,
             timestamp: timestamp, pinnedAt: at.timeIntervalSince1970))
@@ -528,6 +558,37 @@ public final class PinnedMessageStore: ObservableObject {
             map[id] = cur
         }
         persist()
+        let key = "\(id)\n\(mid)"
+        // A for-all PUT is still in flight for this pin: cancel it and
+        // serialize behind it. The PUT may still land after this hide,
+        // leaving a server pin with no local record — so the chained
+        // task compensates with a server unpin when the PUT lands (a
+        // PUT that never landed needs no undo). Returned task: tests
+        // await it.
+        if let pending = pinTasks.removeValue(forKey: key) {
+            pinSeqs[key] = nil
+            pending.cancel()
+            return Task { @MainActor [weak self] in
+                await pending.value
+                guard let self, let server = self.server,
+                      self.pinLanded.remove(key) != nil
+                else { return }
+                let result: Result<Void, Error> = await Task.blocking(operation: {
+                    Result { try server.unpinThread(chatID: id, messageID: mid) }
+                }).value
+                switch result {
+                case .success:
+                    self.dismissed[id, default: []].insert(mid)
+                    self.persistDismissed()
+                    // A refresh that landed mid-flight may have re-added
+                    // the row: the server confirms it gone, drop it again.
+                    self.dropRow(chatID: id, messageID: mid)
+                case .failure(let error):
+                    self.restoreUnpin(pin: pin, chatID: id, error: error)
+                }
+            }
+        }
+        pinLanded.remove(key)
         guard pin.isServer else { return nil }
         guard let server else {
             // No transport (demo): the local hide is the whole unpin.
@@ -551,21 +612,45 @@ public final class PinnedMessageStore: ObservableObject {
             case .success:
                 self.dismissed[id, default: []].insert(mid)
                 self.persistDismissed()
+                // A refresh that landed mid-flight may have re-added the
+                // row: the server confirms it gone, so drop it again.
+                self.dropRow(chatID: id, messageID: mid)
             case .failure(let error):
                 // Undo the hide: the server still lists the pin, so a
                 // refetch keeps it and the strip shows it again.
-                if !(self.map[id] ?? []).contains(where: { $0.messageID == mid }) {
-                    var restored = self.map[id] ?? []
-                    restored.append(pin)
-                    restored.sort { $0.pinnedAt < $1.pinnedAt }
-                    self.map[id] = restored
-                    self.persist()
-                }
-                let text = PinnedMessages.unpinFailureMessage(
-                    reason: PinnedMessages.failureReason(error))
-                if self.loadFailures[id] != text { self.loadFailures[id] = text }
+                self.restoreUnpin(pin: pin, chatID: id, error: error)
             }
         }
+    }
+
+    /// Undo a refused server unpin: the row comes back (a refresh that
+    /// re-added it meanwhile is left alone) and the pane records why.
+    private func restoreUnpin(pin: PinnedMessage, chatID id: String, error: Error) {
+        if !(map[id] ?? []).contains(where: { $0.messageID == pin.messageID }) {
+            var restored = map[id] ?? []
+            restored.append(pin)
+            restored.sort { $0.pinnedAt < $1.pinnedAt }
+            map[id] = restored
+            persist()
+        }
+        let text = PinnedMessages.unpinFailureMessage(
+            reason: PinnedMessages.failureReason(error))
+        if loadFailures[id] != text { loadFailures[id] = text }
+    }
+
+    /// Drop one row without touching dismissal state (a confirmed server
+    /// unpin re-dropping a row a mid-flight refresh re-added).
+    private func dropRow(chatID id: String, messageID mid: String) {
+        guard var cur = map[id],
+              cur.contains(where: { $0.messageID == mid })
+        else { return }
+        cur.removeAll(where: { $0.messageID == mid })
+        if cur.isEmpty {
+            map.removeValue(forKey: id)
+        } else {
+            map[id] = cur
+        }
+        persist()
     }
 
     /// Pin one bubble for everyone (C6 SERVER-STATE). The pin lands
@@ -583,13 +668,21 @@ public final class PinnedMessageStore: ObservableObject {
         guard !mid.isEmpty else { return nil }
         pin(chatID: id, message: message, at: at)
         guard let server else { return nil }
-        return Task { @MainActor [weak self] in
+        let key = "\(id)\n\(mid)"
+        let seq = (pinSeqs[key] ?? 0) + 1
+        pinSeqs[key] = seq
+        let task = Task { @MainActor [weak self] in
             let result = await Task.blocking(operation: {
                 Result { try server.pin(chatID: id, messageID: mid) }
             }).value
             guard let self else { return }
+            if self.pinSeqs[key] == seq {
+                self.pinSeqs[key] = nil
+                self.pinTasks[key] = nil
+            }
             switch result {
             case .success:
+                self.pinLanded.insert(key)
                 self.markServer(chatID: id, messageID: mid)
                 if self.loadFailures[id] != nil { self.loadFailures[id] = nil }
             case .failure(let error):
@@ -598,6 +691,8 @@ public final class PinnedMessageStore: ObservableObject {
                 if self.loadFailures[id] != text { self.loadFailures[id] = text }
             }
         }
+        pinTasks[key] = task
+        return task
     }
 
     /// Mark one held pin server-sourced (a good for-all PUT proved it
@@ -661,8 +756,11 @@ public final class PinnedMessageStore: ObservableObject {
         persist()
     }
 
+    /// Conditional save: a nil encode (never observed for sanitized
+    /// value rows, but not provable) must not delete the last good file.
     private func persist() {
-        defaults.set(PinnedMessages.encode(map), forKey: key)
+        guard let data = PinnedMessages.encode(map) else { return }
+        defaults.set(data, forKey: key)
     }
 
     private func persistDismissed() {

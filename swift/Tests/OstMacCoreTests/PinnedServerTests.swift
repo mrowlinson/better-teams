@@ -33,12 +33,33 @@ final class FakePinServer: PinnedServerTransport, @unchecked Sendable {
     var pinsForAll: [String] { lock.lock(); defer { lock.unlock() }; return _pinsForAll }
     var unpinsThread: [String] { lock.lock(); defer { lock.unlock() }; return _unpinsThread }
     var fetches: Int { lock.lock(); defer { lock.unlock() }; return _fetches }
+    var pinAttempts: Int { lock.lock(); defer { lock.unlock() }; return _pinAttempts }
+    /// Optional gate: when set, pin() blocks on it (unpin-during-PUT tests).
+    var pinGate: DispatchSemaphore?
+    /// Optional gate: blocks only the first `gatedFetches` fetchPins calls.
+    var fetchGate: DispatchSemaphore?
+    /// Canned per-call fetch answers, consumed before `_pins`.
+    var fetchQueue: [[PinnedMessage]] = []
+    private var _pinAttempts = 0
+    private var _gatedFetches = 0
+
+    var gatedFetches: Int {
+        get { lock.lock(); defer { lock.unlock() }; return _gatedFetches }
+        set { lock.lock(); defer { lock.unlock() }; _gatedFetches = newValue }
+    }
 
     func fetchPins(chatID: String) throws -> [PinnedMessage] {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
         _fetches += 1
-        if _fail { throw CoreCallError.failed("HTTP 403") }
-        return _pins
+        var pins = _pins
+        if !fetchQueue.isEmpty { pins = fetchQueue.removeFirst() }
+        let gate: DispatchSemaphore? = _gatedFetches > 0 ? fetchGate : nil
+        if _gatedFetches > 0 { _gatedFetches -= 1 }
+        let fail = _fail
+        lock.unlock()
+        gate?.wait()
+        if fail { throw CoreCallError.failed("HTTP 403") }
+        return pins
     }
 
     func unpin(chatID: String, pinID: String) throws {
@@ -48,6 +69,11 @@ final class FakePinServer: PinnedServerTransport, @unchecked Sendable {
     }
 
     func pin(chatID: String, messageID: String) throws {
+        lock.lock()
+        _pinAttempts += 1
+        let gate = pinGate
+        lock.unlock()
+        gate?.wait()
         lock.lock(); defer { lock.unlock() }
         if _failPin { throw CoreCallError.failed("HTTP 403") }
         _pinsForAll.append("\(chatID)|\(messageID)")
@@ -246,5 +272,76 @@ final class PinnedServerTests: XCTestCase {
         XCTAssertEqual(PinnedMessages.failureReason(CoreCallError.failed("HTTP 401 Unauthorized")), "sign-in expired")
         XCTAssertEqual(PinnedMessages.failureReason(CoreCallError.failed("request timed out")), "timed out")
         XCTAssertEqual(PinnedMessages.failureReason(CoreCallError.failed("boom")), "read failed")
+    }
+
+    // MARK: - msg-p5c: pin/unpin serialization
+
+    /// Unpin during an unconfirmed for-all pin: the local hide is
+    /// immediate, but the PUT may still land — the unpin serializes
+    /// behind it and compensates on the server (was: local-only, the
+    /// server pin survived with no local record or dismissal).
+    func testUnpinDuringPendingPinCompensatesOnServer() async throws {
+        let fake = FakePinServer([])
+        fake.pinGate = DispatchSemaphore(value: 0)
+        let store = PinnedMessageStore(defaults: defaults(), key: "k", server: fake)
+        let putTask = store.pinForAll(chatID: chat, message: bubble("m1"))
+        XCTAssertNotNil(putTask)
+        var spins = 0
+        while fake.pinAttempts == 0, spins < 400 {
+            try? await Task.sleep(for: .seconds(0.005))
+            spins += 1
+        }
+        XCTAssertEqual(fake.pinAttempts, 1, "PUT must be in flight before the racing unpin")
+        let unpinTask = try XCTUnwrap(
+            store.unpin(chatID: chat, messageID: "m1"),
+            "unpin during a pending PUT must serialize, not go local-only")
+        XCTAssertTrue(store.pins(for: chat).isEmpty, "local hide is immediate")
+        fake.pinGate?.signal() // the PUT lands after the hide
+        await putTask?.value
+        await unpinTask.value
+        XCTAssertEqual(fake.pinsForAll, ["\(chat)|m1"], "the PUT ran")
+        XCTAssertEqual(fake.unpinsThread, ["\(chat)|m1"], "the racing unpin undid it on the server")
+        XCTAssertTrue(store.pins(for: chat).isEmpty)
+        XCTAssertTrue(store.dismissed[chat]?.contains("m1") == true)
+    }
+
+    /// Overlapping reads: the superseded fetch drops instead of
+    /// overwriting the newer merge (was: completion order won).
+    func testStaleRefreshDrops() async throws {
+        let fake = FakePinServer([])
+        fake.fetchQueue = [[serverPin("v1")], [serverPin("v2")]]
+        fake.fetchGate = DispatchSemaphore(value: 0)
+        fake.gatedFetches = 1
+        let store = PinnedMessageStore(defaults: defaults(), key: "k", server: fake)
+        let first = Task { await store.refreshFromServer(chatID: self.chat) }
+        var spins = 0
+        while fake.fetches == 0, spins < 400 {
+            try? await Task.sleep(for: .seconds(0.005))
+            spins += 1
+        }
+        XCTAssertEqual(fake.fetches, 1, "first fetch must be in flight")
+        await store.refreshFromServer(chatID: chat) // v2 merges
+        XCTAssertEqual(store.pins(for: chat).map(\.messageID), ["v2"])
+        fake.fetchGate?.signal() // stale v1 lands
+        await first.value
+        XCTAssertEqual(fake.fetches, 2)
+        XCTAssertEqual(
+            store.pins(for: chat).map(\.messageID), ["v2"],
+            "the superseded read must not overwrite the newer merge")
+    }
+
+    /// Re-pinning revokes the old dismissal: the next refresh sees the
+    /// server copy again instead of pruning it (was: dismissal kept).
+    func testRepinClearsDismissal() async throws {
+        let fake = FakePinServer([serverPin("m1")])
+        let store = PinnedMessageStore(defaults: defaults(), key: "k", server: fake)
+        await store.refreshFromServer(chatID: chat)
+        XCTAssertTrue(store.isPinned(chatID: chat, messageID: "m1"))
+        await store.unpin(chatID: chat, messageID: "m1")?.value
+        XCTAssertFalse(store.isPinned(chatID: chat, messageID: "m1"))
+        XCTAssertTrue(store.dismissed[chat]?.contains("m1") == true)
+        store.pin(chatID: chat, messageID: "m1", sender: "Me", preview: "p", timestamp: "")
+        XCTAssertTrue(store.dismissed[chat]?.contains("m1") != true)
+        XCTAssertTrue(store.isPinned(chatID: chat, messageID: "m1"))
     }
 }

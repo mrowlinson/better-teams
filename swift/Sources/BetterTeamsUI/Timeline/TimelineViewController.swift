@@ -792,7 +792,7 @@ final class TimelineViewController: NSViewController, NSTableViewDataSource, NST
             let delF = deleteFailed.contains(id)
             let pin = pins?.isPinned(chatID: chat, messageID: id) ?? false
             let sav = saves?.isSaved(chatID: chat, messageID: id) ?? false
-            let entry = services?.translation.entry(for: id)
+            let entry = services?.translation.entry(for: m)
             let rcpt: ReceiptDisplay = id == receiptTarget ? receipt : .none
             let poll = Self.pollState(for: m, id: id, chatID: chat)
             let refs = InlineDocs.refs(fromRaw: m.raw)

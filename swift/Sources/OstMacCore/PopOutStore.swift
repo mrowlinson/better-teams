@@ -107,6 +107,13 @@ public final class PopOutStore: ObservableObject {
                 self.mirrorSettled(from: m, chat: chat, settled: settled)
             }
         }
+        // ID renames (POST confirm or echo) rename poll votes and saves
+        // with them: the previous tap stays first for the same reason.
+        let prevRenamed = main.onMessageIDSettled
+        main.onMessageIDSettled = { chat, from, to in
+            prevRenamed?(chat, from, to)
+            PollRegistry.settle(fromMessageID: from, toMessageID: to, chatID: chat)
+        }
         // A discard in one window removes the peer's copy
         // (full-lifecycle mirror): without this the peer keeps a failed
         // bubble the user deleted elsewhere. Previous tap preserved.

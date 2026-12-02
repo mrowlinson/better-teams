@@ -190,7 +190,7 @@ final class TimelineActions {
     }
 
     func translateTitle(_ m: ChatMessage) -> String {
-        guard let e = services.translation.entry(for: m.id) else { return MessageTranslation.menuTitle }
+        guard let e = services.translation.entry(for: m) else { return MessageTranslation.menuTitle }
         switch e.state {
         case .translated, .sameLanguage: return e.isVisible ? "Show Original" : "Show Translation"
         case .failed: return "Try Translating Again"

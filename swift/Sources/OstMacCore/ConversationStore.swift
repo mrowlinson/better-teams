@@ -1571,6 +1571,10 @@ public final class ConversationStore: ObservableObject {
     /// Settle tap: (chatID, settled row, via) once an own send settles.
     /// AppState refreshes the chat list preview/order from it.
     public var onSendSettled: ((String, ChatMessage) -> Void)?
+    /// ID-settlement tap: (chatID, localID, serverID) when a local row
+    /// settles under its server id (POST confirm or echo). Poll and saved
+    /// stores adopt votes/saves across the rename (never a second row).
+    public var onMessageIDSettled: ((String, String, String) -> Void)?
     /// Discard tap (pop-out full-lifecycle mirror): fired with the
     /// discarded row's client message id when `discardFailed` drops it,
     /// so the peer window removes the same bubble instead of keeping a
@@ -1673,7 +1677,12 @@ public final class ConversationStore: ObservableObject {
         let next = SendReconcile.replacing(localID, with: settled, in: messages)
         if next != messages { messages = next }
         journal(settled) // D5: an in-flight open GET must replay this settle
-        if let chat = chatID { onSendSettled?(chat, settled) }
+        if let chat = chatID {
+            onSendSettled?(chat, settled)
+            if settled.id != localID {
+                onMessageIDSettled?(chat, localID, settled.id)
+            }
+        }
     }
 
     /// Pages that carry confirmed sends end their `unseen` hold.
@@ -1707,7 +1716,9 @@ public final class ConversationStore: ObservableObject {
             if messages[i] != row { messages[i] = row }
         } else {
             let next = SendReconcile.replacing(local.id, with: row, in: messages)
-            if next != messages { messages = next }
+            let renamed = next != messages
+            if renamed { messages = next }
+            if renamed, let chat = chatID { onMessageIDSettled?(chat, local.id, row.id) }
         }
         if outgoing.removeValue(forKey: local.id) != nil || failedIDs.contains(local.id) {
             Log.send.info("send settled via=echo")
