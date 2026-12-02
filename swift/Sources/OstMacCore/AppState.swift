@@ -177,7 +177,10 @@ public final class AppState: ObservableObject {
     // om-mention-alerts: the Mentions row count owns the Dock tile, so
     // unread counts stay sidebar-only here (per-chat badges + Diagnostics).
     public let unread = UnreadStore(dock: NullDockBadge())
-    public let mentions = MentionStore()
+    // The UI's DockBadge owns the tile (rail numbers, §9.3), so the core
+    // MentionStore gets the no-op backend too (message.md §10) — two live
+    // writers fought over the tile, including in evidence.
+    public let mentions = MentionStore(dock: NullDockBadge())
     /// e1-activity: notification history + mentions-center data.
     public let activity: ActivityStore
     /// Open chat's roster + owner roles (core-a). Demo serves in-memory
@@ -1797,7 +1800,8 @@ public final class AppState: ObservableObject {
             return CatchUpBackfillResult(messages: [], complete: false)
         }
         return CatchUpBackfillResult(
-            messages: ConversationStore.stampOwnership(page.messages, ownName: conv.ownDisplayName),
+            messages: ConversationStore.stampOwnership(
+                page.messages, ownName: conv.ownDisplayName, ownID: conv.ownUserID),
             complete: page.complete)
     }
 

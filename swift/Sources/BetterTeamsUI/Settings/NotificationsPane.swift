@@ -29,9 +29,13 @@ struct NotificationsPane: View {
     static func make(_ m: WindowModel?) -> AnyView {
         guard let m, let app = m.app else { return AnyView(SettingsUnavailable(text: "Sign in to set notifications.")) }
         let chats = m.graph.chats
+        // Live means signed in, not merely non-demo (message.md §10): a
+        // signed-out non-demo account gets unavailable (disabled) presence
+        // controls, never live-looking settings.
+        let live = !m.options.demo && app.accounts.activeID != nil
         return AnyView(NotificationsPane(notifs: app.notifs, rules: app.rules, quiet: app.quietHours,
                                          focus: app.focusSync, schedule: app.presenceSchedule,
-                                         truth: app.presenceTruth, presence: app.presence, live: !m.options.demo,
+                                         truth: app.presenceTruth, presence: app.presence, live: live,
                                          chatName: { id in chats.chats.first { $0.id == id }?.name ?? "Conversation" }))
     }
 

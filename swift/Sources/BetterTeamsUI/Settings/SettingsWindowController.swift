@@ -10,6 +10,7 @@
 // app delegate); demo runs bind to the demo stores (in-memory
 // defaults), so a demo session never reads or writes real settings.
 import AppKit
+import Combine
 import SwiftUI
 
 @MainActor
@@ -81,13 +82,20 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
     static var persists = true
     private var persists: Bool { Self.persists }
 
+    /// Panes already instantiated (bound to `builtModel`).
+    private var built: Set<String> = []
+    /// The model the materialized panes were bound to.
+    private weak var builtModel: WindowModel?
+    private var subs = Set<AnyCancellable>()
+
     private init() {
         tabs.tabStyle = .toolbar
         tabs.transitionOptions = []
         for p in Self.panes {
-            let vc = p.make()
-            vc.title = p.label
-            let item = NSTabViewItem(viewController: vc)
+            // Placeholder: the pane instantiates on first show/select,
+            // bound to the then-current model (message.md §10) — never to
+            // the sign-in-time or pre-switch stores.
+            let item = NSTabViewItem(viewController: NSViewController())
             item.identifier = p.id
             item.label = p.label
             item.image = NSImage(systemSymbolName: p.symbol, accessibilityDescription: p.label)
@@ -101,7 +109,16 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         window.toolbar?.allowsUserCustomization = false
         super.init(window: window)
         window.delegate = self
-        tabs.onSelect = { [weak self] in self?.syncTitle() }
+        tabs.onSelect = { [weak self] in
+            self?.materializeSelected()
+            self?.syncTitle()
+        }
+        // Session transition (switch, add, removal, restore, sign-in):
+        // drop materialized panes so they rebuild bound to the new
+        // account's stores instead of editing stale ones.
+        NotificationCenter.default.publisher(for: .accountStoresDidReset)
+            .sink { [weak self] _ in self?.rebind() }
+            .store(in: &subs)
         Self.loaded = self
     }
 
@@ -111,9 +128,13 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
     /// Shows Settings on `pane` (else the last pane). Evidence orders the
     /// window in without activating the app or taking key (§11.4).
     public func show(pane: String? = nil, evidence: Bool = false) {
+        ensureCurrent()
         let saved = persists ? UserDefaults.standard.string(forKey: Self.lastPaneKey) : nil
         let id = pane ?? saved ?? Self.panes.first?.id
-        if let i = Self.panes.firstIndex(where: { $0.id == id }) { tabs.selectedTabViewItemIndex = i }
+        if let i = Self.panes.firstIndex(where: { $0.id == id }) {
+            materialize(id: Self.panes[i].id)
+            tabs.selectedTabViewItemIndex = i
+        }
         syncTitle()
         if evidence {
             window?.center()
@@ -123,6 +144,40 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
             showWindow(nil)
             window?.makeKeyAndOrderFront(nil)
         }
+    }
+
+    /// Instantiates `id`'s pane bound to the current model (once).
+    private func materialize(id: String) {
+        guard let i = Self.panes.firstIndex(where: { $0.id == id }), !built.contains(id) else { return }
+        let vc = Self.panes[i].make()
+        vc.title = Self.panes[i].label
+        tabs.tabViewItems[i].viewController = vc
+        built.insert(id)
+        builtModel = Self.model
+    }
+
+    /// Materializes the toolbar-selected tab (tabs are placeholders until
+    /// shown, so toolbar clicks must instantiate too).
+    private func materializeSelected() {
+        let i = tabs.selectedTabViewItemIndex
+        guard Self.panes.indices.contains(i) else { return }
+        materialize(id: Self.panes[i].id)
+    }
+
+    /// The model moved (or the first show after it was set): drop
+    /// materialized panes and rebuild the visible one bound to it.
+    private func ensureCurrent() {
+        if builtModel !== Self.model { rebind() }
+    }
+
+    private func rebind() {
+        for id in built {
+            guard let i = Self.panes.firstIndex(where: { $0.id == id }) else { continue }
+            tabs.tabViewItems[i].viewController = NSViewController()
+        }
+        built.removeAll()
+        builtModel = Self.model
+        materializeSelected()
     }
 
     private func syncTitle() {

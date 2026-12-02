@@ -67,10 +67,10 @@ public enum FilesCommands {
         Command(copyLink, "Copy Link", menu: .init(.file, group: 4, order: 2), owner: .files),
         Command(openConversation, "Open Conversation", menu: .init(.file, group: 3, order: 4), owner: .files),
         Command(rename, "Rename\u{2026}", menu: .init(.file, group: 6, order: 0), owner: .files),
-        Command(moveTo, "Move To\u{2026}", menu: .init(.file, group: 6, order: 1), owner: .files),
-        Command(copyTo, "Copy To\u{2026}", menu: .init(.file, group: 6, order: 2), owner: .files),
+        Command(moveTo, "Move To\u{2026}", menu: .init(.file, group: 6, order: 2), owner: .files),
+        Command(copyTo, "Copy To\u{2026}", menu: .init(.file, group: 6, order: 4), owner: .files),
         // ⌘⌫, the Finder shortcut for removing an item.
-        Command(delete, "Delete\u{2026}", key: "\u{8}", menu: .init(.file, group: 6, order: 3), owner: .files),
+        Command(delete, "Delete\u{2026}", key: "\u{8}", menu: .init(.file, group: 6, order: 5), owner: .files),
         // Shift-Command-N, the Finder shortcut for a new folder (Command-N is New Chat).
         Command(newFolder, "New Folder\u{2026}", symbol: "folder.badge.plus", key: "n", modifiers: [.command, .shift],
                 menu: .init(.file, group: 2, order: 1), toolbar: .detail, owner: .files),

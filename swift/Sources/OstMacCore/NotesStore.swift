@@ -212,7 +212,9 @@ public final class NotesStore: ObservableObject {
     /// No-op for blank text or without a selected page. The write owns
     /// `appendGen`, not the selection `generation`: a later page load
     /// never clears the `appending` claim, and a scope change drops the
-    /// stale completion instead (C16).
+    /// stale completion instead (C16). (Draft clearing rides the
+    /// view-side NotesDraftTracker, which keys drafts by page and clears
+    /// only on its own write's success.)
     public func append(text: String) {
         let body = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !body.isEmpty, let id = selectedPageID, !appending else { return }

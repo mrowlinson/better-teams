@@ -1385,16 +1385,17 @@ public enum CoreReads {
         return seg.removingPercentEncoding ?? seg
     }
 
-    /// True when `mri` is the signed-in user (verbatim port).
+    /// True when `mri` names the signed-in user: parsed-principal
+    /// equality, never a suffix guess. Each side reduces to its orgid
+    /// object id when it parses (`8:orgid:<oid>` vs a bare Graph oid
+    /// still match); anything else compares exactly (case-insensitive).
+    /// A short oid that merely ends another principal's MRI no longer
+    /// reads as self.
     static func mriIsSelf(_ mri: String, selfOID: String) -> Bool {
-        if selfOID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            || mri.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        {
-            return false
-        }
-        let m = mri.lowercased()
-        let o = selfOID.lowercased()
-        return m == o || m.hasSuffix(o)
+        guard let m = RosterOwnership.normalized(mri),
+              let o = RosterOwnership.normalized(selfOID)
+        else { return false }
+        return m == o
     }
 
     static func messageTypeKept(_ messagetype: String) -> Bool {

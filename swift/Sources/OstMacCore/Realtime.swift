@@ -162,10 +162,11 @@ public struct RealtimeMessage: Decodable, Sendable, Identifiable {
     public var asChatMessage: ChatMessage {
         let r = reactions ?? []
         if isEdit, let edited = editedID {
-            return ChatMessage(id: edited, sender: sender, timestamp: time, content: text, raw: raw, reactions: r)
+            return ChatMessage(id: edited, sender: sender, timestamp: time, content: text, raw: raw, reactions: r,
+                               senderID: senderID)
         }
         return ChatMessage(id: msgId, sender: sender, timestamp: time, content: text, raw: raw, reactions: r,
-                           clientMessageID: clientMessageID)
+                           clientMessageID: clientMessageID, senderID: senderID)
     }
 }
 

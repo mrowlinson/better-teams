@@ -6,6 +6,19 @@ public enum ChatListFormat {
     /// Short timestamp: locale clock today (`2:12 PM` en_US), `Yesterday`,
     /// weekday (`Mon`) within 7 days, `M/d` older. `nil`/blank → `""`.
     /// Unparseable → trimmed passthrough.
+    /// Date entry point (message.md §10): formats `date` directly instead
+    /// of round-tripping through an ISO string and back (the per-row
+    /// Date → ISO → Date churn in ActivityRow.time).
+    public static func previewTime(
+        date: Date,
+        now: Date = Date(),
+        calendar: Calendar = .autoupdatingCurrent,
+        locale: Locale = .current
+    ) -> String {
+        preview(day: calendar.startOfDay(for: date), date: date, now: now,
+                calendar: calendar, locale: locale)
+    }
+
     public static func previewTime(
         _ raw: String?,
         now: Date = Date(),
@@ -16,8 +29,18 @@ public enum ChatListFormat {
               !trimmed.isEmpty
         else { return "" }
         guard let date = parse(trimmed) else { return trimmed }
+        return preview(
+            day: calendar.startOfDay(for: date), date: date, now: now,
+            calendar: calendar, locale: locale)
+    }
+
+    /// Shared tail: day-bucketed label for an already-resolved `date`
+    /// (kept identical for the string and Date entry points).
+    private static func preview(
+        day startDate: Date, date: Date, now: Date,
+        calendar: Calendar, locale: Locale
+    ) -> String {
         let startNow = calendar.startOfDay(for: now)
-        let startDate = calendar.startOfDay(for: date)
         if startDate == startNow {
             return styler.shortTime(
                 from: date, timeZone: calendar.timeZone, locale: locale)
@@ -55,6 +78,14 @@ public enum ChatListFormat {
     public static func filterMentions(_ chats: [ChatItem], mentionedIDs: Set<String>) -> [ChatItem] {
         guard !mentionedIDs.isEmpty else { return [] }
         return chats.filter { mentionedIDs.contains($0.id) }
+    }
+
+    /// Stored pick, honored only while its row is on screen (message.md
+    /// §10): a recent pick hidden by the directory list — or filtered out
+    /// of the list — stays stored but submits and arms nothing.
+    public static func visiblePick(_ picked: String?, in candidates: [ChatItem]) -> String? {
+        guard let id = picked, candidates.contains(where: { $0.id == id }) else { return nil }
+        return id
     }
 
     /// Hidden filter (om-mute-hide): drop chats whose id is in

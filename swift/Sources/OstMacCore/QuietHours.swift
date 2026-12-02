@@ -26,7 +26,12 @@ import Foundation
 /// Daily schedule window: notify-silence between start and end on the
 /// selected weekdays. Minutes are local minutes-since-midnight
 /// (0..<1440, clamped); weekdays are Calendar numbers (1 = Sunday).
-public struct QuietHoursWindow: Codable, Sendable, Equatable {
+public struct QuietHoursWindow: Codable, Sendable, Equatable, Identifiable {
+    /// Stable row identity (message.md §10): editors bind by id, so
+    /// deleting a window can no longer re-target a surviving editor.
+    /// Excluded from == (two identically configured windows are equal)
+    /// and defaulted on decode (pre-id persisted data still loads).
+    public var id: UUID
     public var enabled: Bool
     public var startMinutes: Int
     public var endMinutes: Int
@@ -34,15 +39,37 @@ public struct QuietHoursWindow: Codable, Sendable, Equatable {
     public var days: [Int]
 
     public init(
+        id: UUID = UUID(),
         enabled: Bool = false,
         startMinutes: Int = 22 * 60,
         endMinutes: Int = 7 * 60,
         days: [Int] = [1, 2, 3, 4, 5, 6, 7]
     ) {
+        self.id = id
         self.enabled = enabled
         self.startMinutes = startMinutes
         self.endMinutes = endMinutes
         self.days = days
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, enabled, startMinutes, endMinutes, days
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = (try? c.decode(UUID.self, forKey: .id)) ?? UUID()
+        enabled = (try? c.decode(Bool.self, forKey: .enabled)) ?? false
+        startMinutes = (try? c.decode(Int.self, forKey: .startMinutes)) ?? 22 * 60
+        endMinutes = (try? c.decode(Int.self, forKey: .endMinutes)) ?? 7 * 60
+        days = (try? c.decode([Int].self, forKey: .days)) ?? [1, 2, 3, 4, 5, 6, 7]
+    }
+
+    public static func == (lhs: QuietHoursWindow, rhs: QuietHoursWindow) -> Bool {
+        lhs.enabled == rhs.enabled
+            && lhs.startMinutes == rhs.startMinutes
+            && lhs.endMinutes == rhs.endMinutes
+            && lhs.days == rhs.days
     }
 
     /// Minutes in a day (exclusive upper bound after clamping).
@@ -98,7 +125,9 @@ public struct QuietHoursWindow: Codable, Sendable, Equatable {
     /// "22:00" style label (24h, deterministic across locales).
     public static func label(minutes: Int) -> String {
         let m = norm(minutes)
-        return String(format: "%02d:%02d", m / 60, m % 60)
+        // No %d: Swift Int is 64-bit (message.md §10).
+        let h = m / 60, mm = m % 60
+        return "\(h < 10 ? "0\(h)" : "\(h)"):\(mm < 10 ? "0\(mm)" : "\(mm)")"
     }
 
     /// "22:00–07:00" style range label.
@@ -365,6 +394,21 @@ public final class QuietHoursStore: ObservableObject {
             windows[0] = QuietHoursWindow()
         } else {
             windows.remove(at: index)
+        }
+    }
+
+    /// Remove the window with `id` (stable-identity removal for editors
+    /// bound by id; message.md §10). Window #1 keeps its pin rule: when
+    /// it is the target it is cleared to a default window (keeping its
+    /// id) instead of dropped. Unknown ids are a no-op.
+    public func removeWindow(id: UUID) {
+        guard let i = windows.firstIndex(where: { $0.id == id }) else { return }
+        if i == 0 {
+            var fresh = QuietHoursWindow()
+            fresh.id = windows[0].id
+            windows[0] = fresh
+        } else {
+            windows.remove(at: i)
         }
     }
 

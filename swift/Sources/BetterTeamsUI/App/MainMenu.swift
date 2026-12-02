@@ -5,7 +5,10 @@ import AppKit
 
 @MainActor
 enum MainMenu {
-    private static var delegates: [DynamicMenuDelegate] = []
+    /// Submenu delegates, one per submenu command (message.md §10):
+    /// keyed, so rebuilding the menu reuses instead of appending to a
+    /// process-global array forever.
+    private static var delegates: [CommandID: DynamicMenuDelegate] = [:]
 
     static func build() -> NSMenu {
         let bar = NSMenu(title: "Main")
@@ -61,8 +64,14 @@ enum MainMenu {
         if c.isSubmenu {
             let item = NSMenuItem(title: c.title, action: nil, keyEquivalent: "")
             let m = NSMenu(title: c.title)
-            let d = DynamicMenuDelegate(c.id, controller: nil)
-            delegates.append(d)
+            let d: DynamicMenuDelegate
+            if let hit = delegates[c.id] {
+                d = hit
+            } else {
+                let fresh = DynamicMenuDelegate(c.id, controller: nil)
+                delegates[c.id] = fresh
+                d = fresh
+            }
             m.delegate = d
             m.autoenablesItems = false
             item.submenu = m

@@ -79,7 +79,11 @@ final class ImageViewerController: NSWindowController, NSWindowDelegate {
 
     // MARK: - Open
 
-    func show(nav: ImageViewerNav, thumbs: @escaping ThumbProvider, demo: Bool, saver: @escaping Saver) {
+    /// Opens the viewer. `passive` (evidence) orders front without
+    /// activating the app or taking key (message.md §10: passive captures
+    /// must not go key); live opens keep makeKeyAndOrderFront.
+    func show(nav: ImageViewerNav, thumbs: @escaping ThumbProvider, demo: Bool, saver: @escaping Saver,
+              passive: Bool = false) {
         self.nav = nav
         self.thumbs = thumbs
         self.saver = saver
@@ -90,7 +94,11 @@ final class ImageViewerController: NSWindowController, NSWindowDelegate {
         // Already open: the frame stays; the new image letterboxes in it.
         if w.isVisible {
             present(resetZoom: true)
-            w.makeKeyAndOrderFront(nil)
+            if passive {
+                EvidenceActivation.present(w)
+            } else {
+                w.makeKeyAndOrderFront(nil)
+            }
             return
         }
         // IMGWIN2: the final frame is set BEFORE ordering in and never
@@ -111,8 +119,12 @@ final class ImageViewerController: NSWindowController, NSWindowDelegate {
             let natural = ImageViewerOpenSize.natural(cached: cached, metadata: item.pixelSize, thumb: m.thumb?.size)
             self.place(w, natural: natural, on: screen)
             self.present(resetZoom: true)
-            w.makeKeyAndOrderFront(nil)
-            w.makeFirstResponder(w.contentView)
+            if passive {
+                EvidenceActivation.present(w)
+            } else {
+                w.makeKeyAndOrderFront(nil)
+                w.makeFirstResponder(w.contentView)
+            }
         }
     }
 

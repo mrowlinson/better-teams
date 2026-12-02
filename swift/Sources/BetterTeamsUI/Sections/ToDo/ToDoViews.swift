@@ -74,12 +74,22 @@ enum ToDoTasksState: Equatable {
 enum ToDoFormat {
     /// Graph To Do `dueDateTime.dateTime` ("2026-09-23T10:00:00.0000000",
     /// zone carried separately): To Do due dates are days, so only the
-    /// date part counts, read in the local calendar.
+    /// date part counts, parsed as a Gregorian wire date (message.md
+    /// §10). Invalid components (month 13, February 30, …) are nil —
+    /// `Calendar.date(from:)` would otherwise normalize them into a
+    /// neighboring month in the user's calendar.
     static func dueDate(_ raw: String?, calendar: Calendar = .current) -> Date? {
         guard let raw, raw.count >= 10 else { return nil }
         let parts = raw.prefix(10).split(separator: "-").compactMap { Int($0) }
         guard parts.count == 3 else { return nil }
-        return calendar.date(from: DateComponents(year: parts[0], month: parts[1], day: parts[2]))
+        let (y, m, d) = (parts[0], parts[1], parts[2])
+        guard (1...12).contains(m) else { return nil }
+        var g = Calendar(identifier: .gregorian)
+        g.timeZone = calendar.timeZone
+        guard let maxDay = g.range(of: .day, in: .month, for: g.date(from: DateComponents(year: y, month: m, day: 1)) ?? Date.distantPast)?.count,
+              (1...maxDay).contains(d)
+        else { return nil }
+        return g.date(from: DateComponents(year: y, month: m, day: d))
     }
 
     static func isOverdue(_ task: ReminderTask, now: Date, calendar: Calendar = .current) -> Bool {
@@ -140,7 +150,19 @@ struct ToDoTasksPane: View {
     @ObservedObject var reminders: RemindersViewModel
     @ObservedObject var viewState: ToDoViewState
     @Environment(\.windowModel) private var model
-    @State private var draft = ""
+    /// Add-field drafts keyed by list (message.md §10): switching lists
+    /// preserves each destination's typed-but-unsent text, and the draft
+    /// clears only on confirmed acceptance — never on tap, never on a
+    /// failed add.
+    @State private var drafts: [String: String] = [:]
+
+    /// Draft binding for one list (empty key = no list, inert field).
+    private func draft(for listID: String?) -> Binding<String> {
+        let key = listID ?? ""
+        return Binding(
+            get: { drafts[key] ?? "" },
+            set: { drafts[key] = $0 })
+    }
 
     var body: some View {
         if let model {
@@ -168,9 +190,10 @@ struct ToDoTasksPane: View {
         let hiddenCount = reminders.tasks.count - rows.count
         return VStack(spacing: 0) {
             HStack(spacing: 12) {
-                AddTaskField(text: $draft) {
-                    reminders.add(title: draft)
-                    draft = ""
+                AddTaskField(text: draft(for: reminders.selectedListID)) {
+                    guard let listID = reminders.selectedListID else { return }
+                    let title = drafts[listID] ?? ""
+                    reminders.add(title: title, onAccepted: { drafts[listID] = "" })
                 }
                 Toggle("Show Completed", isOn: $viewState.showCompleted)
                     .toggleStyle(.checkbox)

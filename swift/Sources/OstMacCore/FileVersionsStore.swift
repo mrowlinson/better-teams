@@ -12,6 +12,8 @@ public final class FileVersionsStore: ObservableObject {
     @Published public private(set) var state: FileVersionsState = .loading
     @Published public private(set) var restoringIDs: Set<String> = []
     @Published public private(set) var savingIDs: Set<String> = []
+    /// Open claim handles held for live save flights (F3).
+    private var heldClaimHandles: [String: FileHandle] = [:]
     @Published public private(set) var savedPath: String?
     @Published public private(set) var restoredID: String?
     public private(set) var driveID: String?
@@ -218,13 +220,19 @@ public final class FileVersionsStore: ObservableObject {
             return
         }
         savingIDs.insert(key)
+        // F3: the claim handle stays open for the flight (it closes
+        // when the flight releases it) instead of dropping at once.
+        heldClaimHandles[key] = claim.handle
         let fetcher = downloadFetcher
         let versionID = version.id
         let account = owningAccountID
         let gen = openGeneration
         let dest = claim.url
         Task {
-            defer { savingIDs.remove(key) }
+            defer {
+                savingIDs.remove(key)
+                heldClaimHandles.removeValue(forKey: key)
+            }
             do {
                 let resp = try await Task.blocking {
                     try fetcher(d, i, versionID, dest.path)

@@ -19,6 +19,12 @@ struct StatusMessageSection: View {
         presence.own?.statusMessage ?? saver.savedMessage
     }
 
+    /// Exact 60-character display truncation (message.md §10; pure +
+    /// unit-tested): longer shows 59 + "…", exactly 60 shows all 60.
+    static func truncated(_ s: String) -> String {
+        s.count > 60 ? String(s.prefix(59)) + "…" : s
+    }
+
     private var draft: StatusMessageDraft {
         StatusMessageDraft(message: message, duration: duration)
     }
@@ -29,7 +35,9 @@ struct StatusMessageSection: View {
 
     var body: some View {
         Section {
-            LabeledContent("Current", value: current.map { String($0.prefix(59)) + ($0.count > 60 ? "…" : "") } ?? "None")
+            // Exact 60-character truncation (message.md §10): the old shape
+            // dropped the last character of an exactly-60 message.
+            LabeledContent("Current", value: current.map(Self.truncated) ?? "None")
             TextField("Status message", text: $message, prompt: Text("What are you working on?"))
                 .textFieldStyle(.roundedBorder)
                 .disabled(!live || saver.saving)

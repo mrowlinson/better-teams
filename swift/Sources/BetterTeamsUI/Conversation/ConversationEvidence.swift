@@ -89,7 +89,7 @@ enum ConversationEvidence {
         let others = conv.messages.filter { !$0.isOwn && !$0.deleted }
         let own = conv.messages.filter { $0.isOwn && !$0.deleted && !conv.failedIDs.contains($0.id) }
         if seeds.contains("pending") {
-            conv.ingest(ChatMessage(id: "pending-evidence", sender: "Me", timestamp: Date().ISO8601Format(),
+            conv.ingest(ChatMessage(id: "pending-evidence", sender: "Me", timestamp: DemoClock.now.ISO8601Format(),
                                     content: "Uploading the review deck now…", isOwn: true),
                         keepOwnership: true)
         }
@@ -105,7 +105,7 @@ enum ConversationEvidence {
             PollRegistry.register(poll, messageID: "poll-evidence")
             try? PollRegistry.vote(messageID: "poll-evidence", optionIDs: ["o1"])
             conv.ingest(ChatMessage(id: "poll-evidence", sender: "Megan Harper",
-                                    timestamp: Date().ISO8601Format(),
+                                    timestamp: DemoClock.now.ISO8601Format(),
                                     content: PollPayload.fallbackText(poll: poll),
                                     isOwn: false),
                         keepOwnership: true)
@@ -114,7 +114,7 @@ enum ConversationEvidence {
             // COMPOSER-A: a received message holding the toolbar's
             // markdown, so captures show the emphasis render.
             conv.ingest(ChatMessage(id: "rich-evidence", sender: "Megan Harper",
-                                    timestamp: Date().ISO8601Format(),
+                                    timestamp: DemoClock.now.ISO8601Format(),
                                     content: "**Budget** approved, *see notes*\n__Sign here__ and ~~old total~~\n`deploy.sh` at 10",
                                     isOwn: false),
                         keepOwnership: true)
@@ -127,7 +127,7 @@ enum ConversationEvidence {
                 note: "Shipped the release a day early — thank you!",
                 sender: "Megan Harper", attachmentID: "evidence-praise-1")
             conv.ingest(ChatMessage(id: "praise-evidence", sender: "Megan Harper",
-                                    timestamp: Date().ISO8601Format(),
+                                    timestamp: DemoClock.now.ISO8601Format(),
                                     content: "",
                                     isOwn: false, raw: raw),
                         keepOwnership: true)
@@ -136,7 +136,7 @@ enum ConversationEvidence {
             // Lane stickers: a received official-shape sticker (demo
             // image URL, so it renders offline) for render captures.
             conv.ingest(ChatMessage(id: "sticker-evidence", sender: "Megan Harper",
-                                    timestamp: Date().ISO8601Format(),
+                                    timestamp: DemoClock.now.ISO8601Format(),
                                     content: "",
                                     isOwn: false,
                                     raw: "<p><readonly aria-label=\"Party!\" contenteditable=\"false\" itemtype=\"http://schema.skype.com/Sticker\" title=\"Party!\"><img src=\"demo://photo-1\" width=\"480\" height=\"320\" itemscope=\"image/png\" itemtype=\"http://schema.skype.com/AMSImage\" alt=\"Party!\" id=\"demo-sticker-1\" itemid=\"demo-sticker-1\" href=\"demo://photo-1\" target-src=\"demo://photo-1\"></readonly></p>"),
@@ -168,15 +168,17 @@ enum ConversationEvidence {
         if seeds.contains("attach") { services.attachments(for: chatID).stage(paths: demoFiles()) }
         if seeds.contains("typing"), let typing = m.app?.typing {
             typing.timeout = 3600
-            let json = #"{"chat_id":"\#(chatID)","sender":"Megan Harper","time":"\#(Date().ISO8601Format())"}"#
+            let json = #"{"chat_id":"\#(chatID)","sender":"Megan Harper","time":"\#(DemoClock.now.ISO8601Format())"}"#
             if let ev = try? JSONDecoder().decode(TypingEvent.self, from: Data(json.utf8)) { typing.ingest(ev) }
         }
         if seeds.contains("scheduled"), let q = services.scheduled(m) {
+            // Fixture clock (message.md §10): seeds stamp DemoClock.now —
+            // the pinned evidence moment — never the wall clock.
             let name = m.graph.chats.chat(id: chatID)?.name ?? "Conversation"
             q.enqueue(chatID: chatID, chatName: name, text: "Reminder: design review moves to 10 AM.",
-                      fireAt: ScheduledPresets.tomorrow9AM())
+                      fireAt: ScheduledPresets.tomorrow9AM(now: DemoClock.now))
             q.enqueue(chatID: chatID, chatName: name, text: "Weekly status: the review deck is ready for comments.",
-                      fireAt: ScheduledPresets.tonight8PM(now: Date().addingTimeInterval(86_400)))
+                      fireAt: ScheduledPresets.tonight8PM(now: DemoClock.now.addingTimeInterval(86_400)))
         }
         if seeds.contains("pins"), let app = m.app {
             // Evidence-only pin store (its own key, reset per run, in the
@@ -184,7 +186,7 @@ enum ConversationEvidence {
             // in the demo account's pins or write a real key.
             app.storageDefaults.removeObject(forKey: pinsKey)
             let store = PinnedMessageStore(defaults: app.storageDefaults, key: pinsKey)
-            let start = Date().addingTimeInterval(-600)
+            let start = DemoClock.now.addingTimeInterval(-600)
             for (i, target) in others.prefix(2).enumerated() {
                 store.pin(chatID: chatID, message: target, at: start.addingTimeInterval(Double(i) * 60))
             }

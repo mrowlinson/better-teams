@@ -15,8 +15,8 @@ public enum ApprovalsCommands {
         Command(refresh, "Refresh Approvals",
                 menu: .init(.view, group: 5, order: 0), owner: .native(.approvals)),
         Command(approve, "Approve Request",
-                menu: .init(.file, group: 5, order: 0), owner: .native(.approvals)),
-        Command(reject, "Reject Request",
                 menu: .init(.file, group: 5, order: 1), owner: .native(.approvals)),
+        Command(reject, "Reject Request",
+                menu: .init(.file, group: 5, order: 2), owner: .native(.approvals)),
     ]
 }

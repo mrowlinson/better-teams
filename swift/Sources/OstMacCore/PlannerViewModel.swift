@@ -441,8 +441,9 @@ public final class PlannerViewModel: ObservableObject {
     /// Add a task to one bucket of the selected plan. Empty titles and
     /// unknown buckets are ignored. The plan is captured at the call
     /// (C12): a board switch mid-write must not append the created task
-    /// to whichever board is now visible.
-    public func add(bucketID: String, title: String) {
+    /// to whichever board is now visible. `onAccepted` fires on confirmed
+    /// acceptance only (message.md §10) — the add field clears then.
+    public func add(bucketID: String, title: String, onAccepted: (() -> Void)? = nil) {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
               let planID = selectedPlanID,
@@ -455,21 +456,21 @@ public final class PlannerViewModel: ObservableObject {
             tasks.append(created)
             demoLedger?.recordTask(created)
             boardError = nil
+            onAccepted?()
             return
         }
         let fetcher = addFetcher
         boardError = nil
-        Task.blocking { [weak self] in
+        // Outer task inherits MainActor (onAccepted runs there); only the
+        // fetcher runs off-main via the blocking executor.
+        Task { [weak self, onAccepted] in
             do {
-                let created = try fetcher(planID, bucketID, trimmed)
-                await MainActor.run { [weak self] in
-                    guard let self, self.selectedPlanID == planID else { return }
-                    self.tasks.append(created.task)
-                }
+                let created = try await Task.blocking { try fetcher(planID, bucketID, trimmed) }.value
+                guard let self, self.selectedPlanID == planID else { return }
+                self.tasks.append(created.task)
+                onAccepted?()
             } catch {
-                await MainActor.run { [weak self] in
-                    self?.boardError = Self.message(for: error)
-                }
+                self?.boardError = Self.message(for: error)
             }
         }
     }

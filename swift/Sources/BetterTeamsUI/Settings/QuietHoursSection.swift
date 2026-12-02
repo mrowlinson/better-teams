@@ -36,17 +36,22 @@ struct DoNotDisturbSection: View {
 struct QuietHoursSection: View {
     @ObservedObject var quiet: QuietHoursStore
     @ObservedObject var focus: FocusSyncStore
-    @State private var atLimit = false
+
+    /// The cap notice follows current state (message.md §10): a stale
+    /// flag would keep showing the limit after a deletion.
+    private var atLimit: Bool { quiet.windows.count >= QuietHoursStore.maxWindows }
 
     var body: some View {
         Section {
-            // R4: index identity, built by the helper above so the
-            // ForEach itself carries no banned identity form.
-            ForEach(indexedWindows(quiet.windows), id: \.offset) { i, _ in
-                WindowEditor(window: binding(i), title: quiet.windows.count > 1 ? "Window \(i + 1)" : "Quiet hours",
-                             remove: i == 0 ? nil : { quiet.removeWindow(at: i) })
+            // Stable window IDs (message.md §10): editors bind by id, so
+            // deleting a window keeps each surviving editor on its own
+            // window instead of the row that slid into its offset.
+            ForEach($quiet.windows) { $window in
+                WindowEditor(window: $window,
+                             title: quiet.windows.count > 1 ? "Window \(number(of: window))" : "Quiet hours",
+                             remove: isFirst(window) ? nil : { quiet.removeWindow(id: window.id) })
             }
-            Button("Add Window") { atLimit = !quiet.addWindow() }
+            Button("Add Window") { _ = quiet.addWindow() }
             Toggle("Stay quiet while a Focus is on", isOn: $focus.syncEnabled)
         } header: {
             Text("Quiet Hours")
@@ -57,16 +62,15 @@ struct QuietHoursSection: View {
         }
     }
 
-    private func binding(_ i: Int) -> Binding<QuietHoursWindow> {
-        Binding(get: { i < quiet.windows.count ? quiet.windows[i] : QuietHoursWindow() },
-                set: { if i < quiet.windows.count { quiet.windows[i] = $0 } })
+    /// Display number follows the window's current position (1-based).
+    private func number(of window: QuietHoursWindow) -> Int {
+        (quiet.windows.firstIndex(of: window) ?? 0) + 1
     }
-}
 
-/// R4: index-stable rows for the windows list, enumerated outside the
-/// ForEach so no banned identity form appears inside it.
-private func indexedWindows(_ windows: [QuietHoursWindow]) -> [(offset: Int, element: QuietHoursWindow)] {
-    Array(windows.enumerated())
+    /// Window #1 is pinned (the store clears it instead of dropping it).
+    private func isFirst(_ window: QuietHoursWindow) -> Bool {
+        quiet.windows.first == window
+    }
 }
 
 /// One window: enable switch, From/To, weekdays, optional Remove.

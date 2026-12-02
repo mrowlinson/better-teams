@@ -264,13 +264,19 @@ public final class ComposeAttachmentsStore: ObservableObject {
                 continue
             }
             // D3: hold the process-wide gauge lease while this file's
-            // `%` polls and its bytes stream (see UploadGate).
-            await UploadGate.shared.acquire()
+            // `%` polls and its bytes stream (see UploadGate). F1: a
+            // cancelled wait owns no lease — stop the queue, release nothing.
+            let lease: UploadGate.Lease
+            do {
+                lease = try await UploadGate.shared.acquire()
+            } catch {
+                break
+            }
             let poll = startProgressPoll(id: item.id)
             do {
                 defer {
                     poll.cancel()
-                    UploadGate.shared.release()
+                    UploadGate.shared.release(lease)
                     uploadProgress.removeValue(forKey: item.id)
                 }
                 let fetcher = uploadFetcher

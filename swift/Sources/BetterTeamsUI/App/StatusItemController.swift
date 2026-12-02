@@ -73,14 +73,19 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         it.button?.setAccessibilityLabel(unread ? "Better Teams, unread messages" : "Better Teams")
     }
 
-    /// Template symbol, with a dot at the top trailing corner when unread.
-    static func image(unread: Bool) -> NSImage? {
+    /// The two status item images, built once (message.md §10): sync()
+    /// runs on every settings change, and rebuilding the dot composite
+    /// per unrelated change is pure waste.
+    private static let plainImage: NSImage? = {
         guard let symbol = NSImage(systemSymbolName: "bubble.left.and.bubble.right",
                                    accessibilityDescription: "Better Teams") else { return nil }
-        guard unread else {
-            symbol.isTemplate = true
-            return symbol
-        }
+        symbol.isTemplate = true
+        return symbol
+    }()
+
+    private static let unreadImage: NSImage? = {
+        guard let symbol = NSImage(systemSymbolName: "bubble.left.and.bubble.right",
+                                   accessibilityDescription: "Better Teams") else { return nil }
         let size = NSSize(width: symbol.size.width + 3, height: symbol.size.height)
         let img = NSImage(size: size, flipped: false) { r in
             symbol.draw(in: NSRect(x: 0, y: 0, width: symbol.size.width, height: symbol.size.height))
@@ -89,6 +94,11 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         }
         img.isTemplate = true
         return img
+    }()
+
+    /// Template symbol, with a dot at the top trailing corner when unread.
+    static func image(unread: Bool) -> NSImage? {
+        unread ? unreadImage : plainImage
     }
 
     /// Contents, in order (§9.2); rebuilt each time the menu opens.

@@ -29,8 +29,9 @@ struct WeekdayPicker: View {
     var body: some View {
         LabeledContent("Days") {
             HStack(spacing: 4) {
-                ForEach(0..<order.count) { k in
-                    let day = order[k]
+                // Weekday IDs in locale order (message.md §10): iterate the
+                // days themselves, never rebuild the order per index.
+                ForEach(order, id: \.self) { day in
                     Toggle(isOn: binding(day)) {
                         Text(calendar.veryShortWeekdaySymbols[day - 1])
                             .frame(minWidth: 14)

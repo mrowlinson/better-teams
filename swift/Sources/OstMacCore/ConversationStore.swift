@@ -272,9 +272,7 @@ public final class ConversationStore: ObservableObject {
         persistHistory() // the chat being left (keeps realtime rows)
         // D6: per-thread metadata resets on ID change (stale names,
         // failed/pending rows, undo/forward state, fades, journals and
-        // poll budgets never leak into the next thread). A same-chat
-        // reload keeps its rows: they seed the arrival journal so the
-        // fresh page merges over them instead of dropping them (D5).
+        // poll budgets never leak into the next thread).
         let changed = self.chatID != chatID
         // The outgoing chat's unsent rows park first (restored only by
         // the same chat under the same account).
@@ -283,12 +281,21 @@ public final class ConversationStore: ObservableObject {
         if changed {
             self.chatName = chatName
             clearThreadState()
-            arrivalJournal = []
         } else if let n = chatName {
             self.chatName = n
-        } else {
-            arrivalJournal = messages
         }
+        // Baseline vs post-request deltas: the on-screen rows are the
+        // baseline — they merge with the fresh page by id, never via
+        // the journal. The journal records only rows and mutations
+        // first observed after the GET starts, so a same-chat reload
+        // can undo nothing and resurrect nothing. Named and nameless
+        // reloads behave the same.
+        journalBaselineIDs = Set(messages.map(\.id))
+        arrivalJournal = []
+        journalMutations = [:]
+        journalDeletes = []
+        journalReactions = [:]
+        pendingJournalEdits = [:]
         journalingOpen = true
         pageToken = nil
         fallbackToken = nil
@@ -300,6 +307,7 @@ public final class ConversationStore: ObservableObject {
         jumpMissedID = nil
         openGeneration += 1
         let gen = openGeneration
+        journalGeneration = gen
         var seek: String? = {
             let t = (seekMessageID ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             return t.isEmpty ? nil : t
@@ -308,7 +316,7 @@ public final class ConversationStore: ObservableObject {
         if let cached {
             // Stored rows carry their own isOwn; restamp only with a
             // known name (a nil name would flip every own bubble).
-            messages = ownDisplayName.map { Self.stampOwnership(cached.messages, ownName: $0) } ?? cached.messages
+            messages = ownDisplayName.map { Self.stampOwnership(cached.messages, ownName: $0, ownID: self.ownUserID) } ?? cached.messages
             pageToken = cached.pageToken
             loading = false
             didLoad = true
@@ -342,7 +350,10 @@ public final class ConversationStore: ObservableObject {
             let me: WhoamiResponse? = try? await Task.blocking(priority: .userInitiated) {
                 try hop.run { try RustCore.whoami() }
             }.value
-            guard gen == self.openGeneration else { return } // superseded
+            guard gen == self.openGeneration else {
+                self.finalizeJournalIfMine(gen)
+                return
+            } // superseded
             if let me {
                 self.ownDisplayName = me.display_name
                 self.ownUserID = me.id.isEmpty ? nil : me.id
@@ -351,22 +362,28 @@ public final class ConversationStore: ObservableObject {
                 let resp = try await Task.blocking(priority: .userInitiated) {
                     try hop.run { try RustCore.messages(chatID: chatID, limit: limit, profile: hop.accountID) }
                 }.value
-                guard gen == self.openGeneration else { return }
-                let stamped = Self.stampOwnership(resp.messages, ownName: self.ownDisplayName)
+                guard gen == self.openGeneration else {
+                    self.finalizeJournalIfMine(gen)
+                    return
+                }
+                let stamped = Self.stampOwnership(resp.messages, ownName: self.ownDisplayName, ownID: self.ownUserID)
                 var chainWindow = true
                 if let cached {
                     let restamped = self.ownDisplayName == nil
-                        ? self.messages : Self.stampOwnership(self.messages, ownName: self.ownDisplayName)
+                        ? self.messages : Self.stampOwnership(self.messages, ownName: self.ownDisplayName, ownID: self.ownUserID)
                     let fresh = Self.mergedFresh(stamped, into: restamped, keeping: self.unseenSentIDs)
                     self.noteSeen(stamped)
-                    if fresh.messages != self.messages { self.messages = fresh.messages }
-                    // D5: replay GET-window arrivals the cached merge may
+                    // In-flight optimistic mutations survive the merge
+                    // like they do in refresh (same reapply rule).
+                    let merged = self.reapplyPendingMutations(to: fresh.messages, chatID: chatID)
+                    if merged != self.messages { self.messages = merged }
+                    // D5: replay GET-window deltas the cached merge may
                     // have dropped (no-op for rows already incorporated).
                     let replayed = Self.replayJournal(
-                        self.arrivalJournal, edits: self.pendingJournalEdits, over: self.messages)
-                    self.arrivalJournal = []
-                    self.pendingJournalEdits = [:]
-                    self.journalingOpen = false
+                        self.arrivalJournal, edits: self.pendingJournalEdits,
+                        mutations: self.journalMutations, deletes: self.journalDeletes,
+                        reactions: self.journalReactions, over: self.messages)
+                    self.finalizeJournal()
                     if replayed != self.messages { self.messages = replayed }
                     if !self.messages.isEmpty { self.emptyQuietPolls = 0 }
                     if fresh.contiguous {
@@ -386,14 +403,17 @@ public final class ConversationStore: ObservableObject {
                     // D5: the fresh page predates GET-window arrivals —
                     // replay the journal over it instead of assigning.
                     self.messages = Self.replayJournal(
-                        self.arrivalJournal, edits: self.pendingJournalEdits, over: stamped)
-                    self.arrivalJournal = []
-                    self.pendingJournalEdits = [:]
-                    self.journalingOpen = false
+                        self.arrivalJournal, edits: self.pendingJournalEdits,
+                        mutations: self.journalMutations, deletes: self.journalDeletes,
+                        reactions: self.journalReactions, over: stamped)
+                    self.finalizeJournal()
                     if !self.messages.isEmpty { self.emptyQuietPolls = 0 }
                     self.pageToken = resp.page_token
                 }
-                self.onHistory?(chatID, stamped)
+                // EFFECTIVE rows to indexing/digest: the merged + replayed
+                // list, never the raw page (it can re-index content the
+                // journal just deleted or edited).
+                self.onHistory?(chatID, self.messages)
                 self.didLoad = true
                 // Chain older pages until the window is covered.
                 var pages = 1
@@ -409,7 +429,7 @@ public final class ConversationStore: ObservableObject {
                             try hop.run { try RustCore.messagesPage(chatID: chatID, pageToken: tok, limit: limit, profile: hop.accountID) }
                         }.value
                         guard gen == self.openGeneration else { return }
-                        let stamped = Self.stampOwnership(next.messages, ownName: self.ownDisplayName)
+                        let stamped = Self.stampOwnership(next.messages, ownName: self.ownDisplayName, ownID: self.ownUserID)
                         self.messages = Self.prepend(stamped, to: self.messages)
                         self.onHistory?(chatID, stamped)
                         self.pageToken = next.page_token
@@ -440,7 +460,7 @@ public final class ConversationStore: ObservableObject {
                                 try hop.run { try RustCore.messagesPage(chatID: chatID, pageToken: tok, limit: limit, profile: hop.accountID) }
                             }.value
                             guard gen == self.openGeneration else { return }
-                            let stamped = Self.stampOwnership(next.messages, ownName: self.ownDisplayName)
+                            let stamped = Self.stampOwnership(next.messages, ownName: self.ownDisplayName, ownID: self.ownUserID)
                             self.messages = Self.prepend(stamped, to: self.messages)
                             self.onHistory?(chatID, stamped)
                             self.pageToken = next.page_token
@@ -479,6 +499,10 @@ public final class ConversationStore: ObservableObject {
                 }
             } catch {
                 guard gen == self.openGeneration else { return }
+                // A first-page failure ends the journal too: deltas stay
+                // applied on screen, but no terminal-less journal survives
+                // to pollute the next open.
+                self.finalizeJournal()
                 if cached != nil {
                     // Snapshot stays on screen; quiet refresh notice.
                     self.refreshing = false
@@ -516,12 +540,30 @@ public final class ConversationStore: ObservableObject {
     /// already carries settled (same client id, server id) is skipped —
     /// the page's copy wins. Idempotent: replaying rows the base
     /// already carries changes nothing.
+    /// D5: replay an open-GET journal over a fresh base (the uncached
+    /// page, or the cached merge that already ran). The journal holds
+    /// deltas only — never the pre-request baseline — so replay can
+    /// undo nothing and resurrect nothing:
+    /// - live deletes drop their row (the page already dropped rows
+    ///   the server deleted; this covers rows the page still carries);
+    /// - post-start arrivals upsert newest-wins (same-id rows carry
+    ///   newer live state than the page's snapshot);
+    /// - baseline-row mutations replace in place (position kept);
+    /// - reaction patches apply verbatim, including explicit empty
+    ///   lists (a cleared emoji reads cleared, not unknown);
+    /// - text-only edits for never-seen rows apply when the base
+    ///   carries the id, and mark the bubble edited.
+    /// Local rows the page can't know yet (pending sends, unseen
+    /// settles) always survive; a settled client id means the page's
+    /// copy already won.
     public static func replayJournal(
-        _ journal: [ChatMessage], edits: [String: String], over base: [ChatMessage]
+        _ journal: [ChatMessage], edits: [String: String],
+        mutations: [String: ChatMessage], deletes: Set<String>,
+        reactions: [String: [ReactionCount]], over base: [ChatMessage]
     ) -> [ChatMessage] {
         let baseIDs = Set(base.map(\.id))
         let baseCmids = Set(base.compactMap(\.clientMessageID))
-        var out = base
+        var out = base.filter { !deletes.contains($0.id) }
         for row in journal {
             if !baseIDs.contains(row.id),
                let c = row.clientMessageID, !c.isEmpty, baseCmids.contains(c) {
@@ -529,8 +571,18 @@ public final class ConversationStore: ObservableObject {
             }
             out = upsert(row, into: out)
         }
+        for (id, mutation) in mutations {
+            guard let i = out.firstIndex(where: { $0.id == id }) else { continue }
+            out[i] = mutation
+        }
+        for (id, list) in reactions {
+            guard let i = out.firstIndex(where: { $0.id == id }) else { continue }
+            out[i].reactions = list
+        }
         for (id, content) in edits {
             guard !journal.contains(where: { $0.id == id }),
+                  !mutations.keys.contains(id),
+                  !deletes.contains(id),
                   let i = out.firstIndex(where: { $0.id == id }),
                   out[i].content != content
             else { continue }
@@ -541,12 +593,23 @@ public final class ConversationStore: ObservableObject {
     }
 
     /// D5: record one open-GET arrival (realtime row, optimistic send,
-    /// echo/confirm settle). No-op unless an open is journaling. Folded
-    /// by row id and client message id, so the journal mirrors the
-    /// latest state per logical row (an echo settle replaces its pending
-    /// bubble instead of duplicating it at replay).
+    /// echo/confirm settle). No-op unless an open is journaling. Rows
+    /// covered by the request-start baseline are post-start mutations
+    /// of known rows (merged by id at replay); anything else is a
+    /// genuine arrival. Folded by row id and client message id, so the
+    /// journal mirrors the latest state per logical row (an echo
+    /// settle replaces its pending bubble instead of duplicating it
+    /// at replay).
     private func journal(_ row: ChatMessage) {
         guard journalingOpen else { return }
+        if journalBaselineIDs.contains(row.id) {
+            journalMutations[row.id] = row
+            return
+        }
+        // A settle under a baseline client id carries a NEW server id
+        // for a known logical send (an echo/confirm that landed after
+        // GET start): it replays as an arrival, folded by client id,
+        // so the settled bubble survives even when the page predates it.
         if let i = arrivalJournal.firstIndex(where: { $0.id == row.id }) {
             arrivalJournal[i] = row
             return
@@ -559,6 +622,47 @@ public final class ConversationStore: ObservableObject {
         arrivalJournal.append(row)
     }
 
+    /// Record one open-GET live delete (peer delete while the first
+    /// page is in flight). Rows on screen tombstone now; rows the page
+    /// may still carry are dropped at replay. No-op unless journaling.
+    private func journalDelete(id: String) {
+        guard journalingOpen else { return }
+        journalDeletes.insert(id)
+        journalMutations.removeValue(forKey: id)
+        journalReactions.removeValue(forKey: id)
+        pendingJournalEdits.removeValue(forKey: id)
+        if let i = arrivalJournal.firstIndex(where: { $0.id == id }) {
+            arrivalJournal.remove(at: i)
+        }
+    }
+
+    /// Record one open-GET live reaction patch (server truth, explicit
+    /// empty lists included). Applied verbatim at replay. No-op unless
+    /// journaling.
+    private func journalReactions(id: String, reactions: [ReactionCount]) {
+        guard journalingOpen else { return }
+        journalReactions[id] = reactions
+    }
+
+    /// End the open-GET journal on every terminal path (page landed,
+    /// failed, or superseded): deltas stay applied on screen, the
+    /// journal itself is discarded so the next open starts clean.
+    private func finalizeJournal() {
+        arrivalJournal = []
+        journalBaselineIDs = []
+        journalMutations = [:]
+        journalDeletes = []
+        journalReactions = [:]
+        pendingJournalEdits = [:]
+        journalingOpen = false
+    }
+
+    /// End the journal only when it still belongs to `gen` — a stale
+    /// completion never clears a newer open's deltas.
+    private func finalizeJournalIfMine(_ gen: Int) {
+        guard journalGeneration == gen else { return }
+        finalizeJournal()
+    }
     /// Parked unsent work across a context switch, keyed by account +
     /// chat. `clearThreadState` drops delivery metadata by design; the
     /// park keeps the user's own unsent rows (pending/failed bubbles +
@@ -626,8 +730,13 @@ public final class ConversationStore: ObservableObject {
         fadeTasks = [:]
         historyEpoch = 0
         arrivalJournal = []
+        journalBaselineIDs = []
+        journalMutations = [:]
+        journalDeletes = []
+        journalReactions = [:]
         pendingJournalEdits = [:]
         journalingOpen = false
+        journalGeneration = openGeneration
         emptyQuietPolls = 0
         // D7/D8: in-flight mutation claims and optimistic reaction state
         // die with the thread. A changed open (or close, or account
@@ -737,9 +846,14 @@ public final class ConversationStore: ObservableObject {
                 }.value
                 guard gen == self.openGeneration, epoch == self.historyEpoch,
                       rgen == self.refreshGeneration else { return }
-                let stamped = Self.stampOwnership(resp.messages, ownName: self.ownDisplayName)
+                let stamped = Self.stampOwnership(resp.messages, ownName: self.ownDisplayName, ownID: self.ownUserID)
                 let before = Set(self.messages.map(\.id))
-                let next = Self.mergedNewest(stamped, into: self.messages, keeping: self.unseenSentIDs)
+                var next = Self.mergedNewest(stamped, into: self.messages, keeping: self.unseenSentIDs)
+                // In-flight optimistic mutations survive the page: a still-
+                // claimed edit body or tombstone is newer than the page's
+                // copy (the server hasn't confirmed it yet). Failure paths
+                // still roll back against these same claims.
+                next = self.reapplyPendingMutations(to: next, chatID: id)
                 self.noteSeen(stamped)
                 let changed = next != self.messages
                 if changed { self.messages = next }
@@ -749,7 +863,10 @@ public final class ConversationStore: ObservableObject {
                     Log.send.info("open chat rows arrived n=\(arrived.count, privacy: .public) via=\(quiet ? "poll" : "refresh", privacy: .public)")
                     self.onNewRows?(id, arrived)
                 }
-                if !quiet || changed { self.onHistory?(id, stamped) }
+                // EFFECTIVE rows to indexing/digest/persistence: the
+                // merged list with pending mutations re-applied, never
+                // the raw page (it can re-index the pre-edit text).
+                if !quiet || changed { self.onHistory?(id, self.messages) }
                 if self.refreshError != nil { self.refreshError = nil }
                 if !quiet || changed { self.persistHistory() }
             } catch {
@@ -872,7 +989,7 @@ public final class ConversationStore: ObservableObject {
                         try hop.run { try RustCore.messagesPage(chatID: chat, pageToken: tok, limit: limit, profile: hop.accountID) }
                     }.value
                     guard current else { return } // superseded
-                    let stamped = Self.stampOwnership(resp.messages, ownName: self.ownDisplayName)
+                    let stamped = Self.stampOwnership(resp.messages, ownName: self.ownDisplayName, ownID: self.ownUserID)
                     self.messages = Self.prepend(stamped, to: self.messages)
                     if let chat = self.chatID { self.onHistory?(chat, stamped) }
                     self.pageToken = resp.page_token
@@ -927,7 +1044,7 @@ public final class ConversationStore: ObservableObject {
     public func adoptIdentity(displayName: String, userID: String? = nil) {
         ownDisplayName = displayName
         ownUserID = userID.flatMap { $0.isEmpty ? nil : $0 }
-        messages = Self.stampOwnership(messages, ownName: ownDisplayName)
+        messages = Self.stampOwnership(messages, ownName: ownDisplayName, ownID: ownUserID)
     }
 
     /// Drop identity after sign-out; existing bubbles keep their flags.
@@ -976,11 +1093,50 @@ public final class ConversationStore: ObservableObject {
         return sender == own
     }
 
+    /// Pure stable-id ownership test: both sides carry an identity and
+    /// the normalized principals agree. Either side missing → nil
+    /// (unknown), never a name guess. Display names collide and drift;
+    /// a present foreign id always beats a matching name.
+    public static func isOwnStableID(senderID: String?, ownID: String?) -> Bool? {
+        guard let sid = RosterOwnership.normalized(senderID),
+              let own = RosterOwnership.normalized(ownID)
+        else { return nil }
+        return sid == own
+    }
+
+    /// Resolve one row's ownership. A decided stable id wins (a foreign
+    /// id on a same-named row reads peer, and a drifted/renamed own row
+    /// with a matching id stays own). Identity-less payloads fall back
+    /// to the cosmetic name match — display alignment only, never proof
+    /// against a present foreign id.
+    public static func resolveIsOwn(
+        sender: String, senderID: String?, ownName: String?, ownID: String?
+    ) -> Bool {
+        if let stable = isOwnStableID(senderID: senderID, ownID: ownID) { return stable }
+        return isOwnSender(sender, ownName: ownName)
+    }
+
+    /// Verified principal for privileged ops (edit/delete): the row's
+    /// stable id must agree with the signed-in id when both are known.
+    /// Identity-less rows fall back to the stamped flag, which the
+    /// display path resolved the same way.
+    public static func isVerifiedOwner(_ row: ChatMessage, ownName: String?, ownID: String?) -> Bool {
+        if let stable = isOwnStableID(senderID: row.senderID, ownID: ownID) { return stable }
+        return row.isOwn
+    }
+
     /// Pure ownership stamp: `isOwn` iff the sender is the own name.
     /// Nil (or empty) name leaves every flag false (matches core's
-    /// unsigned state).
-    public static func stampOwnership(_ list: [ChatMessage], ownName: String?) -> [ChatMessage] {
-        list.map { var m = $0; m.isOwn = Self.isOwnSender(m.sender, ownName: ownName); return m }
+    /// unsigned state). Pass the stable id when known so drifted own
+    /// rows stay own and same-named foreign rows read peer.
+    public static func stampOwnership(
+        _ list: [ChatMessage], ownName: String?, ownID: String? = nil
+    ) -> [ChatMessage] {
+        list.map {
+            var m = $0
+            m.isOwn = Self.resolveIsOwn(sender: m.sender, senderID: m.senderID, ownName: ownName, ownID: ownID)
+            return m
+        }
     }
 
     /// True while an older page exists and no load is in flight.
@@ -1018,7 +1174,7 @@ public final class ConversationStore: ObservableObject {
                         try hop.run { try RustCore.messagesPage(chatID: id, pageToken: tok, limit: limit, profile: hop.accountID) }
                     }.value
                     guard current else { return } // superseded
-                    let stamped = Self.stampOwnership(resp.messages, ownName: self.ownDisplayName)
+                    let stamped = Self.stampOwnership(resp.messages, ownName: self.ownDisplayName, ownID: self.ownUserID)
                     self.messages = Self.prepend(stamped, to: self.messages)
                     self.onHistory?(id, stamped)
                     self.pageToken = resp.page_token
@@ -1071,7 +1227,7 @@ public final class ConversationStore: ObservableObject {
     public func ingest(_ message: ChatMessage, keepOwnership: Bool = false) {
         var m = message
         if !keepOwnership {
-            m.isOwn = Self.isOwnSender(m.sender, ownName: ownDisplayName)
+            m.isOwn = Self.resolveIsOwn(sender: m.sender, senderID: m.senderID, ownName: ownDisplayName, ownID: ownUserID)
         }
         messages = Self.upsert(m, into: messages)
         journal(m) // D5: an open GET in flight must replay this arrival
@@ -1110,7 +1266,7 @@ public final class ConversationStore: ObservableObject {
         }
         if !message.isEdit {
             var echo = message.asChatMessage
-            echo.isOwn = Self.isOwnSender(echo.sender, ownName: ownDisplayName)
+            echo.isOwn = Self.resolveIsOwn(sender: echo.sender, senderID: echo.senderID, ownName: ownDisplayName, ownID: ownUserID)
             if reconcileEcho(echo) {
                 if let r = message.reactions { applyReactions(id: targetID, reactions: r) }
                 return
@@ -1223,7 +1379,7 @@ public final class ConversationStore: ObservableObject {
             let bubble = ChatMessage(
                 id: "demo-local-\(messages.count + 1)",
                 sender: "Me", timestamp: Self.nowISO(), content: body, isOwn: true,
-                reply_to: replyTo)
+                reply_to: replyTo, senderID: self.ownUserID)
             messages.append(bubble)
             onLocalSend?(bubble)
             return
@@ -1236,7 +1392,7 @@ public final class ConversationStore: ObservableObject {
         let bubble = ChatMessage(
             id: pendingID,
             sender: "Me", timestamp: Self.nowISO(), content: body, isOwn: true,
-            reply_to: replyTo, clientMessageID: cmid)
+            reply_to: replyTo, clientMessageID: cmid, senderID: self.ownUserID)
         messages.append(bubble)
         onLocalSend?(bubble)
         journal(bubble) // D5
@@ -1286,7 +1442,7 @@ public final class ConversationStore: ObservableObject {
         let bubble = ChatMessage(
             id: pendingID,
             sender: "Me", timestamp: Self.nowISO(), content: "",
-            isOwn: true, raw: raw, clientMessageID: cmid)
+            isOwn: true, raw: raw, clientMessageID: cmid, senderID: self.ownUserID)
         messages.append(bubble)
         onLocalSend?(bubble)
         journal(bubble) // D5
@@ -1324,7 +1480,7 @@ public final class ConversationStore: ObservableObject {
         let bubble = ChatMessage(
             id: pendingID,
             sender: "Me", timestamp: Self.nowISO(), content: text,
-            isOwn: true, clientMessageID: cmid, loopCards: cards)
+            isOwn: true, clientMessageID: cmid, loopCards: cards, senderID: self.ownUserID)
         messages.append(bubble)
         onLocalSend?(bubble)
         journal(bubble) // D5
@@ -1348,7 +1504,7 @@ public final class ConversationStore: ObservableObject {
         let bubble = ChatMessage(
             id: pendingID,
             sender: "Me", timestamp: Self.nowISO(), content: "[Sticker: \(name)]", isOwn: true,
-            clientMessageID: cmid)
+            clientMessageID: cmid, senderID: self.ownUserID)
         messages.append(bubble)
         onLocalSend?(bubble)
         journal(bubble) // D5
@@ -1372,9 +1528,27 @@ public final class ConversationStore: ObservableObject {
     /// D5: arrivals (realtime rows, optimistic sends, echo settles) that
     /// land while an open's GET is in flight. The fresh page predates
     /// them, so the uncached assign replays the journal over the page
-    /// instead of dropping them. Seeded with the on-screen rows on a
-    /// same-chat reload; empty on a chat change.
+    /// instead of dropping them. Deltas only: rows first observed after
+    /// the GET started (never the pre-request baseline — replaying the
+    /// baseline over the fresh page would undo server edits, resurrect
+    /// deletes, and append old rows after new ones).
     private var arrivalJournal: [ChatMessage] = []
+    /// Row ids (and client message ids) on screen when the GET started:
+    /// the baseline. Journaled rows covered by it are post-start
+    /// mutations of known rows, not new arrivals — they merge by id.
+    private var journalBaselineIDs: Set<String> = []
+    /// Latest live state for baseline rows touched after GET start
+    /// (full-row replacements applied over the merged list; the page
+    /// never overwrites a newer live mutation).
+    private var journalMutations: [String: ChatMessage] = [:]
+    /// Ids deleted live while the GET was in flight (peer deletes via
+    /// ingestDeleted). Applied over the merged list; rows the page
+    /// already drops need nothing.
+    private var journalDeletes: Set<String> = []
+    /// Live reaction patches by id while the GET was in flight (server
+    /// truth, explicit empty lists included). Applied over the merged
+    /// list so the page never overwrites newer counts.
+    private var journalReactions: [String: [ReactionCount]] = [:]
     /// D5: text-only edits for rows that were not on screen (nothing to
     /// apply in place). Applied to the merged list when the row is in
     /// it; dropped otherwise (its row predates the fresh window and a
@@ -1384,6 +1558,10 @@ public final class ConversationStore: ObservableObject {
     /// Off once the first page lands (older-page chaining prepends, so
     /// late arrivals there are never overwritten).
     private var journalingOpen = false
+    /// The open generation that owns the current journal. Finalize and
+    /// superseded-return paths only touch the journal when it is still
+    /// theirs — a stale completion never clears a newer open's deltas.
+    private var journalGeneration = 0
     /// D5: consecutive quiet polls that found an empty chat. An empty
     /// chat is re-polled quietly only up to `maxEmptyQuietPolls` — past
     /// that only a loud refresh/open retry or a realtime push fills it.
@@ -1466,6 +1644,7 @@ public final class ConversationStore: ObservableObject {
         var settled: ChatMessage
         if var r = row {
             r.isOwn = true
+            if r.senderID == nil { r.senderID = local.senderID ?? ownUserID }
             settled = r
         } else {
             // Full copy of the local row (only id/sender settle): every
@@ -1480,7 +1659,7 @@ public final class ConversationStore: ObservableObject {
                 reply_to: local.reply_to, deleted: local.deleted,
                 clientMessageID: cmid, importance: local.importance,
                 subject: local.subject, mentionEntities: local.mentionEntities,
-                loopCards: local.loopCards)
+                loopCards: local.loopCards, senderID: local.senderID ?? ownUserID)
             if settled.importance == nil {
                 let wire = request.importance.wireValue
                 settled.importance = wire.isEmpty ? nil : wire
@@ -1592,9 +1771,9 @@ public final class ConversationStore: ObservableObject {
     /// read as own rows (matching the live open path).
     func attachLiveForTesting(chatID: String, messages: [ChatMessage] = [], ownName: String? = nil, ownID: String? = nil) {
         self.chatID = chatID
-        self.messages = Self.stampOwnership(messages, ownName: ownName)
         ownDisplayName = ownName
         ownUserID = ownID.flatMap { $0.isEmpty ? nil : $0 }
+        self.messages = Self.stampOwnership(messages, ownName: ownName, ownID: ownUserID)
         isDemo = false
         didLoad = true
         loading = false
@@ -1795,7 +1974,9 @@ public final class ConversationStore: ObservableObject {
             return
         }
         let row = messages[i]
-        guard row.isOwn, !row.deleted, !SendReconcile.isLocalRow(row) else { return }
+        guard Self.isVerifiedOwner(row, ownName: ownDisplayName, ownID: ownUserID),
+              !row.deleted, !SendReconcile.isLocalRow(row)
+        else { return }
         guard let id = chatID else { return }
         let old = row.content
         let wasEdited = row.edited
@@ -1934,6 +2115,9 @@ public final class ConversationStore: ObservableObject {
     /// the new server list (our optimistic add drops out once the server
     /// list supersedes it).
     public func applyReactions(id: String, reactions: [ReactionCount]) {
+        // Journaled even when the row is not on screen: the fresh page
+        // may still carry it. Explicit empty lists are real updates.
+        journalReactions(id: id, reactions: reactions)
         guard let i = messages.firstIndex(where: { $0.id == id }) else { return }
         messages[i].reactions = reactions
         // Unknown owner: no identity to reconcile against (fail closed,
@@ -2014,6 +2198,9 @@ public final class ConversationStore: ObservableObject {
     /// core surfaces no wire delete event yet, so sync call sites feed
     /// this when a delete is observed out-of-band.
     public func ingestDeleted(id: String, isOneToOne: Bool = false) {
+        // Journaled even when the row is not on screen: the fresh page
+        // may still carry it (replay drops it there too).
+        journalDelete(id: id)
         guard messages.contains(where: { $0.id == id }) else { return }
         deleteFailedIDs.remove(id)
         if isOneToOne {
@@ -2022,8 +2209,10 @@ public final class ConversationStore: ObservableObject {
             messages = Self.applyingDelete(id: id, to: messages)
         }
         // The row is gone either way: drop its search index doc like a
-        // confirmed own delete does (gap-g6g7).
+        // confirmed own delete does (gap-g6g7), and persist the
+        // effective list so the tombstone/removal survives relaunch.
         if let chat = chatID { onDelete?(chat, id) }
+        persistHistory()
     }
 
     /// The last deleted own message (C8d Undo Delete): its chat and text,
@@ -2074,7 +2263,8 @@ public final class ConversationStore: ObservableObject {
               let before = messages.first(where: { $0.id == id })
         else { return }
         let isRetry = deleteFailedIDs.contains(id)
-        guard before.isOwn, !SendReconcile.isLocalRow(before),
+        guard Self.isVerifiedOwner(before, ownName: ownDisplayName, ownID: ownUserID),
+              !SendReconcile.isLocalRow(before),
               (!before.deleted || isRetry)
         else { return }
         if !before.content.isEmpty { deletedDraft = (chat, before.content) }
@@ -2172,6 +2362,38 @@ public final class ConversationStore: ObservableObject {
             out.edited = current.edited
         }
         if !current.reactions.isEmpty { out.reactions = current.reactions }
+        return out
+    }
+
+    /// Re-apply still-claimed optimistic mutations over a freshly merged
+    /// page (open + refresh): a pending edit body or tombstone is newer
+    /// than the page's copy (the server hasn't confirmed it yet), so the
+    /// merge must not silently revert it. Claims are scoped to this
+    /// chat/account/generation — a superseding retry, a newer edit, or a
+    /// switch owns the row now. Failure paths still roll back against
+    /// these same claims.
+    private func reapplyPendingMutations(to list: [ChatMessage], chatID: String) -> [ChatMessage] {
+        guard !pendingEdits.isEmpty || !pendingDeletes.isEmpty,
+              self.chatID == chatID
+        else { return list }
+        var out = list
+        for (id, body) in pendingEditBodies {
+            guard let claim = pendingEdits[id],
+                  claim.chatID == chatID, claim.accountID == accountID,
+                  claim.generation == openGeneration,
+                  let i = out.firstIndex(where: { $0.id == id }),
+                  !out[i].deleted, out[i].content != body
+            else { continue }
+            out[i].content = body
+            out[i].edited = true
+        }
+        for (id, claim) in pendingDeletes {
+            guard claim.chatID == chatID, claim.accountID == accountID,
+                  claim.generation == openGeneration,
+                  out.contains(where: { $0.id == id && !$0.deleted })
+            else { continue }
+            out = Self.applyingDelete(id: id, to: out)
+        }
         return out
     }
 

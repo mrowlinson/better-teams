@@ -788,8 +788,9 @@ public final class ShellWindowController: NSWindowController, NSWindowDelegate, 
             }
         } else if arg.hasPrefix("window:") {
             AccountWindowController.show(model, accountID: String(arg.dropFirst(7)))
-        } else if arg == "signOut" {
-            confirmSignOut()
+        } else if arg == "signOut" || arg.hasPrefix("signOut:") {
+            let id = arg == "signOut" ? nil : String(arg.dropFirst("signOut:".count))
+            confirmSignOut(accountID: id?.isEmpty == true ? nil : id)
         } else if arg == "add" {
             presentAddAccount()
         } else if arg == "webSignIn" {
@@ -838,16 +839,30 @@ public final class ShellWindowController: NSWindowController, NSWindowDelegate, 
         window?.makeKeyAndOrderFront(nil)
     }
 
-    private func confirmSignOut() {
+    /// Sign out one account, named explicitly (message.md §10): the
+    /// Settings row signs out the highlighted account, defaulting to the
+    /// active one — never a silent active-account sign-out behind a
+    /// different highlight. A non-active target is switched to first so
+    /// the sign-out lands on the named account.
+    private func confirmSignOut(accountID: String? = nil) {
         guard let window, let app = model.app, !model.options.demo else { return }
+        let target = accountID ?? app.accounts.activeID
+        guard let target,
+              let record = app.accounts.accounts.first(where: { $0.id == target })
+        else { return }
         let alert = NSAlert()
-        alert.messageText = "Sign out of Better Teams?"
-        alert.informativeText = "Your chats stay on this Mac until you sign in again."
+        alert.messageText = "Sign out of \(record.displayName)?"
+        alert.informativeText = "Its chats stay on this Mac until you sign in again."
         alert.addButton(withTitle: "Sign Out")
         alert.addButton(withTitle: "Cancel")
         alert.beginSheetModal(for: window) { resp in
             guard resp == .alertFirstButtonReturn else { return }
-            Task { await app.auth.signOut() }
+            Task {
+                if target != app.accounts.activeID {
+                    guard await app.switchAccount(to: target) else { return }
+                }
+                await app.auth.signOut()
+            }
         }
     }
 

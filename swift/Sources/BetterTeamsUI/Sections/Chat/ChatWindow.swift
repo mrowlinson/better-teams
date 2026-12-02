@@ -13,9 +13,14 @@ import Translation
 
 @MainActor
 final class ChatWindowController: NSWindowController, NSWindowDelegate {
-    private static var open: [String: ChatWindowController] = [:]
+    /// Account-qualified (message.md §10): two accounts may share a chat
+    /// id; the static registry keys by account + id.
+    private static var open: [PopoutKey: ChatWindowController] = [:]
+    private static var resetToken: AnyCancellable?
     private weak var app: AppState?
     let chatID: String
+    /// Evidence: order front without activating or taking key.
+    var passive = false
     /// The window's own tab (the main window's selection never moves).
     let chrome = PopoutChrome()
     /// The window's toolbar delegate (NSToolbar holds it weakly).
@@ -24,29 +29,57 @@ final class ChatWindowController: NSWindowController, NSWindowDelegate {
     /// Open (or bring forward) the chat's window.
     static func show(_ m: WindowModel, chatID: String) {
         guard let app = m.app else { return }
-        if let c = open[chatID] {
-            PopOutPresenter.present(c)
+        watchResetOnce()
+        let key = PopoutKey(account: m.accountKey, id: chatID)
+        if let c = open[key] {
+            c.passive = m.options.evidence
+            c.bringForward()
             return
         }
         guard let id = app.popOut(chatID: chatID) else { return }
         app.openPopout(chatID: id)
         let c = ChatWindowController(model: m, app: app, chatID: id)
+        c.passive = m.options.evidence
         // Another chat window open: cascade from it (the saved frame
         // belongs to one window at a time).
         let prev = open.values.compactMap(\.window).last { $0.isVisible }
-        open[id] = c
+        open[key] = c
         if let prev, let w = c.window {
             w.setFrameTopLeftPoint(w.cascadeTopLeft(from: NSPoint(x: prev.frame.minX, y: prev.frame.maxY)))
         } else if !NSWindow.hasIsolatedSavedFrame(autosaveName, options: m.options) {
             c.window?.center()
         }
-        PopOutPresenter.present(c)
+        c.bringForward()
+    }
+
+    /// Brings the window forward: key for live use, ordered-front-only
+    /// for passive (evidence) captures (message.md §10).
+    func bringForward() {
+        if passive {
+            EvidenceActivation.present(self)
+        } else {
+            PopOutPresenter.present(self)
+        }
+    }
+
+    /// Account switch/removal/add/restore: native windows hold the old
+    /// account's stores, so they close instead of rebinding
+    /// (message.md §10).
+    private static func watchResetOnce() {
+        guard resetToken == nil else { return }
+        resetToken = NotificationCenter.default.publisher(for: .accountStoresDidReset)
+            .sink { _ in
+                for c in Array(open.values) { c.window?.close() }
+            }
     }
 
     static let autosaveName = "ChatPopoutWindow"
 
-    /// The open chat window for a chat, if any (tests, evidence).
-    static func window(for chatID: String) -> NSWindow? { open[chatID]?.window }
+    /// The open chat window for a chat, if any (tests, evidence). With
+    /// two accounts sharing the id, the first match wins.
+    static func window(for chatID: String) -> NSWindow? {
+        open.first(where: { $0.key.id == chatID })?.value.window
+    }
 
     private init(model m: WindowModel, app: AppState, chatID: String) {
         self.app = app
@@ -93,7 +126,11 @@ final class ChatWindowController: NSWindowController, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         app?.popouts.close(chatID: chatID)
-        if Self.open[chatID] === self { Self.open[chatID] = nil }
+        // Release this window's registry slot (child release, no
+        // unrelated side effects: no player pause, no sheet dismiss).
+        if let key = Self.open.first(where: { $0.value === self })?.key {
+            Self.open[key] = nil
+        }
     }
 }
 

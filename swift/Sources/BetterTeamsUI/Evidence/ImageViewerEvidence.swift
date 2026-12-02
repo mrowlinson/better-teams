@@ -10,7 +10,8 @@ enum ImageViewerEvidence {
 
     /// Open the requested viewer once (called from `settle`, never from
     /// `ready`). Resets the reuse flag when no viewer is asked for, so a
-    /// reused harness opens it again on the next run.
+    /// reused harness opens it again on the next run. The open is passive
+    /// (message.md §10): ordered front without activating or taking key.
     static func prepare(_ wc: ShellWindowController, route: String?) {
         guard wc.model.options.evidence,
               let kind = route.flatMap(Route.init(string:))?.query["viewer"] else {
@@ -24,7 +25,7 @@ enum ImageViewerEvidence {
         let item = ImageViewerItem(url: portrait ? DemoMedia.photo3 : DemoMedia.photo1,
                                    messageID: "evidence", alt: portrait ? "Portrait" : "Landscape")
         viewer.show(nav: ImageViewerNav(items: [item], current: item), thumbs: Self.demoThumb, demo: true,
-                    saver: { _, _, _, _, _ in })
+                    saver: { _, _, _, _, _ in }, passive: true)
         CallEvidence.focus(viewer.window, over: wc)
     }
 

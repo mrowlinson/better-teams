@@ -4,32 +4,66 @@
 // moves, live posts reach both, and the channel being deleted or its
 // team left shows the same inline state as the main window.
 import AppKit
+import Combine
 import OstMacCore
 import SwiftUI
 import Translation
 
 @MainActor
 final class ChannelWindowController: NSWindowController, NSWindowDelegate {
-    private static var open: [String: ChannelWindowController] = [:]
+    /// Account-qualified (message.md §10): two accounts may share a
+    /// channel id; the static registry keys by account + id.
+    private static var open: [PopoutKey: ChannelWindowController] = [:]
+    private static var resetToken: AnyCancellable?
     private weak var app: AppState?
     private let channelID: String
+    /// Evidence: order front without activating or taking key.
+    private var passive = false
 
     static func show(_ m: WindowModel, team: TeamItem, channel: TeamChannel) {
         guard let app = m.app else { return }
-        if let c = open[channel.channelId] {
-            PopOutPresenter.present(c)
+        watchResetOnce()
+        let key = PopoutKey(account: m.accountKey, id: channel.channelId)
+        if let c = open[key] {
+            c.passive = m.options.evidence
+            c.bringForward()
             return
         }
         guard app.popOut(chatID: channel.channelId) != nil else { return }
         app.openPopout(chatID: channel.channelId)
         let c = ChannelWindowController(model: m, app: app, team: team, channel: channel)
-        open[channel.channelId] = c
+        c.passive = m.options.evidence
+        open[key] = c
         if !NSWindow.hasIsolatedSavedFrame("ChannelWindow", options: m.options) { c.window?.center() }
-        PopOutPresenter.present(c)
+        c.bringForward()
+    }
+
+    /// Brings the window forward: key for live use, ordered-front-only
+    /// for passive (evidence) captures (message.md §10).
+    private func bringForward() {
+        if passive {
+            EvidenceActivation.present(self)
+        } else {
+            PopOutPresenter.present(self)
+        }
+    }
+
+    /// Account switch/removal/add/restore: native windows hold the old
+    /// account's stores, so they close instead of rebinding
+    /// (message.md §10).
+    private static func watchResetOnce() {
+        guard resetToken == nil else { return }
+        resetToken = NotificationCenter.default.publisher(for: .accountStoresDidReset)
+            .sink { _ in
+                for c in Array(open.values) { c.window?.close() }
+            }
     }
 
     /// The open channel window for a channel, if any (tests, evidence).
-    static func window(for channelID: String) -> NSWindow? { open[channelID]?.window }
+    /// With two accounts sharing the id, the first match wins.
+    static func window(for channelID: String) -> NSWindow? {
+        open.first(where: { $0.key.id == channelID })?.value.window
+    }
 
     private init(model m: WindowModel, app: AppState, team: TeamItem, channel: TeamChannel) {
         self.app = app
@@ -54,7 +88,11 @@ final class ChannelWindowController: NSWindowController, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         app?.popouts.close(chatID: channelID)
-        if Self.open[channelID] === self { Self.open[channelID] = nil }
+        // Child release only (message.md §10): no player pause, no sheet
+        // dismiss, no unrelated side effects.
+        if let key = Self.open.first(where: { $0.value === self })?.key {
+            Self.open[key] = nil
+        }
     }
 }
 

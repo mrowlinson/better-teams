@@ -25,7 +25,19 @@ enum EvidenceHarness {
         wc.window?.setContentSize(wc.model.options.windowSize ?? NSSize(width: 1280, height: 820))
     }
 
+    /// Harness reuse (message.md §10): drop the routes' one-shot fixture
+    /// choices so a reused harness starts clean. Called at settle() start,
+    /// before the route applies its own pins. Launch-level pins (the
+    /// RelativeClock/DemoClock evidence moment) are NOT touched.
+    static func resetFixtures() {
+        CardDemo.expandShowCards = false
+        AIPane.demoAvailability = nil
+        MessageHover.evidence.shownID = nil
+        ContactHover.shared.pinnedName = nil
+    }
+
     static func settle(_ wc: ShellWindowController, options: LaunchOptions) {
+        resetFixtures()
         // `hover=<messageID>`: pin that message's hover toolbar for the capture.
         MessageHover.evidence.shownID = options.route.flatMap(Route.init(string:))?.query["hover"]
         // `contact=<name>`: pin that person's hover card (also inside the
@@ -198,7 +210,7 @@ enum EvidenceHarness {
         guard services.isDemo, let store = services.scheduled(wc.model) else { return }
         if store.items.isEmpty {
             let seedID = wc.model.graph.conv.chatID.flatMap { $0.isEmpty ? nil : $0 } ?? "demo-rich"
-            let base = Date().addingTimeInterval(3600)
+            let base = DemoClock.now.addingTimeInterval(3600)
             _ = store.enqueue(chatID: seedID, chatName: "Demo Rich",
                               text: "**Budget** approved, *see notes* — https://x.example/list",
                               fireAt: base)

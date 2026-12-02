@@ -291,7 +291,9 @@ struct ActivityRow: View {
     }
 
     static func time(_ date: Date, now: Date) -> String {
-        ChatListFormat.previewTime(ISO8601DateFormatter().string(from: date), now: now)
+        // Direct date entry (message.md §10): no per-row ISO string
+        // round-trip and no throwaway formatter.
+        ChatListFormat.previewTime(date: date, now: now)
     }
 
     private var accessibility: String {

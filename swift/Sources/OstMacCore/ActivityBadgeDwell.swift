@@ -17,6 +17,14 @@ public final class ActivityBadgeDwell {
     /// Runs the callback once after the delay; returns its canceller.
     public typealias Scheduler = (TimeInterval, @escaping @MainActor () -> Void) -> Cancel
 
+    /// Monotonic reading for dwell math: system uptime expressed as a
+    /// Date. Only differences are ever used (`timeIntervalSince`), so
+    /// the epoch is irrelevant — but unlike `Date.init` it cannot jump
+    /// with the wall clock (message.md §10: monotonic elapsed for dwell).
+    public nonisolated static func monotonicNow() -> Date {
+        Date(timeIntervalSinceReferenceDate: ProcessInfo.processInfo.systemUptime)
+    }
+
     private let now: () -> Date
     private let schedule: Scheduler
     private let count: () -> Int
@@ -25,7 +33,7 @@ public final class ActivityBadgeDwell {
     private var cancelTimer: Cancel?
 
     public init(
-        now: @escaping () -> Date = Date.init,
+        now: @escaping () -> Date = ActivityBadgeDwell.monotonicNow,
         schedule: @escaping Scheduler = ActivityBadgeDwell.taskScheduler,
         badgeCount: @escaping () -> Int,
         dismiss: @escaping () -> Void

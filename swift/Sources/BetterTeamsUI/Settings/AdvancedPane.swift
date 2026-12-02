@@ -6,6 +6,7 @@
 // Open Logs Folder (writes this session's log there first). Demo runs no
 // live probe, writes no file and deletes nothing.
 import AppKit
+import Combine
 import OSLog
 import OstMacCore
 import SwiftUI
@@ -165,17 +166,32 @@ struct AdvancedPane: View {
     }
 
     private func export() {
-        let conv = app.store.conv
-        guard let name = conv.chatName ?? conv.chatID else { return }
+        // Snapshot first (message.md §10): the chat and its messages are
+        // captured before the Save panel runs, so navigating away or
+        // switching accounts behind the panel cannot change what is
+        // written. The file name is only a name — never re-read input.
+        let store = app.store
+        let chatID = store.conv.chatID
+        guard let name = store.conv.chatName ?? chatID else { return }
+        let messages = store.conv.messages
         let panel = NSSavePanel()
         panel.nameFieldStringValue = "\(name).archive"
         panel.allowedContentTypes = [.data]
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        do {
-            let stats = try ArchiveStore.export(conv.messages, to: url)
-            exportResult = "Exported \(stats.messageCount) messages."
-        } catch {
-            exportResult = "Couldn\u{2019}t export: \(error.localizedDescription)"
+        // The compress + write runs on the blocking executor (never
+        // Task.detached — repo rule), off the main actor; the result
+        // shows only in the initiating session (the same conversation
+        // still open — a switch behind the panel drops the line, not
+        // the file).
+        Task { @MainActor in
+            do {
+                let stats = try await Task.blocking { try ArchiveStore.export(messages, to: url) }.value
+                guard store.conv.chatID == chatID, chatID != nil else { return }
+                exportResult = "Exported \(stats.messageCount) messages."
+            } catch {
+                guard store.conv.chatID == chatID, chatID != nil else { return }
+                exportResult = "Couldn\u{2019}t export: \(error.localizedDescription)"
+            }
         }
     }
 }
@@ -185,7 +201,16 @@ struct AdvancedPane: View {
 @MainActor
 final class AppStateDiagnostics: ObservableObject {
     let store: AppState
-    init(_ store: AppState) { self.store = store }
+    private var subs = Set<AnyCancellable>()
+
+    init(_ store: AppState) {
+        self.store = store
+        // The pane observes this object but the values read the store, so
+        // forward the store's own changes — otherwise status lines go
+        // stale (message.md §10). This forwards only what AppState already
+        // publishes (no new sub-store forwards; om-s7-tickstorm intact).
+        store.objectWillChange.sink { [weak self] in self?.objectWillChange.send() }.store(in: &subs)
+    }
 
     var coreStatus: String { DiagnosticsFormat.coreStatus(version: store.coreVersion, initCode: store.initCode) }
     var coreLine: String { DiagnosticsFormat.coreLine(version: store.coreVersion, initCode: store.initCode) }
@@ -223,17 +248,35 @@ enum LogsFolder {
               let entries = try? store.getEntries(at: store.position(date: Date().addingTimeInterval(-since)))
         else { return nil }
         let stamp = ISO8601DateFormatter()
-        var text = ""
-        for case let e as OSLogEntryLog in entries {
-            text += "\(stamp.string(from: e.date)) [\(e.subsystem)] \(e.composedMessage)\n"
-        }
         let name = "Session \(stamp.string(from: Date()).replacingOccurrences(of: ":", with: "-")).log"
         let file = dir.appendingPathComponent(name)
-        do {
-            try text.write(to: file, atomically: true, encoding: .utf8)
-            return file
-        } catch {
-            return nil
+        // Stream the write (message.md §10): one line per entry, never a
+        // whole-session string in memory.
+        FileManager.default.createFile(atPath: file.path, contents: nil)
+        guard let handle = try? FileHandle(forWritingTo: file) else { return nil }
+        defer { try? handle.close() }
+        for case let e as OSLogEntryLog in entries {
+            // Redacted: no composedMessage is assumed safe for a support
+            // file (message.md §10).
+            let line = "\(stamp.string(from: e.date)) [\(e.subsystem)] \(redacted(e.composedMessage))\n"
+            if let data = line.data(using: .utf8) { try? handle.write(contentsOf: data) }
         }
+        return file
+    }
+
+    /// Masks secret-shaped values before a log line leaves the device:
+    /// bearer credentials and token assignments. Pure + unit-tested.
+    static func redacted(_ message: String) -> String {
+        var out = message
+        for pattern in [
+            "(?i)(bearer\\s+)[A-Za-z0-9._~+\\-/=]+",
+            "(?i)((?:access|refresh|id)_token\\s*[=:]\\s*)[^\\s;,]+",
+        ] {
+            if let re = try? NSRegularExpression(pattern: pattern) {
+                let range = NSRange(out.startIndex..., in: out)
+                out = re.stringByReplacingMatches(in: out, range: range, withTemplate: "$1[redacted]")
+            }
+        }
+        return out
     }
 }

@@ -9,12 +9,13 @@ public enum AvSummary {
     }
 
     public static func tone(frames: Int, msecs: Int) -> String {
-        String(format: "%.1fs · %d frames", Double(msecs) / 1000, frames)
+        // Interpolation, not %d: Swift Int is 64-bit and %d reads 32 bits
+        // (message.md §10: %d on 64-bit counters).
+        "\(String(format: "%.1f", Double(msecs) / 1000))s · \(frames) frames"
     }
 
     public static func cameraStats(_ s: CameraStats) -> String {
-        String(format: "%d frames · %.1f fps · %d dropped",
-            s.frames, s.fps_actual, s.dropped)
+        "\(s.frames) frames · \(String(format: "%.1f", s.fps_actual)) fps · \(s.dropped) dropped"
     }
 
     /// Raw camera status -> one human word (failures keep their detail).

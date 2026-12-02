@@ -17,7 +17,10 @@ struct GeneralPane: View {
                 if let login {
                     LoginItemToggle(login: login)
                 } else {
-                    Toggle("Open at login", isOn: $settings.demoLaunchAtLogin)
+                    // Unavailable, not a fake toggle (message.md §10): the
+                    // demo's in-memory switch touches no login item.
+                    Text("Open at login isn't available in the demo.")
+                        .foregroundStyle(.secondary)
                 }
                 Toggle("Show in menu bar", isOn: $settings.showInMenuBar)
                 Toggle(isOn: $settings.showDockBadge) {

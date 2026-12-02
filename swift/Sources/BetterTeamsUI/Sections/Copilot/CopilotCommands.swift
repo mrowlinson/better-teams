@@ -10,8 +10,8 @@ public enum CopilotCommands {
     @MainActor
     public static let all: [Command] = [
         Command(newChat, "New Copilot Chat", symbol: "square.and.pencil",
-                menu: .init(.file, group: 6, order: 0), toolbar: .detail, owner: .native(.copilot)),
-        Command(stop, "Stop Copilot", symbol: "stop.circle",
                 menu: .init(.file, group: 6, order: 1), toolbar: .detail, owner: .native(.copilot)),
+        Command(stop, "Stop Copilot", symbol: "stop.circle",
+                menu: .init(.file, group: 6, order: 3), toolbar: .detail, owner: .native(.copilot)),
     ]
 }

@@ -13,9 +13,9 @@ public enum ActivityCommands {
                 menu: .init(.view, group: 2, order: 1), toolbar: .list, isSubmenu: true, owner: .activity),
         Command(markAllRead, "Mark All Activity as Read", symbol: "checkmark.circle",
                 key: "\u{1b}", modifiers: [.shift],
-                menu: .init(.conversation, group: 3, order: 0), toolbar: .list, owner: .activity),
+                menu: .init(.conversation, group: 3, order: 1), toolbar: .list, owner: .activity),
         Command(markRead, "Mark Item as Read", alternateTitle: "Mark Item as Unread",
-                menu: .init(.conversation, group: 3, order: 1), owner: .activity),
+                menu: .init(.conversation, group: 3, order: 3), owner: .activity),
         Command(showSaved, "Saved Messages", symbol: "bookmark", key: "s", modifiers: [.command, .shift],
                 menu: .init(.go, group: 1, order: 3), owner: .activity),
     ]

@@ -38,7 +38,7 @@ public enum CallCommands {
 
     @MainActor
     public static let all: [Command] = [
-        Command(show, "Show Call", symbol: "phone.fill", menu: .init(.call, group: 0, order: 2),
+        Command(show, "Show Call", symbol: "phone.fill", menu: .init(.call, group: 0, order: 4),
                 toolbar: .trailing, owner: .call),
         Command(mute, "Mute Microphone", symbol: "mic.fill", key: "m", modifiers: [.command, .shift],
                 menu: .init(.call, group: 2, order: 0), toolbar: .detail, owner: .call),
@@ -53,20 +53,20 @@ public enum CallCommands {
         Command(transcribe, "Start Transcription", symbol: "captions.bubble",
                 menu: .init(.call, group: 2, order: 7), toolbar: .detail, owner: .call),
         Command(leave, "Leave Call", symbol: "phone.down.fill", key: "h", modifiers: [.command, .shift],
-                menu: .init(.call, group: 0, order: 9), toolbar: .trailing, owner: .call),
+                menu: .init(.call, group: 0, order: 11), toolbar: .trailing, owner: .call),
         // The call's People | Chat inspector (SPECFIX-P2 #13): titles
         // flip Show/Hide via validation, like the shell inspector item.
         Command(showPeople, "Show People", symbol: "person.2",
-                menu: .init(.call, group: 0, order: 5), owner: .call),
+                menu: .init(.call, group: 0, order: 7), owner: .call),
         Command(showChat, "Show Chat", symbol: "bubble.left.and.bubble.right",
                 key: "r", modifiers: [.command, .shift],
-                menu: .init(.call, group: 0, order: 6), owner: .call),
+                menu: .init(.call, group: 0, order: 8), owner: .call),
         Command(accept, "Accept Call", symbol: "phone.fill",
                 key: "a", modifiers: [.command, .shift],
-                menu: .init(.call, group: 0, order: 7), owner: .call),
+                menu: .init(.call, group: 0, order: 9), owner: .call),
         Command(decline, "Decline Call", symbol: "phone.down",
                 key: "d", modifiers: [.command, .shift],
-                menu: .init(.call, group: 0, order: 8), owner: .call),
+                menu: .init(.call, group: 0, order: 10), owner: .call),
         Command(hand, "Raise Hand", symbol: "hand.raised",
                 key: "k", modifiers: [.command, .shift],
                 menu: .init(.call, group: 2, order: 4), owner: .call),

@@ -75,17 +75,25 @@ public enum SaveDestinations {
     /// `O_CREAT|O_EXCL` (a racing writer gets EEXIST and takes the
     /// next name), appending " N" before the extension on collision.
     /// Returns the claimed URL with its open handle, or nil when the
-    /// directory is unusable. The caller writes through the handle
-    /// (or hands the path to the core download, which overwrites the
-    /// empty claim) and closes it; on failure remove the claim.
+    /// directory is unusable. The caller holds the handle for the
+    /// flight (it closes when the flight releases it) and either writes
+    /// through it or hands the path to the core download, which
+    /// overwrites the empty claim; on failure remove the claim.
     /// Creates `dir` (including parents) first.
     public static func reserve(
         dir: URL, leaf: String, maxTries: Int = 100
     ) -> (url: URL, handle: FileHandle)? {
         try? FileManager.default.createDirectory(
             at: dir, withIntermediateDirectories: true)
-        var candidate = sanitizeLeaf(leaf)
-        for _ in 0 ..< max(1, maxTries) {
+        // F3: work from ONE sanitized base with suffix space reserved
+        // inside the byte cap — re-sanitizing "name 2" at the cap used
+        // to truncate the counter away and retry the same name forever.
+        let clean = sanitizeLeaf(leaf)
+        let cleanNS = clean as NSString
+        let ext = cleanNS.pathExtension
+        let stem = ext.isEmpty ? clean : cleanNS.deletingPathExtension
+        for n in 1 ... max(1, maxTries) {
+            let candidate = n == 1 ? clean : numberedLeaf(stem: stem, ext: ext, n: n)
             guard let url = containedURL(dir: dir, leaf: candidate) else { return nil }
             // NUL in the path fails closed (no claim ever created).
             let fd: Int32
@@ -99,9 +107,25 @@ public enum SaveDestinations {
             if fd >= 0 {
                 return (url, FileHandle(fileDescriptor: fd, closeOnDealloc: true))
             }
-            candidate = suffixed(candidate)
+            // F3: collision-only retry — any other open error (EACCES,
+            // ENOTDIR, ENOSPC, EROFS) fails fast instead of burning
+            // retries on a name that can never succeed.
+            if errno != EEXIST { return nil }
         }
         return nil
+    }
+
+    /// "stem N.ext" (or "stem N" without extension) fitting
+    /// `maxLeafBytes` UTF-8 bytes: suffix space comes out of the stem,
+    /// so the counter always survives (F3).
+    static func numberedLeaf(stem: String, ext: String, n: Int) -> String {
+        let suffix = " \(n)"
+        if ext.isEmpty {
+            return cappedPrefix(stem, bytes: maxLeafBytes - suffix.utf8.count) + suffix
+        }
+        let keep = cappedPrefix(
+            stem, bytes: maxLeafBytes - suffix.utf8.count - 1 - ext.utf8.count)
+        return keep + suffix + "." + ext
     }
 
     /// Reserve, write the full bytes through the claim, close.
@@ -133,23 +157,32 @@ public enum SaveDestinations {
     }
 
     /// Next free "name", "name 2.ext", … (pure shape for callers that
-    /// keep their own existence check, e.g. UI previews).
+    /// keep their own existence check, e.g. UI previews). The counter
+    /// fits the byte cap (suffix space reserved) and never traps: an
+    /// overflowing counter restarts small so the retry still terminates.
     public static func suffixed(_ leaf: String) -> String {
         let ns = sanitizeLeaf(leaf) as NSString
         let ext = ns.pathExtension
+        let stem = ns.deletingPathExtension
         let base: String
         let n: Int
         // Continue an existing "base N" counter instead of stacking.
-        let stem = ns.deletingPathExtension
         if let m = stem.range(of: #" \d+$"#, options: .regularExpression) {
             base = String(stem[..<m.lowerBound])
-            n = (Int(stem[m].dropFirst()) ?? 1) + 1
+            // F3: checked numbering — `Int` is nil past Int.max (and `+1`
+            // on Int.max traps), so count overflow restarts instead of
+            // crashing or stalling.
+            if let cur = Int(stem[m].dropFirst()) {
+                let (next, overflow) = cur.addingReportingOverflow(1)
+                n = overflow ? 2 : next
+            } else {
+                n = 2
+            }
         } else {
-            base = ext.isEmpty ? (leaf as NSString as String) : stem
+            base = stem
             n = 2
         }
-        let safeBase = sanitizeLeaf(base)
-        return ext.isEmpty ? "\(safeBase) \(n)" : "\(safeBase) \(n).\(ext)"
+        return numberedLeaf(stem: sanitizeLeaf(base), ext: ext, n: n)
     }
 
     /// Private unique temp file for sensitive play/turns bytes: one

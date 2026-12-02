@@ -732,7 +732,18 @@ public final class SharedFilesStore: ObservableObject {
         let item = uploadQueue.removeFirst()
         inFlight = item
         Task {
-            await UploadGate.shared.acquire()
+            // F1: a cancelled wait owns no lease, so it must neither
+            // upload nor release — unwind without touching the gauge.
+            let lease: UploadGate.Lease
+            do {
+                lease = try await UploadGate.shared.acquire()
+            } catch {
+                inFlight = nil
+                uploading = false
+                uploadProgress = nil
+                drainUploadQueue()
+                return
+            }
             let poll = startProgressPoll { [weak self] frac in
                 self?.uploadProgress = frac
             }
@@ -741,7 +752,7 @@ public final class SharedFilesStore: ObservableObject {
                 inFlight = nil
                 uploading = false
                 uploadProgress = nil
-                UploadGate.shared.release()
+                UploadGate.shared.release(lease)
                 drainUploadQueue()
             }
             let fetcher = uploadFetcher
@@ -831,13 +842,23 @@ public final class SharedFilesStore: ObservableObject {
         // Demo never downloads via core (real token, network) or writes
         // into the person's folders (core-b leak sweep).
         guard !isDemo else { return }
+        // F2: eligibility (drive fetch or browser fallback) and duplicate
+        // flights are decided BEFORE reserving: a rejected save must not
+        // leave an empty file behind, and a browser-URL file needs no
+        // claim at all.
+        guard file.drive_id != nil || ExternalOpen.validated(file.download_url) != nil else { return }
+        guard file.drive_id != nil else {
+            download(file, to: "", claim: nil, after: nil)
+            return
+        }
+        guard !savingIDs.contains(file.id) else { return }
         guard let claim = SaveDestinations.reserve(
             dir: UserFolders.downloads(), leaf: file.name)
         else {
             state = .error("Couldn't reserve a save destination.")
             return
         }
-        download(file, to: claim.url.path, claim: claim.url, after: nil)
+        download(file, to: claim.url.path, claim: claim, after: nil)
     }
 
     /// Save via core drive download to an explicit destination (the Save-as
@@ -855,30 +876,73 @@ public final class SharedFilesStore: ObservableObject {
         download(file, to: dest, claim: nil, after: after)
     }
 
+    /// Continuations joined onto a live flight (a second save/saveAs of
+    /// the same file): one flight owns every `after`, so a duplicate
+    /// never drops its caller's continuation.
+    private var pendingAfter: [String: [(String?, String?) -> Void]] = [:]
+
+    /// Open claim handles held for live flights (F3: the exclusive
+    /// claim stays open until its flight lands, then closes on release).
+    private var heldClaimHandles: [String: FileHandle] = [:]
+
+    /// Run every continuation joined onto a finished flight, then forget
+    /// them (success or failure — stuck flags are the F2 defect).
+    private func drainAfter(_ id: String, _ result: (String?, String?)) {
+        let list = pendingAfter.removeValue(forKey: id) ?? []
+        for after in list { after(result.0, result.1) }
+    }
+
     /// Shared drive-download leg. `claim` is the exclusively reserved
-    /// name (quick save): a failed download removes the empty claim so
+    /// name (quick save): the flight holds its handle open until it
+    /// lands (F3), and a failed download removes the empty claim so
     /// no zero-byte litter stays behind.
-    private func download(_ file: SharedFile, to dest: String, claim: URL?,
+    private func download(_ file: SharedFile, to dest: String, claim: (url: URL, handle: FileHandle)?,
                           after: ((_ savedPath: String?, _ failure: String?) -> Void)?) {
         if let drive = file.drive_id {
-            guard !savingIDs.contains(file.id) else { return }
+            if savingIDs.contains(file.id) {
+                // F2: join the live flight instead of reserving another
+                // claim the duplicate guard would abandon.
+                if let after { pendingAfter[file.id, default: []].append(after) }
+                return
+            }
             savingIDs.insert(file.id)
+            if let after { pendingAfter[file.id, default: []].append(after) }
+            // F3: the claim handle stays open for the flight (it closes
+            // when the flight releases it) instead of dropping at once.
+            if let claim { heldClaimHandles[file.id] = claim.handle }
             let fetcher = downloadFetcher
             let itemID = file.id
+            let account = accountID
             Task {
-                defer { savingIDs.remove(itemID) }
+                defer {
+                    savingIDs.remove(itemID)
+                    heldClaimHandles.removeValue(forKey: itemID)
+                }
                 do {
                     let resp = try await Task.blocking {
                         try fetcher(drive, itemID, dest)
                     }.value
-                    if let claim { SaveDestinations.reconcileClaim(claim, returnedPath: resp.path) }
+                    // F2: a cancelled flight cleans up like a failure.
+                    // A switch mid-flight drops the completion silently:
+                    // the bytes stay (reconciled), nothing paints the
+                    // new account's view.
+                    guard !Task.isCancelled, account == self.accountID else {
+                        if let claim { SaveDestinations.reconcileClaim(claim.url, returnedPath: resp.path) }
+                        pendingAfter.removeValue(forKey: itemID)
+                        return
+                    }
+                    if let claim { SaveDestinations.reconcileClaim(claim.url, returnedPath: resp.path) }
                     savedPath = resp.path
-                    after?(resp.path, nil)
+                    drainAfter(itemID, (resp.path, nil))
                 } catch {
-                    if let claim { try? FileManager.default.removeItem(at: claim) }
+                    if let claim { try? FileManager.default.removeItem(at: claim.url) }
                     let message = Self.message(for: error)
+                    guard account == self.accountID else {
+                        pendingAfter.removeValue(forKey: itemID)
+                        return
+                    }
                     state = .error(message)
-                    after?(nil, message)
+                    drainAfter(itemID, (nil, message))
                 }
             }
         } else if let url = ExternalOpen.validated(file.download_url) {
@@ -950,11 +1014,13 @@ public final class SharedFilesStore: ObservableObject {
 
     // MARK: - om-i3-manage: rename/move/copy/delete
 
-    /// The context a manage op captured at dispatch: its chat, its
-    /// owning level, and the browse generation. A completion whose
-    /// chat or generation moved on is dropped — never patched into a
-    /// list it no longer belongs to (stale resurrection via back()).
+    /// The context a manage op captured at dispatch: its account, chat,
+    /// owning level, folder and browse generation. A completion whose
+    /// account, chat or generation moved on is dropped — never patched
+    /// into a list it no longer belongs to (stale resurrection via
+    /// back(), or a row from another account's identically-id'd chat).
     private struct ManageScope {
+        let account: String?
         let chat: String?
         let key: String
         let gen: Int
@@ -964,19 +1030,25 @@ public final class SharedFilesStore: ObservableObject {
 
     private func manageScope() -> ManageScope {
         ManageScope(
-            chat: chatID, key: currentKey, gen: openGeneration,
-            folder: crumbs.last?.itemID)
+            account: accountID, chat: chatID, key: currentKey,
+            gen: openGeneration, folder: crumbs.last?.itemID)
+    }
+
+    /// True while a manage op's home context is still current.
+    private func scopeLive(_ scope: ManageScope) -> Bool {
+        scope.account == accountID && scope.chat == chatID
+            && scope.gen == openGeneration
     }
 
     /// Apply a confirmed manage result to its owning level cache (and
     /// the visible list when still on that level). Returns false for
-    /// a stale completion (chat switched or list reloaded): callers
-    /// then touch nothing, not even state.
+    /// a stale completion (account/chat switched or list reloaded):
+    /// callers then touch nothing, not even state.
     @discardableResult
     private func applyManaged(
         _ scope: ManageScope, update: (inout [SharedFile]) -> Void
     ) -> Bool {
-        guard scope.chat == chatID, scope.gen == openGeneration else { return false }
+        guard scopeLive(scope) else { return false }
         var level = scope.key == currentKey ? files : (cache[scope.key] ?? [])
         update(&level)
         cache[scope.key] = level
@@ -1042,7 +1114,8 @@ public final class SharedFilesStore: ObservableObject {
                     list = Self.upsertPresent(resp.file, into: list)
                 } }
             } catch {
-                state = .error(Self.message(for: error))
+                // F4: a stale failure stays out of the new view.
+                if scopeLive(scope) { state = .error(Self.message(for: error)) }
             }
         }
     }
@@ -1098,7 +1171,8 @@ public final class SharedFilesStore: ObservableObject {
                     if scope.key == currentKey, files.isEmpty { state = .empty }
                 }
             } catch {
-                state = .error(Self.message(for: error))
+                // F4: a stale failure stays out of the new view.
+                if scopeLive(scope) { state = .error(Self.message(for: error)) }
             }
         }
     }
@@ -1124,6 +1198,7 @@ public final class SharedFilesStore: ObservableObject {
         let fetcher = copyFetcher
         let itemID = file.id
         let name = newName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let scope = manageScope()
         Task {
             defer { managingIDs.remove(itemID) }
             do {
@@ -1131,7 +1206,8 @@ public final class SharedFilesStore: ObservableObject {
                     try fetcher(drive, itemID, folder, name)
                 }.value
             } catch {
-                state = .error(Self.message(for: error))
+                // F4: same stale-error gate as rename/move/mkdir/delete.
+                if scopeLive(scope) { state = .error(Self.message(for: error)) }
             }
         }
     }
@@ -1177,7 +1253,8 @@ public final class SharedFilesStore: ObservableObject {
                     state = .loaded
                 }
             } catch {
-                state = .error(Self.message(for: error))
+                // F4: a stale failure stays out of the new view.
+                if scopeLive(scope) { state = .error(Self.message(for: error)) }
             }
         }
     }
@@ -1224,7 +1301,8 @@ public final class SharedFilesStore: ObservableObject {
                     if scope.key == currentKey, files.isEmpty { state = .empty }
                 }
             } catch {
-                state = .error(Self.message(for: error))
+                // F4: a stale failure stays out of the new view.
+                if scopeLive(scope) { state = .error(Self.message(for: error)) }
             }
         }
     }

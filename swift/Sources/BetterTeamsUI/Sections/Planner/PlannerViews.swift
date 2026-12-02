@@ -179,8 +179,10 @@ struct PlannerBoardPane: View {
                         .tag(task.taskId)
                     }
                     AddTaskField(text: draft(bucket.bucketId)) {
-                        planner.add(bucketID: bucket.bucketId, title: drafts[bucket.bucketId] ?? "")
-                        drafts[bucket.bucketId] = ""
+                        // Cleared on confirmed acceptance only (message.md
+                        // §10): a failed add keeps the typed title.
+                        let b = bucket.bucketId
+                        planner.add(bucketID: b, title: drafts[b] ?? "", onAccepted: { drafts[b] = "" })
                     }
                 }
             }

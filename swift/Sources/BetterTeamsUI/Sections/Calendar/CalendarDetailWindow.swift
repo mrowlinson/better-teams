@@ -9,29 +9,45 @@ import SwiftUI
 
 @MainActor
 final class EventDetailsWindowController: NSWindowController, NSWindowDelegate {
-    private static var open: [String: EventDetailsWindowController] = [:]
+    /// Account-qualified (message.md §10): two accounts may share an
+    /// event id; the static registry keys by account + id.
+    private static var open: [PopoutKey: EventDetailsWindowController] = [:]
+    private static var resetToken: AnyCancellable?
     private var titleWatch: AnyCancellable?
     let eventID: String
 
     @discardableResult
     static func show(eventID: String, _ m: WindowModel, activate: Bool = true) -> NSWindow? {
         guard let app = m.app else { return nil }
+        watchResetOnce()
+        let key = PopoutKey(account: m.accountKey, id: eventID)
         app.calWeek.loadDetail(id: eventID)
-        if let c = open[eventID] {
+        if let c = open[key] {
             c.showWindow(nil)
-            if activate { c.window?.makeKeyAndOrderFront(nil) } else { c.window?.orderFront(nil) }
+            if activate { c.window?.makeKeyAndOrderFront(nil) } else { EvidenceActivation.present(c) }
             return c.window
         }
         let c = EventDetailsWindowController(eventID: eventID, week: app.calWeek, model: m)
-        open[eventID] = c
+        open[key] = c
         c.window?.center()
         if activate {
             c.showWindow(nil)
             c.window?.makeKeyAndOrderFront(nil)
         } else {
-            c.window?.orderFront(nil)
+            EvidenceActivation.present(c)
         }
         return c.window
+    }
+
+    /// Account switch/removal/add/restore: native windows hold the old
+    /// account's stores, so they close instead of rebinding
+    /// (message.md §10).
+    private static func watchResetOnce() {
+        guard resetToken == nil else { return }
+        resetToken = NotificationCenter.default.publisher(for: .accountStoresDidReset)
+            .sink { _ in
+                for c in Array(open.values) { c.window?.close() }
+            }
     }
 
     private init(eventID: String, week: CalendarWeekStore, model m: WindowModel) {
@@ -62,7 +78,10 @@ final class EventDetailsWindowController: NSWindowController, NSWindowDelegate {
     required init?(coder: NSCoder) { fatalError("init(coder:) unavailable") }
 
     func windowWillClose(_ notification: Notification) {
-        if Self.open[eventID] === self { Self.open[eventID] = nil }
+        // Child release only (message.md §10): no unrelated side effects.
+        if let key = Self.open.first(where: { $0.value === self })?.key {
+            Self.open[key] = nil
+        }
     }
 }
 

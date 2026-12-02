@@ -1321,6 +1321,11 @@ public struct ChatMessage: Codable, Sendable, Identifiable, Equatable {
     /// Server `cards` JSON (LOOPBUILD: nil on old payloads and
     /// cardless messages). Loop components mine from here.
     public var loopCards: String?
+    /// Stable sender identity (raw `from` MRI, e.g. `8:orgid:<oid>`)
+    /// when the wire carried one; nil on old payloads, local echoes,
+    /// and non-MRI senders. Ownership and privileged ops consult this
+    /// first — display names collide and drift.
+    public var senderID: String?
 
     enum CodingKeys: String, CodingKey {
         case id, sender, timestamp, content, raw, reactions, reply_to
@@ -1328,6 +1333,7 @@ public struct ChatMessage: Codable, Sendable, Identifiable, Equatable {
         case importance, subject
         case mentionEntities = "mentions"
         case loopCards = "cards"
+        case senderID = "sender_id"
     }
 
     public init(
@@ -1339,7 +1345,7 @@ public struct ChatMessage: Codable, Sendable, Identifiable, Equatable {
         clientMessageID: String? = nil,
         importance: String? = nil, subject: String? = nil,
         mentionEntities: [ChatMention]? = nil,
-        loopCards: String? = nil
+        loopCards: String? = nil, senderID: String? = nil
     ) {
         self.id = id
         self.sender = sender
@@ -1356,12 +1362,14 @@ public struct ChatMessage: Codable, Sendable, Identifiable, Equatable {
         self.subject = subject
         self.mentionEntities = mentionEntities
         self.loopCards = loopCards
+        self.senderID = senderID
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(String.self, forKey: .id)
         sender = try c.decode(String.self, forKey: .sender)
+        senderID = try c.decodeIfPresent(String.self, forKey: .senderID)
         timestamp = try c.decode(String.self, forKey: .timestamp)
         content = try c.decode(String.self, forKey: .content)
         raw = try c.decodeIfPresent(String.self, forKey: .raw)
@@ -1451,6 +1459,7 @@ public struct StoredChatMessage: Codable, Sendable, Equatable {
     public var subject: String?
     public var mentionEntities: [ChatMention]?
     public var loopCards: String?
+    public var senderID: String?
 
     enum CodingKeys: String, CodingKey {
         case v
@@ -1462,6 +1471,7 @@ public struct StoredChatMessage: Codable, Sendable, Equatable {
         case importance, subject
         case mentionEntities = "mentions"
         case loopCards = "cards"
+        case senderID = "sender_id"
     }
 
     public init(_ m: ChatMessage, v: Int = StoredChatMessage.version) {
@@ -1481,6 +1491,7 @@ public struct StoredChatMessage: Codable, Sendable, Equatable {
         subject = m.subject
         mentionEntities = m.mentionEntities
         loopCards = m.loopCards
+        senderID = m.senderID
     }
 
     public var message: ChatMessage {
@@ -1489,7 +1500,8 @@ public struct StoredChatMessage: Codable, Sendable, Equatable {
             isOwn: isOwn, raw: raw, edited: edited, reactions: reactions,
             reply_to: reply_to, deleted: deleted, clientMessageID: clientMessageID,
             importance: importance, subject: subject,
-            mentionEntities: mentionEntities, loopCards: loopCards)
+            mentionEntities: mentionEntities, loopCards: loopCards,
+            senderID: senderID)
     }
 
     public init(from decoder: Decoder) throws {
@@ -1516,6 +1528,7 @@ public struct StoredChatMessage: Codable, Sendable, Equatable {
         subject = try c.decodeIfPresent(String.self, forKey: .subject)
         mentionEntities = try c.decodeIfPresent([ChatMention].self, forKey: .mentionEntities)
         loopCards = try c.decodeIfPresent(String.self, forKey: .loopCards)
+        senderID = try c.decodeIfPresent(String.self, forKey: .senderID)
     }
 }
 

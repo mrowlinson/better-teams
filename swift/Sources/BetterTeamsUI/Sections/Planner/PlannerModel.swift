@@ -96,14 +96,27 @@ enum PlannerBoardState: Equatable {
 }
 
 enum PlannerFormat {
+    /// Shared ISO parsers (message.md §10): one static pair replaces the
+    /// per-call allocs (same options, same results). ISO8601DateFormatter
+    /// is not thread-safe in general, but these instances are only ever
+    /// configured once and read thereafter.
+    private static let isoFrac: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+
+    private static let isoPlain: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
+
     /// Graph `dueDateTime` (ISO-8601, UTC) → local date.
     static func dueDate(_ iso: String?) -> Date? {
         guard let iso, !iso.isEmpty else { return nil }
-        let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let d = f.date(from: iso) { return d }
-        f.formatOptions = [.withInternetDateTime]
-        return f.date(from: iso)
+        if let d = isoFrac.date(from: iso) { return d }
+        return isoPlain.date(from: iso)
     }
 
     /// "Today", "Tomorrow", "Oct 2" (year only when not this year).

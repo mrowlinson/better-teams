@@ -64,6 +64,10 @@ struct OutOfOfficeSection: View {
     /// default — Off unless the user picks otherwise.
     @State private var externalAudience = 0 // 0 off, 1 contacts, 2 everyone
     @State private var externalMessage = ""
+    /// The start picker is seeded from the confirmed server load, never
+    /// from the stale pre-refresh value — and a seed never overwrites an
+    /// edit the user already typed (message.md §10).
+    @State private var startTouched = false
 
     /// Current overlay (server echo when signed in, adopted otherwise).
     private var overlay: (title: String, note: String?) {
@@ -105,10 +109,16 @@ struct OutOfOfficeSection: View {
                 Button("Set Out of Office") {
                     ooo.save(.scheduled(
                         message: message, start: start, duration: duration,
-                        external: chosenExternal))
+                        external: chosenExternal),
+                    // Post-write presence refresh (message.md §10): the
+                    // overlay reads the server echo, so re-read it once
+                    // the save lands instead of showing the stale one.
+                    onSaved: { if live { presence.refreshOwnSoon() } })
                 }
                 .disabled(!live || ooo.loading || !canSet)
-                Button("Turn Off", role: .destructive) { ooo.save(.off) }
+                Button("Turn Off", role: .destructive) {
+                    ooo.save(.off, onSaved: { if live { presence.refreshOwnSoon() } })
+                }
                     .disabled(!live || ooo.loading)
             }
             if let error = ooo.error {
@@ -119,15 +129,17 @@ struct OutOfOfficeSection: View {
                        text: "Replies come from your mailbox, not your status. Never means always on until turned off.")
         }
         .onAppear {
-            if live {
-                ooo.refresh()
-                if let s = oooStart() { start = s }
-            }
+            if live { ooo.refresh() }
         }
+        // Seed the start picker from the CONFIRMED load (message.md §10),
+        // never from the stale pre-refresh value — and never over a
+        // start the user already picked.
+        .onChange(of: ooo.setting) { _, new in
+            guard !startTouched, let s = new.start else { return }
+            start = s
+        }
+        .onChange(of: start) { _, _ in startTouched = true }
     }
-
-    /// Prefill the start picker from the current schedule (nil = leave now).
-    private func oooStart() -> Date? { ooo.setting.start }
 
     /// The user's explicit external choice: enabling external replies
     /// requires its own message (never a copy of the internal one).
@@ -155,7 +167,10 @@ struct OutOfOfficeSection: View {
 
 struct PresenceScheduleSection: View {
     @ObservedObject var schedule: PresenceScheduleStore
-    @State private var atLimit = false
+
+    /// The cap notice follows current state (message.md §10): a stale
+    /// flag would keep showing the limit after a deletion.
+    private var atLimit: Bool { schedule.entries.count >= PresenceScheduleStore.maxEntries }
 
     var body: some View {
         Section {
@@ -170,7 +185,7 @@ struct PresenceScheduleSection: View {
                              remove: { schedule.removeEntry(id: entry.id) })
             }
             Button("Add Schedule") {
-                atLimit = !schedule.addEntry(
+                _ = schedule.addEntry(
                     PresenceScheduleEntry(window: QuietHoursWindow(
                         enabled: true, startMinutes: 9 * 60, endMinutes: 17 * 60, days: [2, 3, 4, 5, 6])))
             }

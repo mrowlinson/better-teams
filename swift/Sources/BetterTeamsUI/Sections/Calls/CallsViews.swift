@@ -353,6 +353,13 @@ struct NewCallSheet: View {
         ChatListFormat.filter(chats.chats.filter { !$0.is_group }, query: query)
     }
 
+    /// The recent pick, only while it is still on screen (message.md
+    /// §10): a pick hidden by the directory list (or filtered out of the
+    /// recents) stays stored but can no longer arm or fire Call.
+    private var effectivePicked: String? {
+        ChatListFormat.visiblePick(picked, in: candidates)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("New Call").font(.headline)
@@ -375,7 +382,7 @@ struct NewCallSheet: View {
                     .keyboardShortcut(.cancelAction)
                 Button("Call") { call() }
                     .keyboardShortcut(.defaultAction)
-                    .disabled(starting || (people.isEmpty && picked == nil))
+                    .disabled(starting || (people.isEmpty && effectivePicked == nil))
             }
         }
         .padding(20)
@@ -383,6 +390,13 @@ struct NewCallSheet: View {
         .onChange(of: query) { _, q in
             guard let contacts else { return }
             debounce.schedule { Task { await contacts.search(query: q) } }
+        }
+        // Leaving drops the pending keystroke search and the directory
+        // rows (message.md §10): a dismissed sheet's late completion must
+        // not land anywhere, and a reopened sheet starts clean.
+        .onDisappear {
+            debounce.cancel()
+            contacts?.clear()
         }
     }
 
@@ -418,7 +432,8 @@ struct NewCallSheet: View {
     private func call() {
         guard let m = model else { return }
         if people.isEmpty {
-            guard let id = picked, let c = chats.chats.first(where: { $0.id == id }) else { return }
+            // Hidden selections never submit (message.md §10).
+            guard let id = effectivePicked, let c = chats.chats.first(where: { $0.id == id }) else { return }
             m.dismissSheet()
             CallsSection.call(CallsSection.Person(name: c.name, personID: nil, personKey: "name:" + c.name,
                                                   thread: id), m)

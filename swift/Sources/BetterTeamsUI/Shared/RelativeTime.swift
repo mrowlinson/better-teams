@@ -35,4 +35,14 @@ public final class RelativeClock {
         timer = nil
         now = date
     }
+
+    /// Harness/test reuse (message.md §10): drop the pin and resume live
+    /// ticking, so a reused harness (or the next test) starts clean.
+    public func reset() {
+        pinned = false
+        timer?.invalidate()
+        timer = nil
+        now = Date()
+        start()
+    }
 }

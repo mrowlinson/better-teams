@@ -19,9 +19,16 @@ final class CatchUpWindowController: NSWindowController, NSWindowDelegate {
 
     static func show(_ m: WindowModel) {
         guard let app = m.app else { return }
+        // Passive captures never take key (message.md §10): evidence
+        // orders the window front without activating the app.
+        let passive = m.options.evidence
         if let c = shared, c.model === m {
-            c.showWindow(nil)
-            c.window?.makeKeyAndOrderFront(nil)
+            if passive {
+                EvidenceActivation.present(c.window)
+            } else {
+                c.showWindow(nil)
+                c.window?.makeKeyAndOrderFront(nil)
+            }
             return
         }
         shared?.close()
@@ -29,8 +36,12 @@ final class CatchUpWindowController: NSWindowController, NSWindowDelegate {
         shared = c
         // First open centers; later opens restore the saved frame.
         if !NSWindow.hasIsolatedSavedFrame("CatchUpWindow", options: m.options) { c.window?.center() }
-        c.showWindow(nil)
-        c.window?.makeKeyAndOrderFront(nil)
+        if passive {
+            EvidenceActivation.present(c.window)
+        } else {
+            c.showWindow(nil)
+            c.window?.makeKeyAndOrderFront(nil)
+        }
     }
 
     private init(model m: WindowModel, app: AppState) {

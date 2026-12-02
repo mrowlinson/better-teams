@@ -40,6 +40,13 @@ struct NewChatSheet: View {
         return ChatListFormat.filter(direct, query: query)
     }
 
+    /// The recent pick, only while it is still on screen (message.md
+    /// §10): a pick hidden by the directory list (or filtered out of the
+    /// recents) stays stored but can no longer arm or fire Open Chat.
+    private var effectivePicked: String? {
+        ChatListFormat.visiblePick(picked, in: candidates)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("New Chat").font(.headline)
@@ -65,7 +72,7 @@ struct NewChatSheet: View {
                     .keyboardShortcut(.cancelAction)
                 Button(people.count > 1 ? "Start Group Chat" : "Open Chat") { primary() }
                     .keyboardShortcut(.defaultAction)
-                    .disabled(starting || (people.isEmpty && picked == nil))
+                    .disabled(starting || (people.isEmpty && effectivePicked == nil))
             }
         }
         .padding(20)
@@ -73,6 +80,13 @@ struct NewChatSheet: View {
         .onChange(of: query) { _, q in
             guard let contacts else { return }
             debounce.schedule { Task { await contacts.search(query: q) } }
+        }
+        // Leaving drops the pending keystroke search and the directory
+        // rows (message.md §10): a dismissed sheet's late completion must
+        // not land anywhere, and a reopened sheet starts clean.
+        .onDisappear {
+            debounce.cancel()
+            contacts?.clear()
         }
     }
 
@@ -112,7 +126,8 @@ struct NewChatSheet: View {
     private func primary() {
         guard let model else { return }
         if people.isEmpty {
-            guard let id = picked else { return }
+            // Hidden selections never submit (message.md §10).
+            guard let id = effectivePicked else { return }
             model.dismissSheet()
             model.navigator?.select(section: .chat)
             model.navigator?.select(SectionSelection(id: id), in: .chat)
@@ -123,6 +138,9 @@ struct NewChatSheet: View {
         failure = nil
         let chosen = people
         let name = chosen.count > 1 ? topic : nil
+        // Generation-guarded dismiss (message.md §10): a late completion
+        // must not close a replacement sheet.
+        let gen = model.sheetGeneration
         Task { @MainActor in
             // msg-s2b F1: navigate the exact resolved ID — openChatID may
             // be stale by the time the create lands.
@@ -132,7 +150,7 @@ struct NewChatSheet: View {
                 return
             }
             starting = false
-            model.dismissSheet()
+            model.dismissSheet(generation: gen)
             model.navigator?.select(section: .chat)
             model.navigator?.select(SectionSelection(id: id), in: .chat)
         }

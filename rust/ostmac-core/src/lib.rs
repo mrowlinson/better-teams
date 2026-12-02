@@ -1726,7 +1726,16 @@ fn message_to_json(m: &ost::api::MessageInfo) -> serde_json::Value {
             json!({"emoji": r.emoji, "count": r.count, "reactors": reactors})
         })
         .collect();
-    json!({
+    // Stable sender identity for the host ownership check: the raw
+    // `from` MRI when it is one (`8:`-prefixed, same gate as the
+    // realtime `sender_id`); display names must never leak into it.
+    // Absent on old/foreign payloads — the host treats that as
+    // identity-less (cosmetic name alignment only).
+    let sender_id = m
+        .sender_mri
+        .starts_with("8:")
+        .then(|| m.sender_mri.clone());
+    let mut v = json!({
         "id": m.id,
         "sender": m.sender,
         "timestamp": m.timestamp,
@@ -1743,7 +1752,11 @@ fn message_to_json(m: &ost::api::MessageInfo) -> serde_json::Value {
             .map(|e| json!({"id": e.id, "display": e.display, "kind": e.kind}))
             .collect::<Vec<_>>(),
         "cards": m.cards,
-    })
+    });
+    if let Some(sid) = sender_id {
+        v["sender_id"] = json!(sid);
+    }
+    v
 }
 
 fn page_to_json(chat_id: &str, page: &ost::api::MessagesPage) -> String {
@@ -6955,6 +6968,60 @@ mod tests {
         let v = message_to_json(&m);
         assert_eq!(v["reply_to"], "m1");
         assert_eq!(v["content"], "On it!");
+    }
+
+    #[test]
+    fn message_json_carries_sender_id_only_for_mri() {
+        let mri = ost::api::MessageInfo {
+            id: "m1".to_string(),
+            sender_mri: "8:orgid:aaa-1".to_string(),
+            sender: "Doe, Jane".to_string(),
+            timestamp: "t".to_string(),
+            content: "hi".to_string(),
+            raw: "<p>hi</p>".to_string(),
+            reactions: vec![],
+            reply_to: None,
+            client_message_id: None,
+            importance: None,
+            subject: None,
+            mentions: vec![],
+            cards: None,
+        };
+        assert_eq!(message_to_json(&mri)["sender_id"], "8:orgid:aaa-1");
+        // A plain display name in `from` is not an MRI: sender_id
+        // omitted (same gate as the realtime path).
+        let named = ost::api::MessageInfo {
+            id: "m1".to_string(),
+            sender_mri: "Doe, Jane".to_string(),
+            sender: "Doe, Jane".to_string(),
+            timestamp: "t".to_string(),
+            content: "hi".to_string(),
+            raw: "<p>hi</p>".to_string(),
+            reactions: vec![],
+            reply_to: None,
+            client_message_id: None,
+            importance: None,
+            subject: None,
+            mentions: vec![],
+            cards: None,
+        };
+        assert!(message_to_json(&named).get("sender_id").is_none());
+        let blank = ost::api::MessageInfo {
+            id: "m1".to_string(),
+            sender_mri: String::new(),
+            sender: "?".to_string(),
+            timestamp: "t".to_string(),
+            content: "hi".to_string(),
+            raw: "<p>hi</p>".to_string(),
+            reactions: vec![],
+            reply_to: None,
+            client_message_id: None,
+            importance: None,
+            subject: None,
+            mentions: vec![],
+            cards: None,
+        };
+        assert!(message_to_json(&blank).get("sender_id").is_none());
     }
 
     #[test]

@@ -92,8 +92,13 @@ struct AccountsPane: View {
         AccountWindowController.show(m, accountID: id)
     }
 
+    /// Sign out names its target (message.md §10): the highlighted row,
+    /// else the active account. The shell confirms with the account's
+    /// display name before signing anything out.
     private func signOut() {
-        (model?.navigator?.host as? ShellWindowController)?.perform(ShellCommand.signOut, arg: nil)
+        let target = selection ?? accounts.activeID
+        (model?.navigator?.host as? ShellWindowController)?.perform(
+            ShellCommand.signOut, arg: target.map { "signOut:\($0)" })
     }
 
     private func remove() {
@@ -121,10 +126,20 @@ struct AccountsPane: View {
         }
     }
 
+    /// The account whose website data clears (message.md §10): this
+    /// pane edits the window model's account — its frameHost, not "the"
+    /// main host — so the confirm names it instead of "this account".
+    private var websiteDataAccountName: String? {
+        guard let m = model, let app = m.app else { return nil }
+        return app.accounts.accounts.first(where: { $0.id == m.accountKey })?.displayName
+            ?? app.accounts.accounts.first(where: { $0.id == app.accounts.activeID })?.displayName
+    }
+
     private func clearWebData() {
         guard let host = model?.frameHost else { return }
+        let name = websiteDataAccountName ?? "this account"
         let alert = NSAlert()
-        alert.messageText = "Clear website data for this account?"
+        alert.messageText = "Clear website data for \(name)?"
         alert.informativeText = "Web apps sign in again the next time you open them."
         alert.addButton(withTitle: "Clear")
         alert.addButton(withTitle: "Cancel")

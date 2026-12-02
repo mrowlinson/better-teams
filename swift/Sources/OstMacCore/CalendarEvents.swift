@@ -847,13 +847,31 @@ public enum CalendarEventType: String, Sendable, Equatable {
 public enum CalendarTime {
     static let wall = "yyyy-MM-dd'T'HH:mm:ss"
 
-    private static func formatter(_ tz: TimeZone) -> DateFormatter {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.calendar = Calendar(identifier: .gregorian)
-        f.timeZone = tz
-        f.dateFormat = wall
-        return f
+    /// Formatters cached by (format, zone) (message.md §10: reuse
+    /// zone-aware formats instead of allocating per call). DateFormatter
+    /// is not thread-safe: every use runs under the lock via
+    /// `withFormat`, never on a formatter held across calls.
+    private static let formatLock = NSLock()
+    private static var formatters: [String: DateFormatter] = [:]
+
+    /// Runs `work` with the cached formatter for (`format`, `tz`).
+    private static func withFormat<T>(_ format: String, tz: TimeZone, _ work: (DateFormatter) -> T) -> T {
+        formatLock.lock()
+        defer { formatLock.unlock() }
+        let key = "\(format)@\(tz.identifier)"
+        let f: DateFormatter
+        if let hit = formatters[key] {
+            f = hit
+        } else {
+            let fresh = DateFormatter()
+            fresh.locale = Locale(identifier: "en_US_POSIX")
+            fresh.calendar = Calendar(identifier: .gregorian)
+            fresh.timeZone = tz
+            fresh.dateFormat = format
+            formatters[key] = fresh
+            f = fresh
+        }
+        return work(f)
     }
 
     /// Graph `dateTime` in `zone` → instant. Offset-bearing stamps
@@ -866,7 +884,7 @@ public enum CalendarTime {
         if hasExplicitOffset(raw) { return TeamsTime.parseISO(raw) }
         guard raw.count >= 19 else { return nil }
         guard let tz = zone.flatMap(timeZone(graphName:)) else { return nil }
-        return formatter(tz).date(from: String(raw.prefix(19)))
+        return withFormat(wall, tz: tz) { $0.date(from: String(raw.prefix(19))) }
     }
 
     /// Trailing `Z`/`z` or a numeric `±hh:mm` (`±hhmm`, `±hh`) offset
@@ -884,17 +902,12 @@ public enum CalendarTime {
     /// rows are never zone-shifted. Nil for blank/unparseable input.
     public static func floatingDay(_ s: String?, in cal: Calendar = .current) -> Date? {
         guard let t = s?.trimmingCharacters(in: .whitespaces), t.count >= 10 else { return nil }
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.calendar = Calendar(identifier: .gregorian)
-        f.timeZone = cal.timeZone
-        f.dateFormat = "yyyy-MM-dd"
-        return f.date(from: String(t.prefix(10)))
+        return withFormat("yyyy-MM-dd", tz: cal.timeZone) { $0.date(from: String(t.prefix(10))) }
     }
 
     /// Instant → local wall clock `yyyy-MM-dd'T'HH:mm:ss` in `tz`.
     public static func wallClock(_ date: Date, in tz: TimeZone = .current) -> String {
-        formatter(tz).string(from: date)
+        withFormat(wall, tz: tz) { $0.string(from: date) }
     }
 
     /// `row` with `start`/`end` re-derived from its UTC instants in

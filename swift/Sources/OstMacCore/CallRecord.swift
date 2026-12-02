@@ -65,9 +65,14 @@ public struct CallRecord: Codable, Sendable, Identifiable, Equatable {
         let h = secs / 3600
         let m = (secs % 3600) / 60
         let s = secs % 60
-        if h > 0 { return String(format: "%d:%02d:%02d", h, m, s) }
-        return String(format: "%d:%02d", m, s)
+        // Interpolation, not %d: h/m/s are UInt64 (64-bit), and %d reads
+        // a 32-bit int (message.md §10: %d on 64-bit counters).
+        if h > 0 { return "\(h):\(Self.two(m)):\(Self.two(s))" }
+        return "\(m):\(Self.two(s))"
     }
+
+    /// Zero-padded two digits without a %d format (see above).
+    private static func two(_ v: UInt64) -> String { v < 10 ? "0\(v)" : "\(v)" }
 
     /// "Missed · 12:53 PM" / "… · 0:43 · 12:53 PM 22 Sep" row subtitle (en_US).
     public var detailLine: String {

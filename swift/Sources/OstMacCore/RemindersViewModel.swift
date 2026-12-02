@@ -170,27 +170,30 @@ public final class RemindersViewModel: ObservableObject {
     }
 
     /// Add a task to the selected list. Empty titles are ignored.
-    public func add(title: String) {
+    /// `onAccepted` fires on confirmed acceptance only (message.md §10):
+    /// the add field clears the draft then, never on tap. It never fires
+    /// on an ignored add, a failure, or a superseded write.
+    public func add(title: String, onAccepted: (() -> Void)? = nil) {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let id = selectedListID else { return }
         if localEdits {
             tasks.append(ReminderTask(
                 taskId: "demo-task-local-\(tasks.count + 1)", title: trimmed))
             tasksError = nil
+            onAccepted?()
             return
         }
         let fetcher = addFetcher
         tasksError = nil
-        Task.blocking { [weak self] in
+        // Outer task inherits MainActor (onAccepted runs there); only the
+        // fetcher runs off-main via the blocking executor.
+        Task { [weak self, onAccepted] in
             do {
-                let created = try fetcher(id, trimmed)
-                await MainActor.run { [weak self] in
-                    self?.tasks.append(created.task)
-                }
+                let created = try await Task.blocking { try fetcher(id, trimmed) }.value
+                self?.tasks.append(created.task)
+                onAccepted?()
             } catch {
-                await MainActor.run { [weak self] in
-                    self?.tasksError = Self.message(for: error)
-                }
+                self?.tasksError = Self.message(for: error)
             }
         }
     }

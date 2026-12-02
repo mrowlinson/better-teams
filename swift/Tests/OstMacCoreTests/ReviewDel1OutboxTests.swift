@@ -215,11 +215,11 @@ final class ReviewDel1OutboxTests: XCTestCase {
     func testUploadGateSerializesHolders() async {
         let events = LockedBox<[(Int, String)]>([])
         func holder(_ n: Int) async {
-            await UploadGate.shared.acquire()
+            guard let lease = try? await UploadGate.shared.acquire() else { return }
             events.mutate { $0.append((n, "in")) }
             try? await Task.sleep(nanoseconds: 50_000_000)
             events.mutate { $0.append((n, "out")) }
-            await UploadGate.shared.release()
+            UploadGate.shared.release(lease)
         }
         await withTaskGroup(of: Void.self) { group in
             for n in 0..<5 { group.addTask { await holder(n) } }
@@ -235,7 +235,10 @@ final class ReviewDel1OutboxTests: XCTestCase {
             XCTAssertEqual(got[i + 1].1, "out")
         }
         // Lease freed: an immediate acquire succeeds.
-        await UploadGate.shared.acquire()
-        await UploadGate.shared.release()
+        if let lease = try? await UploadGate.shared.acquire() {
+            UploadGate.shared.release(lease)
+        } else {
+            XCTFail("freed lease must grant immediately")
+        }
     }
 }

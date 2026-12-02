@@ -25,6 +25,9 @@ public final class MeetingChatStore: ObservableObject {
     public private(set) var isDemo = false
     /// Own sender name (whoami display_name); nil until resolved or in demo.
     public private(set) var ownDisplayName: String?
+    /// Stable owner principal (whoami id); reaction/ownership checks
+    /// consult this, never the display name.
+    public private(set) var ownUserID: String?
     private var openGeneration = 0
 
     private let loadPersisted: LoadPersisted
@@ -76,11 +79,14 @@ public final class MeetingChatStore: ObservableObject {
         // as live at merge time.
         let baseline = Set(messages.map(\.id))
         Task {
-            let own: String? = try? await Task.blocking {
-                try RustCore.whoami().display_name
+            let me: WhoamiResponse? = try? await Task.blocking {
+                try RustCore.whoami()
             }.value
             guard gen == self.openGeneration else { return }
-            if let own { self.ownDisplayName = own }
+            if let me {
+                self.ownDisplayName = me.display_name
+                self.ownUserID = me.id.isEmpty ? nil : me.id
+            }
             do {
                 let resp = try await Task.blocking {
                     try RustCore.messages(chatID: threadID, limit: limit)
@@ -140,8 +146,9 @@ public final class MeetingChatStore: ObservableObject {
     }
 
     /// Adopt an identity without core (tests, sign-in completion).
-    public func adoptIdentity(displayName: String) {
+    public func adoptIdentity(displayName: String, userID: String? = nil) {
         ownDisplayName = displayName
+        ownUserID = userID.flatMap { $0.isEmpty ? nil : $0 }
         messages = stamped(messages)
     }
 
@@ -174,7 +181,8 @@ public final class MeetingChatStore: ObservableObject {
         let local = ChatMessage(
             id: localID,
             sender: "Me", timestamp: ConversationStore.nowISO(),
-            content: body, isOwn: true, clientMessageID: cmid)
+            content: body, isOwn: true, clientMessageID: cmid,
+            senderID: ownUserID)
         messages.append(local)
         persist()
         let request = OutgoingSend(chatID: id, text: body, clientMessageID: cmid)
@@ -195,6 +203,7 @@ public final class MeetingChatStore: ObservableObject {
                 var settled: ChatMessage
                 if var r = row {
                     r.isOwn = true
+                    if r.senderID == nil { r.senderID = local.senderID ?? self.ownUserID }
                     settled = r
                 } else {
                     settled = ChatMessage(
@@ -206,7 +215,8 @@ public final class MeetingChatStore: ObservableObject {
                         deleted: local.deleted, clientMessageID: cmid,
                         importance: local.importance, subject: local.subject,
                         mentionEntities: local.mentionEntities,
-                        loopCards: local.loopCards)
+                        loopCards: local.loopCards,
+                        senderID: local.senderID ?? self.ownUserID)
                 }
                 if settled.clientMessageID == nil { settled.clientMessageID = cmid }
                 let next = SendReconcile.replacing(localID, with: settled, in: self.messages)
@@ -262,14 +272,31 @@ public final class MeetingChatStore: ObservableObject {
         // §106: a local own row the history already carries (by client
         // message id) is settled — the history copy wins.
         let cmids = Set(history.compactMap(\.clientMessageID))
-        var fresh = live.filter {
-            !known.contains($0.id)
-                && !(SendReconcile.isLocalRow($0) && $0.clientMessageID.map(cmids.contains) == true)
+        // Live updates to history-carried ids win over the snapshot:
+        // they were observed after the history request went out (an
+        // edit or reaction patch newer than the page), so dropping
+        // them would lose live state. Only ids actually observed live
+        // (liveIDs) qualify — older snapshot rows never promote.
+        var hist = history
+        var histIndex: [String: Int] = [:]
+        for (i, row) in hist.enumerated() { histIndex[row.id] = histIndex[row.id] ?? i }
+        var fresh: [ChatMessage] = []
+        for row in live {
+            if let h = histIndex[row.id] {
+                if liveIDs?.contains(row.id) == true,
+                   !(SendReconcile.isLocalRow(row) && row.clientMessageID.map(cmids.contains) == true) {
+                    hist[h] = row
+                }
+                continue
+            }
+            guard !(SendReconcile.isLocalRow(row) && row.clientMessageID.map(cmids.contains) == true)
+            else { continue }
+            fresh.append(row)
         }
         if let liveIDs {
             fresh = fresh.filter { liveIDs.contains($0.id) }
         }
-        return (history + fresh).enumerated().sorted { a, b in
+        return (hist + fresh).enumerated().sorted { a, b in
             let ta = ConversationStore.messageDate(a.element.timestamp)
             let tb = ConversationStore.messageDate(b.element.timestamp)
             if ta != tb {
@@ -298,12 +325,12 @@ public final class MeetingChatStore: ObservableObject {
             return
         }
         var m = message.asChatMessage
-        m.isOwn = ConversationStore.isOwnSender(m.sender, ownName: ownDisplayName)
+        m.isOwn = ConversationStore.resolveIsOwn(
+            sender: m.sender, senderID: m.senderID, ownName: ownDisplayName, ownID: ownUserID)
         // §106: an own send's echo settles its local row in place — but
         // only with ownership agreement. A peer row met by a peer echo
         // is not our send: it upserts normally instead of being
-        // promoted to own. (Local rows read "Me" until identity
-        // resolves, so either side's own claim suffices.)
+        // promoted to own.
         if !message.isEdit, let cmid = m.clientMessageID, !cmid.isEmpty,
            let local = messages.first(where: { $0.clientMessageID == cmid }),
            local.isOwn || m.isOwn {
@@ -326,7 +353,7 @@ public final class MeetingChatStore: ObservableObject {
     }
 
     private func stamped(_ list: [ChatMessage]) -> [ChatMessage] {
-        ConversationStore.stampOwnership(list, ownName: ownDisplayName)
+        ConversationStore.stampOwnership(list, ownName: ownDisplayName, ownID: ownUserID)
     }
 
     private func persist() {

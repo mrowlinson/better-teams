@@ -34,10 +34,19 @@ public final class HelpWindowController: NSWindowController, NSWindowDelegate {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) unavailable") }
 
+    /// Validates a Help topic (message.md §10; pure + unit-tested): known
+    /// ids select, anything else falls back to the first topic so the
+    /// detail never renders blank.
+    static func validatedTopic(_ topic: String?) -> String {
+        let fallback = HelpContent.topics.first?.id ?? "start"
+        if let topic, HelpContent.topics.contains(where: { $0.id == topic }) { return topic }
+        return fallback
+    }
+
     /// Shows Help on `topic` (else the first topic). Evidence orders the
     /// window in without activating the app or taking key (§11.4).
     public func show(topic: String? = nil, evidence: Bool = false) {
-        state.selection = topic ?? HelpContent.topics.first?.id ?? "start"
+        state.selection = Self.validatedTopic(topic)
         window?.title = "Better Teams Help"
         order(evidence: evidence)
     }

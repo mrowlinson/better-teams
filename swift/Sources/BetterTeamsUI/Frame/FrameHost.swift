@@ -19,6 +19,7 @@
 // No WKProcessPool. Demo never touches disk or network: a
 // non-persistent store and local placeholder pages.
 import AppKit
+import Combine
 import OstMacCore
 import WebKit
 
@@ -1362,6 +1363,8 @@ public final class FrameHost {
             web.setAllMediaPlaybackSuspended(false, completionHandler: nil)
         }
         if moved { rebalance() }
+        // A fresh view joined the resident set (message.md §10).
+        if isNew { residencySubject.send() }
     }
 
     /// Removes `key`'s view from `container` without destroying it.
@@ -1413,6 +1416,15 @@ public final class FrameHost {
     public func unload(_ key: FrameKey) {
         guard let p = pages[key.raw] else { return }
         evict(p, keepState: false)
+    }
+
+    /// Fires whenever the resident set changes (a view is created or
+    /// evicted — host eviction, pressure, unload). Settings ▸ Apps
+    /// subscribes so the list re-reads on host eviction/attachment, not
+    /// just after its own Unload button (message.md §10).
+    private let residencySubject = PassthroughSubject<Void, Never>()
+    public var residencyChanges: AnyPublisher<Void, Never> {
+        residencySubject.eraseToAnyPublisher()
     }
 
     /// Pages with a web view, by title (Settings ▸ Apps ▸ apps in memory).
@@ -1634,6 +1646,9 @@ public final class FrameHost {
         p.progress = 0
         p.state = .idle
         if findKey == p.key { endFind() }
+        // The web view is gone: the resident set shrank (reached only
+        // when a view actually dropped; message.md §10).
+        residencySubject.send()
     }
 
     /// Evicted views, held until their page's process has answered once

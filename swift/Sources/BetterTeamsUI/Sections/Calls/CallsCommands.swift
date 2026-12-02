@@ -19,14 +19,16 @@ public enum CallsCommands {
 
     @MainActor
     public static let all: [Command] = [
+        // File group 0, order 7 (message.md §10): order 6 is already
+        // CalendarCommands.meetNow — sharing the slot hid one item.
         Command(newCall, "New Call…", symbol: "phone.badge.plus",
-                menu: .init(.file, group: 0, order: 6), toolbar: .list, owner: .calls),
+                menu: .init(.file, group: 0, order: 7), toolbar: .list, owner: .calls),
         Command(phone, "Phone…", symbol: "phone",
-                menu: .init(.call, group: 0, order: 0), toolbar: .list, owner: .calls),
+                menu: .init(.call, group: 0, order: 1), toolbar: .list, owner: .calls),
         Command(testCall, "Test Call", symbol: "waveform",
                 menu: .init(.call, group: 3, order: 0), toolbar: .list, owner: .calls),
-        Command(callBack, "Call Back", menu: .init(.call, group: 0, order: 3), owner: .calls),
-        Command(message, "Message", menu: .init(.call, group: 0, order: 4), owner: .calls),
+        Command(callBack, "Call Back", menu: .init(.call, group: 0, order: 5), owner: .calls),
+        Command(message, "Message", menu: .init(.call, group: 0, order: 6), owner: .calls),
         Command(addToSpeedDial, "Add to Speed Dial", menu: .init(.call, group: 4, order: 0), owner: .calls),
         Command(removeFromSpeedDial, "Remove from Speed Dial", menu: .init(.call, group: 4, order: 1), owner: .calls),
         Command(removeFromRecents, "Remove from Recents", menu: .init(.call, group: 4, order: 2), owner: .calls),

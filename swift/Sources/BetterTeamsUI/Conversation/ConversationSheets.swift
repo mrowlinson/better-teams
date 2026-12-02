@@ -46,6 +46,13 @@ struct ForwardSheet: View {
         ChatListFormat.filter(chats.chats.filter { $0.id != conv.chatID }, query: query)
     }
 
+    /// The pick, only while it is still on screen (message.md §10): a
+    /// row filtered out by the query stays stored but can no longer arm
+    /// or fire Forward.
+    private var effectivePicked: String? {
+        ChatListFormat.visiblePick(picked, in: candidates)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Forward Message").font(.headline)
@@ -88,7 +95,7 @@ struct ForwardSheet: View {
                     .keyboardShortcut(.cancelAction)
                 Button("Forward") { forward() }
                     .keyboardShortcut(.defaultAction)
-                    .disabled(picked == nil)
+                    .disabled(effectivePicked == nil)
             }
         }
         .padding(20)
@@ -96,7 +103,8 @@ struct ForwardSheet: View {
     }
 
     private func forward() {
-        guard let id = picked else { return }
+        // Hidden selections never submit (message.md §10).
+        guard let id = effectivePicked else { return }
         conv.forward(message, toChatID: id, destName: chats.chat(id: id)?.name)
         model?.dismissSheet()
     }

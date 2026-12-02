@@ -100,7 +100,7 @@ public enum HelpContent {
             HelpSection("Starting and joining",
                         "Start Audio Call or Start Video Call from the Call menu, or Meet Now for a group chat. Join Meeting (⌘J) joins from an ID or link anywhere.",
                         bullets: ["New Call and Test Call live on the File and Call menus.",
-                                  "New Meeting and scheduling live on the Calendar."]),
+                                  "New Meeting (⌥⇧⌘N) and scheduling live on the Calendar."]),
             HelpSection("In a call",
                         "The Call menu holds every control: Mute (⇧⌘M), Camera (⇧⌘O), Share Screen (⇧⌘E), Devices, and Leave Call (⇧⌘H).",
                         bullets: ["Accept (⇧⌘A) answers a ringing call; Decline (⇧⌘D) sends it away.",
@@ -110,7 +110,7 @@ public enum HelpContent {
         HelpTopic("calendar", "Calendar", symbol: "calendar", sections: [
             HelpSection("Views and meetings",
                         "Day, Work Week, Week, Month, and List views show the week; the toolbar joins the selected meeting.",
-                        bullets: ["New Meeting (⌥⇧N) schedules; Join with ID or Link (⌘J) joins.",
+                        bullets: ["New Meeting (⌥⇧⌘N) schedules; Join with ID or Link (⌘J) joins.",
                                   "RSVP, counts, and attendee rows sit in the detail toolbar."]),
         ]),
         HelpTopic("search", "Search", symbol: "magnifyingglass", sections: [
@@ -131,7 +131,7 @@ public enum HelpContent {
             HelpSection("Keyboard and VoiceOver",
                         "Every toolbar command has a menu-bar twin, so Full Keyboard Access reaches everything. Lists move with arrows, Return opens, and each row names itself to VoiceOver.",
                         bullets: ["Text size follows View ▸ Zoom In and Zoom Out everywhere.",
-                                  "Read Aloud speaks the keyboard-selected message from the Conversation menu.",
+                                  "Read Aloud speaks the keyboard-selected message from Edit ▸ Speech.",
                                   "Chat, Activity, Call, and Teams rows expose their row actions to VoiceOver."]),
         ]),
     ]
@@ -143,7 +143,9 @@ public enum HelpContent {
     public static let planned: [(keys: String, title: String, note: String)] = []
 
     /// Notes attached to generated rows (Teams differences and macOS
-    /// standards), keyed by command id.
+    /// standards), keyed by command id. The reply note uses the real
+    /// `message.reply` id (message.md §10): under `chat.reply` it never
+    /// attached to any row.
     static let notes: [String: String] = [
         "edit.useSelectionForFind": "macOS standard. Teams uses ⌘E for Search; here ⌥⌘F searches.",
         "shell.search": "Teams parity: ⌘E searches in Teams.",
@@ -152,7 +154,7 @@ public enum HelpContent {
         "activity.markAllRead": "Teams parity: ⇧Esc marks everything read.",
         "call.showChat": "Teams parity: the meeting chat.",
         "chat.compose": "Teams parity: the compose box.",
-        "chat.reply": "Teams uses R or ⌥⇧R in context; ⌥⌘R keeps ⇧⌘R free for the meeting chat.",
+        "message.reply": "Teams uses R or ⌥⇧R in context; ⌥⌘R keeps ⇧⌘R free for the meeting chat.",
         "chat.markImportant": "No Teams twin: Teams marks importance in the compose options only. ⇧⌘I stays Sign In Again… here.",
     ]
 
@@ -160,23 +162,31 @@ public enum HelpContent {
     /// standard order. Keyless commands are listed without keys, so the
     /// window names every binding and nothing else. `planned` renders as
     /// the closing footnote.
+    ///
+    /// Rows carry the command ID (message.md §10): stable across rebuilds
+    /// and generated from the catalog entry, not the row index. The
+    /// catalog is static, so the sections are built once and cached.
     @MainActor
     public static func shortcutSections() -> [ShortcutSection] {
+        if let hit = cachedSections { return hit }
         var out: [ShortcutSection] = []
         for menu in CommandMenu.allCases {
             let cmds = CommandCatalog.all
                 .filter { $0.menu?.menu == menu }
                 .sorted { ($0.menu!.group, $0.menu!.order) < ($1.menu!.group, $1.menu!.order) }
             guard !cmds.isEmpty else { continue }
-            let rows = cmds.enumerated().map { i, c in
-                ShortcutRow("\(menu.title)#\(i)", c.title,
+            let rows = cmds.map { c in
+                ShortcutRow(c.id.rawValue, c.title,
                             keys: ShortcutDisplay.string(key: c.key, modifiers: c.modifiers),
                             note: notes[c.id.rawValue])
             }
             out.append(ShortcutSection(menu.title, rows: rows))
         }
+        cachedSections = out
         return out
     }
+
+    private static var cachedSections: [ShortcutSection]?
 }
 
 /// Key-equivalent display: ⌃⌥⇧⌘ + the uppercased key (menu-bar order).

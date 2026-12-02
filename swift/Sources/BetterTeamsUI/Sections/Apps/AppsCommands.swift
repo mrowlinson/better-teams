@@ -37,8 +37,8 @@ public enum AppsCommands {
     @MainActor
     public static let all: [Command] = [
         Command(refresh, "Refresh Library", symbol: "arrow.clockwise",
-                menu: .init(.view, group: 3, order: 0), toolbar: .list, owner: .apps),
-        Command(customizeTabBar, "Customize Tab Bar…", menu: .init(.view, group: 3, order: 1), owner: .apps),
+                menu: .init(.view, group: 3, order: 1), toolbar: .list, owner: .apps),
+        Command(customizeTabBar, "Customize Tab Bar…", menu: .init(.view, group: 3, order: 3), owner: .apps),
         Command(addWebLink, "Add Web Link…", symbol: "link.badge.plus",
                 menu: .init(.file, group: 0, order: 9), toolbar: .list, owner: .apps),
         // SPEC-AUDIT-2 P3-24: web history navigates from Go (Finder),

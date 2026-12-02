@@ -316,7 +316,11 @@ public final class OutOfOfficeStore: ObservableObject {
     /// Save (explicit Set/Turn-off action only; 403 records the
     /// capability message and leaves the previous setting). An invalid
     /// setting (partial/reversed bounds) is rejected with no network.
-    public func save(_ setting: OutOfOfficeSetting) {
+    /// `onSaved` runs on success (message.md §10: post-write presence
+    /// refresh); it never fires on rejection or failure, and the draft
+    /// editors stay untouched either way. MainActor either way (the
+    /// save Task inherits this store's isolation).
+    public func save(_ setting: OutOfOfficeSetting, onSaved: (() -> Void)? = nil) {
         guard !loading else { return }
         if let invalid = setting.validationError {
             error = invalid
@@ -331,8 +335,11 @@ public final class OutOfOfficeStore: ObservableObject {
                 self.error = nil
             } catch {
                 self.error = String(describing: error)
+                self.loading = false
+                return
             }
             self.loading = false
+            onSaved?()
         }
     }
 }

@@ -4,6 +4,7 @@
 // (MeetingPopOutStore, FilePopOutStore) keep the per-key stores, so a
 // re-open focuses the window and a close keeps the state for the session.
 import AppKit
+import Combine
 import OstMacCore
 import SwiftUI
 import UniformTypeIdentifiers
@@ -37,6 +38,9 @@ extension NSWindow {
 @MainActor
 class PopOutWindowController: NSWindowController, NSWindowDelegate {
     var onClose: () -> Void = {}
+    /// Evidence: order front without activating or taking key
+    /// (message.md §10); set from the window model's options at show.
+    var passive = false
 
     init<V: View>(model m: WindowModel, root: V, title: String, size: NSSize, autosave: String) {
         let host = Hosting.controller(root, role: .pane, model: m)
@@ -58,37 +62,62 @@ class PopOutWindowController: NSWindowController, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) { onClose() }
 
-    func bringForward() { PopOutPresenter.present(self) }
+    func bringForward() {
+        if passive {
+            EvidenceActivation.present(self)
+        } else {
+            PopOutPresenter.present(self)
+        }
+    }
 }
 
 // MARK: meeting
 
 @MainActor
 final class MeetingWindowController: PopOutWindowController {
-    private static var open: [String: MeetingWindowController] = [:]
+    /// Account-qualified (message.md §10): two accounts may share a
+    /// meeting id; the static registry keys by account + id.
+    private static var open: [PopoutKey: MeetingWindowController] = [:]
+    private static var resetToken: AnyCancellable?
 
     /// Open (or bring forward) the meeting's window.
     static func show(_ m: WindowModel, meeting: MeetingItem) {
         guard let app = m.app else { return }
-        if let c = open[meeting.id] { c.bringForward(); return }
-        guard app.popOutMeeting(key: meeting.id, subject: meeting.subject) != nil else { return }
-        app.openMeetingPopout(key: meeting.id)
-        let key = meeting.id
+        watchResetOnce()
+        let key = PopoutKey(account: m.accountKey, id: meeting.id)
+        if let c = open[key] { c.passive = m.options.evidence; c.bringForward(); return }
+        guard app.popOutMeeting(key: key.id, subject: meeting.subject) != nil else { return }
+        app.openMeetingPopout(key: key.id)
         let c = MeetingWindowController(
             model: m,
-            root: MeetingPopoutView(key: key, subject: meeting.subject,
-                                    roster: app.meetingPopouts.rosterStore(for: key),
-                                    chat: app.meetingPopouts.chatStore(for: key), pops: app.meetingPopouts),
-            title: app.meetingPopoutName(for: key), size: NSSize(width: 460, height: 560), autosave: "MeetingWindow")
+            root: MeetingPopoutView(key: key.id, subject: meeting.subject,
+                                    roster: app.meetingPopouts.rosterStore(for: key.id),
+                                    chat: app.meetingPopouts.chatStore(for: key.id), pops: app.meetingPopouts),
+            title: app.meetingPopoutName(for: key.id), size: NSSize(width: 460, height: 560), autosave: "MeetingWindow")
         c.onClose = { [weak app] in
-            app?.meetingPopouts.close(key: key)
-            open[key] = nil
+            app?.meetingPopouts.close(key: key.id)
+            if let cur = open[key], cur === c { open[key] = nil }
         }
         open[key] = c
+        c.passive = m.options.evidence
         c.bringForward()
     }
 
-    static func window(for key: String) -> NSWindow? { open[key]?.window }
+    static func window(for key: String) -> NSWindow? {
+        open.first(where: { $0.key.id == key })?.value.window
+    }
+
+    /// Account switch/removal/add/restore: native windows hold the old
+    /// account's stores, so they close instead of rebinding
+    /// (message.md §10). Closing runs each window's onClose (core entry
+    /// + registry release), with no unrelated side effects.
+    private static func watchResetOnce() {
+        guard resetToken == nil else { return }
+        resetToken = NotificationCenter.default.publisher(for: .accountStoresDidReset)
+            .sink { _ in
+                for c in Array(open.values) { c.window?.close() }
+            }
+    }
 }
 
 /// People | Chat over the pop-out's own roster and thread stores.
@@ -169,39 +198,51 @@ struct MeetingPopoutView: View {
 
 @MainActor
 final class FileWindowController: PopOutWindowController {
-    private static var open: [String: FileWindowController] = [:]
+    /// Account-qualified (message.md §10): see MeetingWindowController.
+    private static var open: [PopoutKey: FileWindowController] = [:]
+    private static var resetToken: AnyCancellable?
 
     /// Open (or bring forward) the file's window. `chatID` = the
     /// conversation it was shared in ("" for drive files).
     static func show(_ m: WindowModel, chatID: String, file: SharedFile) {
         guard let app = m.app else { return }
-        let key = FilePopOutStore.key(chatID: chatID, file: file)
-        if let c = open[key] { c.bringForward(); return }
+        watchResetOnce()
+        // Drive-qualified core key, account-qualified registry key
+        // (message.md §10): two accounts may pop the same file.
+        let coreKey = FilePopOutStore.key(chatID: chatID, file: file)
+        let key = PopoutKey(account: m.accountKey, id: coreKey)
+        if let c = open[key] { c.passive = m.options.evidence; c.bringForward(); return }
         _ = app.popOutFile(chatID: chatID, file: file)
-        guard app.filePopouts.entry(for: key) != nil else { return }
+        guard app.filePopouts.entry(for: coreKey) != nil else { return }
         let c = FileWindowController(
-            model: m, root: FilePopoutView(pops: app.filePopouts, key: key), title: file.name,
+            model: m, root: FilePopoutView(pops: app.filePopouts, key: coreKey), title: file.name,
             size: NSSize(width: 420, height: 460), autosave: "FileWindow")
         c.onClose = { [weak app] in
-            app?.filePopouts.close(key: key)
-            open[key] = nil
+            app?.filePopouts.close(key: coreKey)
+            if let cur = open[key], cur === c { open[key] = nil }
         }
         open[key] = c
+        c.passive = m.options.evidence
         c.bringForward()
     }
 
     static func window(forFile chatID: String, fileID: String) -> NSWindow? {
-        if let exact = open[FilePopOutStore.key(chatID: chatID, fileID: fileID)] {
-            return exact.window
-        }
-        // Drive-qualified entries share the bare (chat, file) lookup:
-        // a focus aid for callers holding only ids (identity stays
-        // qualified in the registry itself).
+        // Callers hold bare ids; the registry is account-qualified, so
+        // match on the split core key (message.md §10).
         for (k, c) in open {
-            let s = FilePopOutStore.split(k)
+            let s = FilePopOutStore.split(k.id)
             if s.chatID == chatID, s.fileID == fileID { return c.window }
         }
         return nil
+    }
+
+    /// Account switch/removal/add/restore: see MeetingWindowController.
+    private static func watchResetOnce() {
+        guard resetToken == nil else { return }
+        resetToken = NotificationCenter.default.publisher(for: .accountStoresDidReset)
+            .sink { _ in
+                for c in Array(open.values) { c.window?.close() }
+            }
     }
 }
 

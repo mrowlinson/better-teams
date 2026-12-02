@@ -88,6 +88,10 @@ public final class UnifiedFilesStore: ObservableObject {
     private var pendingPreview: Set<String> = []
     private var pendingShare: Set<String> = []
 
+    /// Open claim handles held for live flights (F3: the exclusive
+    /// claim stays open until its flight lands, then closes on release).
+    private var heldClaimHandles: [String: FileHandle] = [:]
+
     /// Default QuickLook entry. No-op under XCTest (never opens the
     /// panel in tests); the Task hop keeps the closure nonisolated-safe.
     public nonisolated static let defaultPreview: PreviewFn = { path in
@@ -491,13 +495,24 @@ public final class UnifiedFilesStore: ObservableObject {
             saveAs(row, to: SharedFilesStore.downloadDestination(filename: row.file.name), after: after)
             return
         }
+        // F2: no drive means the browser fallback — no claim to reserve.
+        guard row.file.drive_id != nil else {
+            download(row, to: "", claim: nil, after: after)
+            return
+        }
+        // F2: join a live flight before reserving another name: a
+        // duplicate save must not leave an empty file behind.
+        if savingIDs.contains(row.id) {
+            if let after { pendingAfter[row.id, default: []].append(after) }
+            return
+        }
         guard let claim = SaveDestinations.reserve(
             dir: UserFolders.downloads(), leaf: row.file.name)
         else {
             state = .error(Self.message(for: CoreCallError.failed("Couldn't reserve a save destination.")))
             return
         }
-        download(row, to: claim.url.path, claim: claim.url, after: after)
+        download(row, to: claim.url.path, claim: claim, after: after)
     }
 
     /// Save to an explicit destination (the Save panel's pick). Needs
@@ -524,10 +539,24 @@ public final class UnifiedFilesStore: ObservableObject {
         download(row, to: dest, claim: nil, after: after)
     }
 
+    /// Continuations joined onto a live flight (Preview/Share/save
+    /// while the row already saves): one flight owns every `after`, so
+    /// no continuation sticks on success, failure or cancellation.
+    private var pendingAfter: [String: [(UnifiedFileRow) -> Void]] = [:]
+
+    /// Run every continuation joined onto a finished flight, then forget
+    /// them. Callers re-resolve local state, so a failure clears flags
+    /// without acting on missing bytes.
+    private func drainAfter(_ id: String, _ row: UnifiedFileRow) {
+        let list = pendingAfter.removeValue(forKey: id) ?? []
+        for after in list { after(row) }
+    }
+
     /// Shared drive-download leg. `claim` is the exclusively reserved
-    /// name (quick save): a failed download removes the empty claim.
+    /// name (quick save): the flight holds its handle open until it
+    /// lands (F3), and a failed download removes the empty claim.
     private func download(
-        _ row: UnifiedFileRow, to dest: String, claim: URL?,
+        _ row: UnifiedFileRow, to dest: String, claim: (url: URL, handle: FileHandle)?,
         after: ((UnifiedFileRow) -> Void)?
     ) {
         guard let drive = row.file.drive_id else {
@@ -536,22 +565,54 @@ public final class UnifiedFilesStore: ObservableObject {
             }
             return
         }
-        guard !savingIDs.contains(row.id) else { return }
+        if savingIDs.contains(row.id) {
+            // F2: join the live flight (Preview/Share/save race the
+            // same row): no second claim, no stuck flags.
+            if let after { pendingAfter[row.id, default: []].append(after) }
+            return
+        }
         savingIDs.insert(row.id)
+        if let after { pendingAfter[row.id, default: []].append(after) }
+        // F3: the claim handle stays open for the flight (it closes
+        // when the flight releases it) instead of dropping at once.
+        if let claim { heldClaimHandles[row.id] = claim.handle }
         let fetcher = downloadFetcher
         let file = row.file
+        let rowID = row.id
+        let account = accountID
         Task {
-            defer { savingIDs.remove(row.id) }
+            defer {
+                savingIDs.remove(rowID)
+                heldClaimHandles.removeValue(forKey: rowID)
+            }
             do {
                 let resp = try await Task.blocking {
                     try fetcher(drive, file.id, dest)
                 }.value
-                if let claim { SaveDestinations.reconcileClaim(claim, returnedPath: resp.path) }
-                savedPaths[row.id] = resp.path
-                after?(row)
+                // F2: a cancelled flight cleans up like a failure. A
+                // switch mid-flight drops the completion silently: the
+                // bytes stay (reconciled), flags clear, nothing paints
+                // the new account's view.
+                guard !Task.isCancelled, account == self.accountID else {
+                    if let claim { SaveDestinations.reconcileClaim(claim.url, returnedPath: resp.path) }
+                    pendingAfter.removeValue(forKey: rowID)
+                    pendingPreview.remove(rowID)
+                    pendingShare.remove(rowID)
+                    return
+                }
+                if let claim { SaveDestinations.reconcileClaim(claim.url, returnedPath: resp.path) }
+                savedPaths[rowID] = resp.path
+                drainAfter(rowID, row)
             } catch {
-                if let claim { try? FileManager.default.removeItem(at: claim) }
+                if let claim { try? FileManager.default.removeItem(at: claim.url) }
+                guard account == self.accountID else {
+                    pendingAfter.removeValue(forKey: rowID)
+                    pendingPreview.remove(rowID)
+                    pendingShare.remove(rowID)
+                    return
+                }
                 state = .error(Self.message(for: error))
+                drainAfter(rowID, row)
             }
         }
     }
@@ -569,6 +630,9 @@ public final class UnifiedFilesStore: ObservableObject {
             save(row) // browser fallback for the pre-signed URL
             return
         }
+        // F2: join, don't duplicate — a second Preview while one is in
+        // flight waits on the same flight instead of opening twice.
+        guard !pendingPreview.contains(row.id) else { return }
         pendingPreview.insert(row.id)
         save(row) { [weak self] done in
             guard let self, pendingPreview.remove(done.id) != nil else { return }
@@ -587,6 +651,9 @@ public final class UnifiedFilesStore: ObservableObject {
             return
         }
         guard row.file.drive_id != nil || isDemo else { return }
+        // F2: join, don't duplicate — a second Share while one is in
+        // flight waits on the same flight instead of sheeting twice.
+        guard !pendingShare.contains(row.id) else { return }
         pendingShare.insert(row.id)
         save(row) { [weak self] done in
             guard let self, pendingShare.remove(done.id) != nil else { return }
@@ -780,11 +847,19 @@ public final class UnifiedFilesStore: ObservableObject {
         Task {
             // D3: hold the process-wide gauge lease for the whole batch
             // (uploads serialize; the global gauge stays unambiguous).
-            await UploadGate.shared.acquire()
+            // F1: a cancelled wait owns no lease — unwind, release nothing.
+            let lease: UploadGate.Lease
+            do {
+                lease = try await UploadGate.shared.acquire()
+            } catch {
+                uploading = false
+                uploadProgress = nil
+                return
+            }
             defer {
                 uploading = false
                 uploadProgress = nil
-                UploadGate.shared.release()
+                UploadGate.shared.release(lease)
             }
             for path in ok {
                 do {

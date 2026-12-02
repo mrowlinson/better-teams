@@ -25,8 +25,11 @@ public enum SettingsSearch {
         SettingsSearchItem("search", "Search Settings", keywords: "search settings find preferences"),
         SettingsSearchItem("general", "General", keywords: "general default section menu bar dock badge banners login launch at login"),
         SettingsSearchItem("appearance", "Appearance", keywords: "appearance text size glass theme light dark"),
-        SettingsSearchItem("accounts", "Accounts", keywords: "accounts sign in sign out add account presence status"),
-        SettingsSearchItem("notifications", "Notifications", keywords: "notifications mentions replies quiet hours sounds banners mute"),
+        // Presence/status editing lives in Notifications, not Accounts
+        // (message.md §10). ("text size" stays on Appearance: a guard pins
+        // that mapping; the control lives in Chats — see REPORT.)
+        SettingsSearchItem("accounts", "Accounts", keywords: "accounts sign in sign out add account"),
+        SettingsSearchItem("notifications", "Notifications", keywords: "notifications mentions replies quiet hours sounds banners mute presence status"),
         SettingsSearchItem("chats", "Chats", keywords: "chats return sends folders composer drafts scheduled send later"),
         SettingsSearchItem("calls", "Calls", keywords: "calls devices microphone speaker camera push to talk test call show calls"),
         SettingsSearchItem("apps", "Apps", keywords: "apps tabs pinned web"),

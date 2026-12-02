@@ -212,6 +212,37 @@ public enum CommandCatalog {
 
     public static func command(_ id: CommandID) -> Command? { byID[id] }
 
+    /// Catalog self-check (message.md §10): duplicate command IDs (which
+    /// `byID`'s uniquing would otherwise silently mask), duplicate key
+    /// equivalents, and unintended menu placement ties. Empty = clean.
+    /// Pinned by test — a finding here means the catalog, not the check.
+    public static func validate() -> [String] {
+        var issues: [String] = []
+        var ids = Set<String>()
+        for c in all where !ids.insert(c.id.rawValue).inserted {
+            issues.append("duplicate command id: \(c.id.rawValue)")
+        }
+        var keys: [String: String] = [:]
+        for c in all where !c.shortcut.isEmpty {
+            if let prev = keys[c.shortcut] {
+                issues.append("duplicate key \(c.shortcut): \(prev) vs \(c.id.rawValue)")
+            } else {
+                keys[c.shortcut] = c.id.rawValue
+            }
+        }
+        var slots: [String: String] = [:]
+        for c in all {
+            guard let m = c.menu else { continue }
+            let slot = "\(m.menu)|\(m.group)|\(m.order)|\(m.submenu ?? "")"
+            if let prev = slots[slot] {
+                issues.append("placement tie \(slot): \(prev) vs \(c.id.rawValue)")
+            } else {
+                slots[slot] = c.id.rawValue
+            }
+        }
+        return issues
+    }
+
     /// Commands with a toolbar placement, catalog order.
     public static var toolbarCommands: [Command] { all.filter { $0.toolbar != nil } }
 

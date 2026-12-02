@@ -19,7 +19,8 @@ struct AppsPane: View {
     @State private var unloadIdle: Bool
     @State private var pauseInBackground: Bool
     @State private var downloads: URL
-    /// Bumped after Unload so the resident list re-reads the host.
+    /// Refresh token: bumped by the host's residency publisher (evict,
+    /// attach, unload) so the resident list re-reads on every change.
     @State private var residentsTick = 0
 
     struct KeepOption { let n: Int; let title: String }
@@ -88,7 +89,6 @@ struct AppsPane: View {
                             } else {
                                 Button("Unload") {
                                     host.unload(p.key)
-                                    residentsTick += 1
                                 }
                                 .accessibilityLabel("Unload \(p.title)")
                             }
@@ -96,6 +96,10 @@ struct AppsPane: View {
                     }
                 }
             }
+            // Observable residency (message.md §10): host eviction or
+            // attachment re-reads the list, not just the Unload button
+            // (which funnels through the same publisher via evict).
+            .onReceive(host.residencyChanges) { _ in residentsTick += 1 }
             Section {
                 LabeledContent("Save downloads to") {
                     HStack {
