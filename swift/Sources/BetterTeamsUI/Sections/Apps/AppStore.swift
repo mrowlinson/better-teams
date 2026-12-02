@@ -11,6 +11,38 @@ import OstMacCore
 /// Store selections inside the Apps section: `[<appID>, "store"]` is an
 /// app's detail page, `["cat:<name>", "store"]` a category (routes
 /// `apps/detail?id=<appID>`, `apps/store?category=<name>`).
+/// Missing team-manifest tracking per (team, app): answered stays
+/// answered (no refetch), unanswered stays requested (a failure or a
+/// later tab ID retries). IDs normalized lowercase. Pure for tests.
+struct TeamAppsTracker {
+    /// team(lower) -> answered app(lower).
+    private(set) var answered: [String: Set<String>] = [:]
+
+    /// Tab app IDs the catalog doesn't know and this tracker hasn't
+    /// answered: the IDs to request now (deduped, original case).
+    mutating func missing(teamID: String, tabAppIDs: [String], known: Set<String>) -> [String] {
+        let team = teamID.lowercased()
+        var out: [String] = []
+        var seen = Set<String>()
+        for raw in tabAppIDs {
+            let id = raw.lowercased()
+            guard !id.isEmpty, !known.contains(id), seen.insert(id).inserted else { continue }
+            if answered[team]?.contains(id) != true { out.append(raw) }
+        }
+        return out
+    }
+
+    /// A request answered (found or not): never asked again.
+    mutating func noteAnswered(teamID: String, ids: [String]) {
+        let team = teamID.lowercased()
+        for raw in ids {
+            let id = raw.lowercased()
+            guard !id.isEmpty else { continue }
+            answered[team, default: []].insert(id)
+        }
+    }
+}
+
 enum AppStoreRoute {
     static let group = "store"
     static let categoryPrefix = "cat:"
@@ -45,16 +77,29 @@ final class AppStoreModel {
     private(set) var searchResults: [TeamsAppManifest]?
     private(set) var searching = false
     private(set) var installing: Set<String> = []
-    private(set) var installError: String?
+    /// Install failures, scoped per app (lowercased id): one app's
+    /// failure never paints another app's detail.
+    private(set) var installErrors: [String: String] = [:]
+    /// Install fetch (injectable for tests; live = TeamsAppService).
+    @ObservationIgnored var installService: @Sendable (String?, String) async -> Result<Void, any Error> =
+        { profile, appID in await TeamsAppService.install(profile: profile, appID: appID) }
     @ObservationIgnored let demo: Bool
     @ObservationIgnored private let accountKey: String
     @ObservationIgnored private var searchTask: Task<Void, Never>?
     @ObservationIgnored private let searchDelay = Debounce(milliseconds: 300)
-    /// Installed catalog manifests (set by the library).
-    @ObservationIgnored private var catalog: [TeamsAppManifest] = []
+    /// Installed catalog manifests (set by the library). Observed (not
+    /// ignored): manifest metadata edits publish even when the id set
+    /// is unchanged, so tiles and details re-read the new manifests.
+    private var catalog: [TeamsAppManifest] = []
     /// Demo installs land here (in memory only).
     @ObservationIgnored var onDemoInstall: ((TeamsAppManifest) -> Void)?
     @ObservationIgnored var onInstalled: (() -> Void)?
+    /// The listing's real source when `serverStore` is false (the
+    /// library's catalog fetch): `refresh()` routes there.
+    @ObservationIgnored var onRefreshCatalog: (() -> Void)?
+    /// The search field text (same owner as the results: reopening home
+    /// shows the text its results belong to).
+    var query = ""
 
     init(accountKey: String) {
         self.accountKey = accountKey
@@ -68,14 +113,20 @@ final class AppStoreModel {
         }
     }
 
-    /// Installed catalog changed (library): ids + manifests.
+    /// Installed catalog changed (library): ids + manifests. Reconciles
+    /// pending installs: an install re-enables only after the refreshed
+    /// catalog confirms it.
     func setInstalled(_ manifests: [TeamsAppManifest]) {
         catalog = manifests
         let ids = Set(manifests.map { $0.id.lowercased() })
         if ids != installed { installed = ids }
+        installing = installing.filter { !ids.contains($0.lowercased()) }
     }
 
     func isInstalled(_ id: String) -> Bool { installed.contains(id.lowercased()) }
+
+    /// This app's install failure, if any (nil for other apps).
+    func installError(for id: String) -> String? { installErrors[id.lowercased()] }
 
     /// Store listing, else the installed definition (richer), by id.
     func manifest(_ id: String) -> TeamsAppManifest? {
@@ -94,21 +145,31 @@ final class AppStoreModel {
     /// Apps installed in a team but not for the user (APPHOST-B3): their
     /// channel tabs need the manifest to be matched.
     private(set) var teamApps: [TeamsAppManifest] = []
-    @ObservationIgnored private var teamAppsAsked: Set<String> = []
+    /// Missing-manifest tracking per team (a failure stays retryable, an
+    /// answer stays answered, later tab IDs are requested).
+    private(set) var teamAppsTracker = TeamAppsTracker()
+    /// Team-manifest fetch (injectable for tests; live = TeamsAppService).
+    @ObservationIgnored var teamAppsService:
+        @Sendable (String?, String?, [String]) async -> Result<[TeamsAppManifest], any Error> =
+        { profile, teamID, ids in
+            await TeamsAppService.teamApps(profile: profile, teamID: teamID, ids: ids)
+        }
 
-    /// Loads (once per team) the manifests of the team's installed apps
-    /// and of `tabAppIDs` the catalog doesn't know. Read-only; idempotent.
+    /// Loads (once per team, per missing app) the manifests of the team's
+    /// installed apps and of `tabAppIDs` the catalog doesn't know.
+    /// Read-only; idempotent; a failed team stays retryable.
     func ensureTeamApps(teamID: String, tabAppIDs: [String]) {
         guard !demo else { return }
         let known = Set(allManifests.map { $0.id.lowercased() })
-        let missing = tabAppIDs.filter { !known.contains($0.lowercased()) }
-        let key = teamID.lowercased()
-        guard !teamAppsAsked.contains(key), !missing.isEmpty else { return }
-        teamAppsAsked.insert(key)
+        let missing = teamAppsTracker.missing(teamID: teamID, tabAppIDs: tabAppIDs, known: known)
+        guard !missing.isEmpty else { return }
         let profile = accountKey
+        let service = teamAppsService
         Task { @MainActor [weak self] in
-            let result = await TeamsAppService.teamApps(profile: profile, teamID: teamID, ids: missing)
+            let result = await service(profile, teamID, missing)
             guard let self, case .success(let found) = result else { return }
+            self.teamAppsTracker.noteAnswered(teamID: teamID,
+                                              ids: missing + found.map(\.id))
             let have = Set(self.allManifests.map { $0.id.lowercased() })
             let add = found.filter { !have.contains($0.id.lowercased()) }
             if !add.isEmpty { self.teamApps += add }
@@ -149,8 +210,27 @@ final class AppStoreModel {
     /// organization's catalog locally and search filters it locally.
     static let serverStore = false
 
+    /// What the home page shows: true lifecycle, not `error == nil`.
+    /// Loading only while a load is in flight with no rows; an ended
+    /// load with no rows is an error (retry the source that failed) or
+    /// an honest empty state — never a spinner.
+    enum StorePhase { case loading, error, empty, content }
+
+    static func phase(loading: Bool, error: String?, hasRows: Bool) -> StorePhase {
+        if hasRows { return .content }
+        if loading { return .loading }
+        if error != nil { return .error }
+        return .empty
+    }
+
+    /// Retry the source that supplied the data: the store endpoint when
+    /// it serves the listing, else the library's catalog fetch.
     func refresh() {
-        guard !demo, !loading, Self.serverStore else { return }
+        guard !demo, !loading else { return }
+        guard Self.serverStore else {
+            onRefreshCatalog?()
+            return
+        }
         loading = true
         let profile = accountKey
         Task { @MainActor [weak self] in
@@ -176,6 +256,10 @@ final class AppStoreModel {
         searchTask?.cancel()
         searchDelay.cancel()
         let q = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        // The text belongs with its results: a cleared search clears
+        // the text too (reopening home never shows a blank field with
+        // old results).
+        query = q.isEmpty ? "" : raw
         guard !q.isEmpty else {
             searchResults = nil
             searching = false
@@ -213,20 +297,25 @@ final class AppStoreModel {
 
     func install(_ m: TeamsAppManifest) {
         guard !installing.contains(m.id) else { return }
-        installError = nil
+        installErrors.removeValue(forKey: m.id.lowercased())
         if demo {
             onDemoInstall?(m)
             return
         }
         installing.insert(m.id)
         let profile = accountKey
+        let service = installService
         Task { @MainActor [weak self] in
-            let result = await TeamsAppService.install(profile: profile, appID: m.id)
+            let result = await service(profile, m.id)
             guard let self else { return }
-            self.installing.remove(m.id)
             switch result {
+            // The id stays in `installing` until the refreshed catalog
+            // confirms it (setInstalled reconciles): no double install
+            // while the confirmation is in flight.
             case .success: self.onInstalled?()
-            case .failure(let e): self.installError = Self.message(e)
+            case .failure(let e):
+                self.installing.remove(m.id)
+                self.installErrors[m.id.lowercased()] = Self.message(e)
             }
         }
     }

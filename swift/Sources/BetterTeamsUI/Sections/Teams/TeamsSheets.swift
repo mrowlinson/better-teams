@@ -548,6 +548,80 @@ struct EditTeamSheet: View {
     }
 }
 
+/// Team photo pick validation (EditTeamForm, message.md §10.7):
+/// type and size are checked BEFORE the content read, the read itself
+/// is byte-bounded, and every failure maps to a shown message. Only
+/// the documented JPEG/PNG ABI is accepted.
+enum TeamPhotoPick {
+    /// Graph photo cap (4 MB).
+    static let maxPhotoBytes = 4 * 1024 * 1024
+
+    enum Failure: Error, Equatable {
+        case tooLarge(Int)
+        case unsupportedType(String)
+        case unreadable
+        case notAnImage
+    }
+
+    /// UTI precheck (no I/O): only JPEG/PNG conformers pass.
+    static func checkType(_ type: UTType?) -> Failure? {
+        guard let type else { return .unsupportedType("unknown") }
+        if type.conforms(to: .jpeg) || type.conforms(to: .png) { return nil }
+        return .unsupportedType(type.preferredFilenameExtension ?? type.identifier)
+    }
+
+    /// Byte-size precheck from resource values (no content read).
+    /// Unknown sizes pass here; the bounded read enforces the cap.
+    static func checkSize(_ count: Int?) -> Failure? {
+        guard let count else { return nil }
+        return count <= maxPhotoBytes ? nil : .tooLarge(count)
+    }
+
+    /// Full validation of already-read bytes (the caller bounds the
+    /// read to `maxPhotoBytes`; this rechecks the count for races).
+    static func validate(data: Data, type: UTType?) -> Result<Data, Failure> {
+        if let bad = checkType(type) { return .failure(bad) }
+        guard !data.isEmpty else { return .failure(.unreadable) }
+        guard data.count <= maxPhotoBytes else { return .failure(.tooLarge(data.count)) }
+        guard NSImage(data: data) != nil else { return .failure(.notAnImage) }
+        return .success(data)
+    }
+
+    /// Byte-bounded read: never buffers more than `limit + 1` bytes,
+    /// so an unknown or lying size cannot blow up the read.
+    static func readBounded(from url: URL, limit: Int) throws -> Data {
+        guard let stream = InputStream(url: url) else { throw Failure.unreadable }
+        stream.open()
+        defer { stream.close() }
+        var out = Data()
+        out.reserveCapacity(min(limit + 1, 1_048_576))
+        var buf = [UInt8](repeating: 0, count: 64 * 1024)
+        var total = 0
+        while stream.hasBytesAvailable {
+            let n = stream.read(&buf, maxLength: buf.count)
+            if n < 0 { throw Failure.unreadable }
+            if n == 0 { break }
+            total += n
+            if total > limit { throw Failure.tooLarge(total) }
+            out.append(buf, count: n)
+        }
+        return out
+    }
+
+    static func message(for failure: Failure) -> String {
+        switch failure {
+        case .tooLarge:
+            return "That picture is over 4 MB. Choose a smaller JPEG or PNG."
+        case .unsupportedType:
+            return "Team pictures must be JPEG or PNG."
+        case .unreadable:
+            return "Couldn't read that picture. Try choosing it again."
+        case .notAnImage:
+            return "That file isn't a readable picture. Choose a JPEG or PNG."
+        }
+    }
+}
+
 private struct EditTeamForm: View {
     @ObservedObject var teams: TeamsViewModel
     let team: TeamItem
@@ -558,6 +632,8 @@ private struct EditTeamForm: View {
     @State private var pickingPhoto = false
     @State private var saving = false
     @State private var submitted = false
+    @State private var photoError: String?
+    @State private var readingPhoto = false
     @Environment(\.windowModel) private var model
 
     init(teams: TeamsViewModel, team: TeamItem) {
@@ -567,8 +643,9 @@ private struct EditTeamForm: View {
         _about = State(initialValue: team.description ?? "")
     }
 
-    /// Graph photo cap (4 MB); the picker rejects bigger files up front.
-    private static let maxPhotoBytes = 4 * 1024 * 1024
+    /// Graph photo cap (4 MB). The picker filters to JPEG/PNG; type and
+    /// size are validated before the content read (never after it).
+    private static let maxPhotoBytes = TeamPhotoPick.maxPhotoBytes
 
     private var changed: Bool {
         (trimmed(name) != team.name && !trimmed(name).isEmpty)
@@ -582,7 +659,7 @@ private struct EditTeamForm: View {
         TeamsSheetFrame(title: "Edit Team", action: "Save",
                         enabled: canAdmin && changed && !trimmed(name).isEmpty && model?.connection != .offline,
                         busy: saving ? "Saving…" : nil,
-                        error: submitted ? teams.actionError : nil, perform: save) {
+                        error: photoError ?? (submitted ? teams.actionError : nil), perform: save) {
             Form {
                 TextField("Name", text: $name, prompt: prompt("Team name"))
                 TextField("Description", text: $about, prompt: prompt("Optional"), axis: .vertical)
@@ -601,7 +678,11 @@ private struct EditTeamForm: View {
                                     .font(.caption).foregroundStyle(.secondary)
                             }
                             Spacer(minLength: 0)
-                            Button("Choose…") { pickingPhoto = true }
+                            if readingPhoto {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Button("Choose…") { pickingPhoto = true }
+                            }
                         }
                         .accessibilityElement(children: .combine)
                     } else {
@@ -612,21 +693,53 @@ private struct EditTeamForm: View {
             }
             .formStyle(.columns)
         }
-        .fileImporter(isPresented: $pickingPhoto, allowedContentTypes: [.image]) { result in
+        .fileImporter(isPresented: $pickingPhoto, allowedContentTypes: [.jpeg, .png]) { result in
             switch result {
             case .success(let url):
-                _ = url.startAccessingSecurityScopedResource()
-                defer { url.stopAccessingSecurityScopedResource() }
-                guard let data = try? Data(contentsOf: url),
-                      !data.isEmpty, data.count <= Self.maxPhotoBytes,
-                      NSImage(data: data) != nil else {
-                    teams.clearActionError()
-                    return
+                readPhoto(url)
+            case .failure(let error):
+                photoData = nil
+                photoName = nil
+                photoError = error.localizedDescription
+            }
+        }
+    }
+
+    /// Bounded photo intake: type and size are checked before the
+    /// content read, the read + image decode run off the main actor,
+    /// and the security scope covers only the background read. An
+    /// invalid pick shows the failure and clears any previously
+    /// queued photo (never silently keeping it).
+    private func readPhoto(_ url: URL) {
+        photoError = nil
+        readingPhoto = true
+        let scoped = url.startAccessingSecurityScopedResource()
+        Task {
+            let verdict = await Task.detached(priority: .userInitiated) { () -> Result<(Data, String), TeamPhotoPick.Failure> in
+                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                do {
+                    let values = try url.resourceValues(forKeys: [.fileSizeKey, .contentTypeKey])
+                    if let bad = TeamPhotoPick.checkSize(values.fileSize) { return .failure(bad) }
+                    let data = try TeamPhotoPick.readBounded(from: url, limit: TeamPhotoPick.maxPhotoBytes)
+                    switch TeamPhotoPick.validate(data: data, type: values.contentType) {
+                    case .success(let valid): return .success((valid, url.lastPathComponent))
+                    case .failure(let failure): return .failure(failure)
+                    }
+                } catch let failure as TeamPhotoPick.Failure {
+                    return .failure(failure)
+                } catch {
+                    return .failure(.unreadable)
                 }
+            }.value
+            readingPhoto = false
+            switch verdict {
+            case .success(let (data, filename)):
                 photoData = data
-                photoName = url.lastPathComponent
-            case .failure:
-                break
+                photoName = filename
+            case .failure(let failure):
+                photoData = nil
+                photoName = nil
+                photoError = TeamPhotoPick.message(for: failure)
             }
         }
     }
@@ -639,6 +752,7 @@ private struct EditTeamForm: View {
         let photo = photoData
         let id = team.teamId
         submitted = true
+        photoError = nil
         saving = true
         let gen = model?.sheetGeneration
         Task { @MainActor in
@@ -648,7 +762,7 @@ private struct EditTeamForm: View {
             }
             if let photo, ok {
                 ok = await teams.setTeamPhoto(teamID: id, base64: photo.base64EncodedString()) && ok
-                if ok { photoData = nil }
+                if ok { photoData = nil; photoName = nil }
             }
             saving = false
             if ok { model?.dismissSheet(generation: gen) }

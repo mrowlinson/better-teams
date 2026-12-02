@@ -38,9 +38,20 @@ final class NotificationRouter {
         guard let app = m.app else { return }
         observe(.omNotifOpenChat) { [weak self] info in
             guard let id = info["chatID"] as? String else { return }
-            // A banner of another account: the core switches first.
-            if let acct = info["accountID"] as? String, acct != app.accounts.activeID { return }
-            self?.open(Route(path: ["chat", id]))
+            // msg-s2b F4: the single broadcast action site — verify,
+            // switch and resolve in the coordinator, then drive THIS
+            // window's Navigator to the exact chat. Foreign clicks are
+            // never dropped on the assumption the core switches first
+            // (its switch is async); the coordinator reports the real
+            // outcome and only then does the section switch.
+            Task { [weak self] in
+                guard let self, let wc = self.shell, let app = wc.model.app else { return }
+                guard await app.openFromNotification(
+                    chatID: id, accountID: info["accountID"] as? String)
+                else { return }
+                self.bringForward(wc)
+                self.open(Route(path: ["chat", id]))
+            }
         }
         observe(.omNotifMarkRead) { info in
             guard let id = info["chatID"] as? String else { return }
@@ -54,7 +65,7 @@ final class NotificationRouter {
                 {
                     Notifier.shared.postSystem(
                         title: "OstMac: mark as read failed",
-                        body: "Couldn't switch to the message's account.")
+                        body: "Couldn't mark that message read.")
                 }
             }
         }

@@ -54,7 +54,10 @@ struct MeetingRecapView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .task { recap.load() }
+        // Identity-driven load (R4): a new recap (thread, chat, file
+        // revision) loads itself; tab/query reset stays a reset-only
+        // reaction below, never the load trigger.
+        .task(id: identity) { recap.load() }
         .onChange(of: identity) { _, _ in
             tab = MeetingRecapTab.evidenceInitial ?? .transcript
             query = ""
@@ -104,7 +107,7 @@ struct MeetingRecapView: View {
     private func playerView(_ item: RecordingItem) -> some View {
         Group {
             if recordings.selectedID == item.id, let p = recordings.player {
-                RecapPlayerView(player: p)
+                RecapPlayerView(player: p, recordings: recordings)
             } else if recordings.selectedID == item.id, case .failed(let message) = recordings.playback {
                 EmptyPane(RecapDetailState.playerErrorTitle, systemImage: "exclamationmark.triangle",
                           message: message) {

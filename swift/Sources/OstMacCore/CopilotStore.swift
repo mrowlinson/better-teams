@@ -192,10 +192,18 @@ public final class CopilotStore: ObservableObject {
 
     // MARK: - chat
 
+    /// One input/streaming gate for every send path (field, button,
+    /// suggestion chips, commands): non-blank text while the input is
+    /// live and no turn is already in flight.
+    public func canSend(_ prompt: String) -> Bool {
+        !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && inputEnabled && pollTask == nil
+    }
+
     /// Send one prompt (no-op when disabled or blank).
     public func send(_ prompt: String) {
         let text = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, inputEnabled, pollTask == nil else { return }
+        guard canSend(prompt) else { return }
         demoPinned = false
         turnGeneration += 1
         let gen = turnGeneration

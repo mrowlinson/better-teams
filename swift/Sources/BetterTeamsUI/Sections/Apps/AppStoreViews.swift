@@ -19,14 +19,27 @@ struct AppStoreHome: View {
 
     var body: some View {
         if let m = model {
-            if store.apps.isEmpty, store.allManifests.isEmpty {
-                if store.loading || (!store.demo && store.error == nil) {
-                    LoadingPane("Loading Apps\u{2026}")
-                } else {
-                    ErrorPane(title: m.connection == .offline ? "You're Offline" : "Couldn't Load Apps",
-                              message: store.error ?? "The app store is unavailable.") { store.refresh() }
+            // True lifecycle from both sources (the store endpoint and
+            // the library catalog that actually supplies the listing):
+            // loading only in flight with no rows, error with retry of
+            // the failed source, honest empty otherwise.
+            let loading = store.loading || library.catalogLoading
+            let error = store.error ?? library.catalogError
+            let hasRows = !store.apps.isEmpty || !store.allManifests.isEmpty
+            switch AppStoreModel.phase(loading: loading, error: error, hasRows: hasRows) {
+            case .loading:
+                LoadingPane("Loading Apps\u{2026}")
+            case .error:
+                ErrorPane(title: m.connection == .offline ? "You're Offline" : "Couldn't Load Apps",
+                          message: error ?? "The app store is unavailable.") { store.refresh() }
+            case .empty:
+                EmptyPane("No Apps", systemImage: "square.grid.2x2",
+                          message: m.connection == .offline
+                              ? "Your apps appear when you're back online."
+                              : "The app store has no apps to show.") {
+                    Button("Try Again") { store.refresh() }
                 }
-            } else {
+            case .content:
                 content(m)
             }
         }
@@ -48,6 +61,9 @@ struct AppStoreHome: View {
             .padding(.vertical, 20)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
+        // Search text lives in the store with its results: reopening
+        // home shows the text those results belong to.
+        .task { query = store.query }
         .onChange(of: query) { _, q in store.search(q) }
     }
 
@@ -60,7 +76,7 @@ struct AppStoreHome: View {
                     .foregroundStyle(.secondary)
             }
             Spacer(minLength: 12)
-            if store.searching || (store.loading && !store.apps.isEmpty) {
+            if store.searching || ((store.loading || library.catalogLoading) && !store.apps.isEmpty) {
                 ProgressView().controlSize(.small)
                     .accessibilityLabel(store.searching ? "Searching" : "Refreshing")
             }
@@ -192,10 +208,19 @@ struct AppStoreDetail: View {
                 }
                 .buttonStyle(.link)
                 header(app, m)
-                if let e = store.installError {
+                if let e = store.installError(for: app.id) {
                     Label(e, systemImage: "exclamationmark.triangle.fill")
                         .foregroundStyle(Palette.failed)
                         .font(.callout)
+                } else if store.installing.contains(app.id), let c = library.catalogError {
+                    // The install is confirmed only by the refreshed
+                    // catalog; its failure surfaces here with a retry
+                    // instead of a stuck spinner.
+                    Label(c, systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(Palette.failed)
+                        .font(.callout)
+                    Button("Try Again") { store.refresh() }
+                        .buttonStyle(.link)
                 }
                 section("About") {
                     Text(app.fullDescription ?? app.shortDescription ?? "No description.")
@@ -226,15 +251,17 @@ struct AppStoreDetail: View {
                 }
                 if let hosted = library.hostedApp(forCatalogApp: app.id) {
                     section("Hosting") {
-                        Picker("Host Mode", selection: $hostMode) {
+                        // Pref-load and pref-change split: the stored
+                        // preference loads through the getter, the user's
+                        // pick through the setter — an appearing detail
+                        // never re-runs the change handler.
+                        Picker("Host Mode", selection: Binding(get: { hostMode }, set: {
+                            setHostMode($0, app: app, m: m)
+                        })) {
                             ForEach(TeamsJSHostMode.allCases) { Text($0.title).tag($0) }
                         }
                         .pickerStyle(.segmented)
                         .fixedSize()
-                        .onChange(of: hostMode) { _, mode in
-                            TeamsJSTransportChoice.setMode(mode, app: app.id, demo: store.demo)
-                            m.frameHost.hostModeChanged(appID: app.id)
-                        }
                         hostStatus(app, hosted, m)
                     }
                 }
@@ -245,6 +272,14 @@ struct AppStoreDetail: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .task(id: app.id) { hostMode = TeamsJSTransportChoice.mode(app.id, demo: store.demo) }
+    }
+
+    /// The user's pick (never the pref load): store it and rehost.
+    private func setHostMode(_ mode: TeamsJSHostMode, app: TeamsAppManifest, m: WindowModel) {
+        guard mode != hostMode else { return }
+        hostMode = mode
+        TeamsJSTransportChoice.setMode(mode, app: app.id, demo: store.demo)
+        m.frameHost.hostModeChanged(appID: app.id)
     }
 
     /// Where the app runs now, and Try Again after a remembered failure.

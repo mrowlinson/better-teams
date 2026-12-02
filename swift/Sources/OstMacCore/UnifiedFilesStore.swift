@@ -738,6 +738,10 @@ public final class UnifiedFilesStore: ObservableObject {
     /// a target. Demo mode fabricates each row locally.
     public func upload(paths: [String]) {
         guard !paths.isEmpty, let target = uploadTarget else { return }
+        // D1: bind the destination + owner at enqueue time. Completions
+        // below only paint when the store still belongs to them, so an
+        // account switch mid-upload cannot move rows onto the new profile.
+        let account = accountID
         var ok: [String] = []
         var gated: [(path: String, size: UInt64)] = []
         for path in paths {
@@ -787,6 +791,9 @@ public final class UnifiedFilesStore: ObservableObject {
                     let resp = try await Task.blocking {
                         try fetcher(target.id, path)
                     }.value
+                    // The owner moved on (account switch): drop this
+                    // completion rather than painting the new profile.
+                    guard account == self.accountID else { continue }
                     rows = Self.upsert(
                         UnifiedFileRow(
                             file: resp.file, source: target.kind,
@@ -794,6 +801,7 @@ public final class UnifiedFilesStore: ObservableObject {
                         into: rows)
                     state = .loaded
                 } catch {
+                    guard account == self.accountID else { continue }
                     state = .error(Self.message(for: error))
                 }
             }

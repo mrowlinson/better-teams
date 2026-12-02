@@ -31,8 +31,15 @@ public final class ScreenShareModel: NSObject, ObservableObject {
     /// V4: share-run identity — bumped on every adopt and every stop so
     /// late bring-ups, queued frames and stale stream errors for a
     /// superseded run are dropped, never installed.
-    private var runID: UInt64 = 0
+    /// P2-B10: internal read so tests can assert run scoping.
+    private(set) var runID: UInt64 = 0
     private let runGate = ShareRunGate()
+    /// P2-B10: the call session that owns the current run (set at
+    /// `start`, cleared when the run ends). Teardown stops only its own
+    /// run — never another call's share.
+    private weak var owner: AnyObject?
+    /// P2-B10: internal read for ownership tests.
+    var currentOwner: AnyObject? { owner }
     private let queue = DispatchQueue(label: "dev.ostmac.screenshare")
     /// Queue-confined live-send state (mirrors CameraCapture's boxes).
     private nonisolated let liveBox = ShareEncoderBox()
@@ -76,10 +83,15 @@ public final class ScreenShareModel: NSObject, ObservableObject {
     /// Share: refresh permission, then present the system source picker.
     /// Denial stays in-state with the Settings hint (never a bare error);
     /// the picker owns the first-run authorization prompt.
-    public func start() {
+    /// P2-B10: `owner` binds the run to the starting call session; only
+    /// that owner (or an explicit user Stop) may end it. Ownership is
+    /// claimed only when the pick actually begins — a refused start
+    /// steals nothing.
+    public func start(owner: AnyObject? = nil) {
         refreshPermission()
         guard permission != .denied else { return }
         guard session.beginPick() else { return }
+        self.owner = owner
         let picker = SCContentSharingPicker.shared
         var config = SCContentSharingPickerConfiguration()
         config.allowedPickerModes = [.singleDisplay, .singleWindow, .singleApplication]
@@ -91,6 +103,9 @@ public final class ScreenShareModel: NSObject, ObservableObject {
     }
 
     /// Stop sharing (live, mid-bring-up, or mid-pick — honored now).
+    /// P2-B10: the run ends here; stale completions landing later tear
+    /// down only their own stream and never touch a newer run's sink,
+    /// send permit, or session.
     public func stop() {
         // V4: revoke the send permit FIRST, synchronously — before the
         // async stopCapture lands — so no queued frame or noteFrame may
@@ -100,6 +115,7 @@ public final class ScreenShareModel: NSObject, ObservableObject {
         // bring-ups and queued frames for it are dropped.
         runID &+= 1
         runGate.set(runID)
+        owner = nil
         preview = nil
         // V4: flush the short final batch instead of dropping its counts.
         if let batch = sink?.takePending(), batch.captured > 0 {
@@ -114,7 +130,12 @@ public final class ScreenShareModel: NSObject, ObservableObject {
                 SCContentSharingPicker.shared.isActive = false
                 session.didCancelPick()
             }
-            sink = nil
+            // P2-B10: never clear a live run's sink here — a refused
+            // beginStop while another run is picking/starting leaves it
+            // alone.
+            if session.phase != .picking, session.phase != .starting {
+                sink = nil
+            }
             return
         }
         guard let mine = stream else {
@@ -123,17 +144,29 @@ public final class ScreenShareModel: NSObject, ObservableObject {
             _ = session.didStop()
             return
         }
+        // P2-B10: a stale completion tears down ONLY its own stream; the
+        // sink and send permit belong to the run captured here.
+        let stoppedSink = sink
+        let stoppedRun = runID
         Task { [mine] in
             try? await mine.stopCapture()
-            await MainActor.run { [weak self, mine] in
+            await MainActor.run { [weak self, mine, stoppedRun] in
                 guard let self else { return }
-                self.setLiveSend(false)
+                if stoppedRun == self.runID { self.setLiveSend(false) }
                 // V4: tear down only the owned stream.
                 if self.stream === mine { self.stream = nil }
-                self.sink = nil
+                if let stoppedSink, self.sink === stoppedSink { self.sink = nil }
                 _ = self.session.didStop()
             }
         }
+    }
+
+    /// P2-B10: teardown stops only the run this owner started — a pending
+    /// picker, bring-up, or live run. Another call's run is left alone.
+    /// Ownerless runs (manual start) are treated as our own.
+    public func stopIfOwned(by candidate: AnyObject) {
+        if let owner, owner !== candidate { return }
+        stop()
     }
 
     // MARK: Picker results (main-actor; observer methods hop here)
@@ -152,15 +185,39 @@ public final class ScreenShareModel: NSObject, ObservableObject {
         Task { await bringUp(filter: filter, sink: sink, run: run) }
     }
 
+    /// P2-B10 test seam: installs a run exactly like `adoptPicked` but
+    /// without SCK (no picker/stream/bring-up), so the run-scoped
+    /// failure/completion guards are unit-testable headless. SCK
+    /// bring-up cannot run in tests; the run identity it would bind is
+    /// bound here instead. Returns the run and its sink.
+    internal func adoptRunForTest(
+        owner newOwner: AnyObject? = nil,
+        source: ScreenShareSource = ScreenShareSource(
+            id: "display-1x1", kind: .display, name: "1x1")
+    ) -> (run: UInt64, sink: ShareFrameSink)? {
+        if session.phase == .idle { _ = session.beginPick() }
+        guard session.didPick(source) else { return nil }
+        if let newOwner { owner = newOwner }
+        runID &+= 1
+        runGate.set(runID)
+        let run = runID
+        let sink = ShareFrameSink(
+            owner: self, box: liveBox, flag: liveFlag, run: run, gate: runGate)
+        self.sink = sink
+        return (run, sink)
+    }
+
     private func notePickCancelled() {
         SCContentSharingPicker.shared.remove(self)
         SCContentSharingPicker.shared.isActive = false
         session.didCancelPick()
+        owner = nil
     }
 
     private func notePickerFailed(_ error: Error) {
         SCContentSharingPicker.shared.remove(self)
         SCContentSharingPicker.shared.isActive = false
+        owner = nil
         if !ScreenShareAccess.granted() {
             permission = .denied
             session.didFail("permission denied")
@@ -186,7 +243,7 @@ public final class ScreenShareModel: NSObject, ObservableObject {
             try stream.addStreamOutput(sink, type: .screen, sampleHandlerQueue: queue)
             try await stream.startCapture()
         } catch {
-            noteStartFailed(error)
+            noteStartFailed(error, run: run, sink: sink)
             return
         }
         // V4: verify stream/run identity at completion — a late bring-up
@@ -196,16 +253,27 @@ public final class ScreenShareModel: NSObject, ObservableObject {
             _ = session.didStart()
         } else {
             // Stopped mid-bring-up: tear the just-started stream down.
+            // P2-B10: an obsolete success must not disable the NEW run —
+            // state touches apply only while this run is still current.
             try? await stream.stopCapture()
-            setLiveSend(false)
-            if self.sink === sink { self.sink = nil }
-            _ = session.didStop()
+            if run == runID {
+                setLiveSend(false)
+                if self.sink === sink { self.sink = nil }
+                owner = nil
+                _ = session.didStop()
+            }
         }
     }
 
-    private func noteStartFailed(_ error: Error) {
+    /// P2-B10: a catch-all failure must not fire for a superseded run.
+    /// Stale bring-up failures return without touching the new run's
+    /// sink, send permit, owner, or session. Internal so the run-scoping
+    /// is unit-testable headless (SCK bring-up cannot run in tests).
+    func noteStartFailed(_ error: Error, run: UInt64, sink: ShareFrameSink) {
+        guard run == runID, session.phase == .starting else { return }
+        if self.sink === sink { self.sink = nil }
         setLiveSend(false)
-        sink = nil
+        owner = nil
         if !ScreenShareAccess.granted() {
             permission = .denied
             session.didFail("permission denied")
@@ -218,9 +286,15 @@ public final class ScreenShareModel: NSObject, ObservableObject {
     /// unless we are already stopping (expected) or idle (late callback).
     /// V4: the supplied stream identity decides — a late error from a
     /// superseded stream is ignored, never tears down the live one.
-    private func noteStreamDied(_ stream: SCStream, _ error: Error) {
+    /// P2-B10: the dead run is invalidated (run bump), so late in-flight
+    /// frames from it are dropped instead of resurrecting the preview.
+    /// Internal for the same headless-test reason as `noteStartFailed`.
+    func noteStreamDied(_ stream: SCStream, _ error: Error) {
         guard stream === self.stream else { return }
         guard session.phase == .live else { return }
+        runID &+= 1
+        runGate.set(runID)
+        owner = nil
         setLiveSend(false)
         preview = nil
         if let batch = sink?.takePending(), batch.captured > 0 {
@@ -235,7 +309,8 @@ public final class ScreenShareModel: NSObject, ObservableObject {
     /// One publish tick: the latest preview + exact coalesced counters.
     /// V4: late batches from a stopped run are dropped — they must not
     /// resurrect the preview or double-count after stop.
-    fileprivate func noteFrame(image: CGImage, captured: Int, sent: Int, run: UInt64) {
+    /// P2-B10: internal (was fileprivate) so run-scoping is testable.
+    func noteFrame(image: CGImage, captured: Int, sent: Int, run: UInt64) {
         guard run == runID else { return }
         preview = image
         framesCaptured += captured
@@ -290,7 +365,9 @@ extension ScreenShareModel: SCStreamDelegate {
 
 /// Queue-side SCK output: complete frames -> preview CGImage + optional
 /// VT-encode + send-queue push. Publish hops to main via the weak owner.
-private final class ShareFrameSink: NSObject, SCStreamOutput, @unchecked Sendable {
+/// P2-B10: internal (was private) so run-scoped failure/completion paths
+/// that name this type are unit-testable headless.
+final class ShareFrameSink: NSObject, SCStreamOutput, @unchecked Sendable {
     private weak var owner: ScreenShareModel?
     private let box: ShareEncoderBox
     private let flag: ShareLiveFlag
@@ -335,8 +412,11 @@ private final class ShareFrameSink: NSObject, SCStreamOutput, @unchecked Sendabl
             // to the hardware encoder (was: a per-frame pack copy).
             do {
                 let nals = try box.encode(pixelBuffer: pixels)
-                // Empty = rate-control drop: nothing to send.
-                if !nals.isEmpty {
+                // P2-B10: Stop Sharing is a send barrier — re-check AFTER
+                // the (slow) encode, before the push. A stop landing
+                // mid-encode revokes the run; those bytes must never be
+                // sent. The frame still counts as captured (it was).
+                if gate.get() == run, flag.get(), !nals.isEmpty {
                     _ = try RustCore.videoSendPush(nals: nals)
                     sent = true
                 }
@@ -402,7 +482,9 @@ private final class ShareFrameSink: NSObject, SCStreamOutput, @unchecked Sendabl
 /// V4: NSLock-guarded share-run identity (sample-queue use from a
 /// @MainActor class). The model bumps it on adopt and stop; the sink
 /// compares its bound run against it.
-private final class ShareRunGate: @unchecked Sendable {
+/// P2-B10: internal (was private) — named in `ShareFrameSink`'s
+/// internal initializer.
+final class ShareRunGate: @unchecked Sendable {
     private let lock = NSLock()
     private var value: UInt64 = 0
     func set(_ run: UInt64) {
@@ -414,7 +496,8 @@ private final class ShareRunGate: @unchecked Sendable {
 }
 
 /// NSLock-guarded live-send flag (sample-queue use from a @MainActor class).
-private final class ShareLiveFlag: @unchecked Sendable {
+/// P2-B10: internal (was private) — see `ShareRunGate`.
+final class ShareLiveFlag: @unchecked Sendable {
     private let lock = NSLock()
     private var value = false
     func set(_ on: Bool) {
@@ -427,7 +510,8 @@ private final class ShareLiveFlag: @unchecked Sendable {
 
 /// Queue-confined stream encoder: created lazily at first live frame,
 /// recreated when capture dims change. Encode runs off the lock.
-private final class ShareEncoderBox: @unchecked Sendable {
+/// P2-B10: internal (was private) — see `ShareRunGate`.
+final class ShareEncoderBox: @unchecked Sendable {
     private let lock = NSLock()
     private var encoder: H264StreamEncoder?
     private var dims = (0, 0)

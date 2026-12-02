@@ -44,10 +44,11 @@ final class P3cFilesTests: XCTestCase {
     /// channel opens in Teams under its team, a chat opens in Chat.
     func testSourceLinkRoutes() {
         let rows = DemoData.unifiedDemoRows().map(FileItem.remote)
-        let chan = rows.first { $0.id == "demo-u-chan1" }
+        // Row ids are composite (drive-scoped); locate by file id.
+        let chan = rows.first { $0.row?.file.id == "demo-u-chan1" }
         XCTAssertEqual(chan?.locationID, "demo-chan-general")
         XCTAssertEqual(chan?.location, "Engineering > #General")
-        XCTAssertNil(rows.first { $0.id == "demo-u-drive1" }?.locationID)
+        XCTAssertNil(rows.first { $0.row?.file.id == "demo-u-drive1" }?.locationID)
 
         let (s1, sel1) = FilesSection.sourceTarget("demo-chan-general", teams: DemoData.teams)
         XCTAssertEqual(s1, .teams)

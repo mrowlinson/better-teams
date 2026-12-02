@@ -92,15 +92,25 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     }
 
     /// Contents, in order (§9.2); rebuilt each time the menu opens.
+    /// msg-s2a: without a signed-in session the menu offers no
+    /// presence/unread/New Chat actions built on a sign-in window —
+    /// only Open and Quit.
     static func build(_ menu: NSMenu, _ wc: ShellWindowController) {
         menu.removeAllItems()
         menu.autoenablesItems = false
+        let open = NSMenuItem(title: "Open Better Teams", action: #selector(AppMenuActions.openApp(_:)), keyEquivalent: "")
+        open.target = AppMenuActions.shared
+        guard (wc.model.graph as? AppState)?.signedIn != false else {
+            menu.addItem(open)
+            menu.addItem(.separator())
+            menu.addItem(NSMenuItem(title: "Quit Better Teams", action: #selector(NSApplication.terminate(_:)),
+                                    keyEquivalent: "q"))
+            return
+        }
         menu.addItem(AppMenuActions.statusItem("Presence", wc))
         AppMenuActions.addUnreadChats(to: menu, wc.model)
         menu.addItem(.separator())
         menu.addItem(AppMenuActions.newChatItem())
-        let open = NSMenuItem(title: "Open Better Teams", action: #selector(AppMenuActions.openApp(_:)), keyEquivalent: "")
-        open.target = AppMenuActions.shared
         menu.addItem(open)
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Quit Better Teams", action: #selector(NSApplication.terminate(_:)),

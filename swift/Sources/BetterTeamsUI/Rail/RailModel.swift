@@ -82,7 +82,10 @@ public final class RailModel {
         else { return }
         // Pins saved from the retired Apps-list channel tabs: kept
         // when they open natively, else dropped (ChannelTabPins).
+        // Session-only document pins from an older build never restore:
+        // drop them too.
         pinned = ChannelTabPins.apply(list, account: accountKey, defaults: DemoUIStorage.shared)
+            .filter { !Self.isSessionOnly($0) }
         if pinned != list { save() }
     }
 
@@ -96,8 +99,16 @@ public final class RailModel {
         pinned = Array((natives + webs).prefix(max(0, n)))
     }
 
+    /// Session-only entries (in-memory documents) open transiently:
+    /// they are never pinned persistently (no relaunch can restore).
+    static func isSessionOnly(_ e: RailEntry) -> Bool {
+        guard case .web(let id) = e else { return false }
+        if let app = FrameAppDirectory.app(id) { return app.isSessionOnly }
+        return id.hasPrefix(FrameApp.sessionDocumentPrefix)
+    }
+
     public func pin(_ e: RailEntry) {
-        guard !pinned.contains(e) else { return }
+        guard !pinned.contains(e), !Self.isSessionOnly(e) else { return }
         pinned.append(e)
         if transient == e { transient = nil }
         save()

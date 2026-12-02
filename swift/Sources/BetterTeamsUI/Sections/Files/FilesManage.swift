@@ -26,6 +26,15 @@ extension FilesSection {
             case .listing(_, let f): f
             }
         }
+
+        /// The managed row's unified identity (what `FileItem.id` and
+        /// selection args carry): drive-scoped where the file names a drive.
+        var itemID: String {
+            switch self {
+            case .index(_, let r): r.id
+            case .listing(_, let f): UnifiedFileRow.key(for: f)
+            }
+        }
     }
 
     static let manageCommands: Set<CommandID> = [
@@ -34,28 +43,34 @@ extension FilesSection {
 
     func manageTarget(_ it: FileItem, arg: String?, _ m: WindowModel) -> ManageTarget? {
         guard let app = m.app, let row = it.row, row.file.drive_id != nil else { return nil }
+        /// Composite match (drive + item): two drives' same item id
+        /// must not alias into each other's manage operation.
+        func same(_ f: SharedFile) -> Bool {
+            f.id == row.file.id && f.drive_id == row.file.drive_id
+        }
         if arg?.hasPrefix(Self.conversationPrefix) == true {
-            return .listing(app.shared, app.shared.files.first { $0.id == row.file.id } ?? row.file)
+            return .listing(app.shared, app.shared.files.first(where: same) ?? row.file)
         }
         if case .channel = Self.source(m) {
-            return .listing(library, library.files.first { $0.id == row.file.id } ?? row.file)
+            return .listing(library, library.files.first(where: same) ?? row.file)
         }
         return .index(app.unifiedFiles, row)
     }
 
-    /// Separator between the per-item args of a multi-item command.
-    static let argSeparator: Character = "\n"
-
-    /// One command arg naming several items (each a normal arg).
+    /// One command arg naming several items (typed JSON: composite ids
+    /// may contain newlines, so no joined-string encoding).
     static func multiArg(_ args: [String]) -> String {
-        args.joined(separator: String(argSeparator))
+        FilesSelectionArg(ids: args).encoded
     }
 
-    /// A command's items: every part of a multi-item arg, or (menu bar,
+    /// A command's items: every id of a multi-item arg, or (menu bar,
     /// arg nil) every selected row of the shown source.
     func items(forArg arg: String?, _ m: WindowModel) -> [FileItem] {
+        if let arg, let sel = FilesSelectionArg.decode(arg) {
+            return sel.ids.compactMap { item($0, m) }
+        }
         if let arg {
-            return arg.split(separator: Self.argSeparator).compactMap { item(String($0), m) }
+            return [item(arg, m)].compactMap { $0 }
         }
         guard m.nav.section == .files, let app = m.app else { return [] }
         let ids = Set(Self.selectedIDs(m))
@@ -67,9 +82,9 @@ extension FilesSection {
         guard let arg else {
             return items(forArg: nil, m).compactMap { manageTarget($0, arg: nil, m) }
         }
-        return arg.split(separator: Self.argSeparator).compactMap { part in
-            let a = String(part)
-            return item(a, m).flatMap { manageTarget($0, arg: a, m) }
+        let ids = FilesSelectionArg.decode(arg)?.ids ?? [arg]
+        return ids.compactMap { id in
+            item(id, m).flatMap { manageTarget($0, arg: id, m) }
         }
     }
 
@@ -89,9 +104,18 @@ extension FilesSection {
         }
     }
 
+    /// The full resolved selection behind `arg` (nil arg = current
+    /// table selection). Manage validation is exact-set: every
+    /// selected item must be manageable, or the command stays off —
+    /// a mixed selection no longer silently acts on a subset.
     func validateManage(_ c: CommandID, arg: String?, _ m: WindowModel) -> CommandValidation {
+        // msg-s2a: rename/move/copy/delete act on cached rows — a
+        // signed-in session is required, not merely an app graph.
+        guard m.app?.mutationsAllowed == true else { return .disabled }
+        let all = items(forArg: arg, m)
         let targets = manageTargets(arg: arg, m)
-        guard !targets.isEmpty else { return .disabled }
+        guard !targets.isEmpty, all.count == targets.count,
+              Set(all.map(\.id)) == Set(targets.map(\.itemID)) else { return .disabled }
         switch c {
         case FilesCommands.rename:
             return CommandValidation(enabled: targets.count == 1)
@@ -109,15 +133,23 @@ extension FilesSection {
     func performManage(_ c: CommandID, arg: String?, _ m: WindowModel) -> Bool {
         guard validateManage(c, arg: arg, m).enabled else { return false }
         let targets = manageTargets(arg: arg, m)
-        // Sheets re-resolve their items from this arg.
+        // Sheets re-resolve their items from this typed arg (account
+        // included for commit-time revalidation).
+        let account = m.app?.accounts.activeID
         let key = arg ?? Self.multiArg(items(forArg: nil, m).map(\.id))
+        let ids = FilesSelectionArg.decode(key)?.ids ?? (arg.map { [$0] } ?? [])
+        let typed = FilesSelectionArg(ids: ids, account: account).encoded
         switch c {
         case FilesCommands.rename:
-            m.presentSheet(SheetRequest(FilesCommands.renameSheet, in: .files, arg: key))
+            m.presentSheet(SheetRequest(FilesCommands.renameSheet, in: .files, arg: typed))
         case FilesCommands.moveTo:
-            m.presentSheet(SheetRequest(FilesCommands.destinationSheet, in: .files, arg: "move|" + key))
+            m.presentSheet(SheetRequest(
+                FilesCommands.destinationSheet, in: .files,
+                arg: FilesSelectionArg(ids: ids, op: .move, account: account).encoded))
         case FilesCommands.copyTo:
-            m.presentSheet(SheetRequest(FilesCommands.destinationSheet, in: .files, arg: "copy|" + key))
+            m.presentSheet(SheetRequest(
+                FilesCommands.destinationSheet, in: .files,
+                arg: FilesSelectionArg(ids: ids, op: .copy, account: account).encoded))
         case FilesCommands.delete:
             let title: String
             let what: String
@@ -129,8 +161,12 @@ extension FilesSection {
                 what = "The items"
             }
             m.confirm(title: title, message: "\(what) moves to the OneDrive or SharePoint recycle bin.",
-                      action: "Delete") {
-                for t in targets {
+                      action: "Delete") { [weak self] in
+                guard let self else { return }
+                // Commit-time revalidation: the exact presented set must
+                // still resolve, be manageable, and belong to this account.
+                guard self.validCommit(ids: ids, account: account, m) else { return }
+                for t in self.manageTargets(arg: FilesSelectionArg(ids: ids).encoded, m) {
                     switch t {
                     case .index(let store, let row): store.delete(row)
                     case .listing(let store, let file): store.delete(file)
@@ -143,31 +179,72 @@ extension FilesSection {
         return true
     }
 
+    /// Commit-time revalidation for a presented selection: the account
+    /// is unchanged and every presented id still resolves to a
+    /// manageable target (same countable set the sheet was built for).
+    private func validCommit(ids: [String], account: String?, _ m: WindowModel) -> Bool {
+        guard m.app?.accounts.activeID == account else { return false }
+        let targets = manageTargets(arg: FilesSelectionArg(ids: ids).encoded, m)
+        return !ids.isEmpty && targets.count == ids.count
+            && Set(targets.map(\.itemID)) == Set(ids)
+    }
+
     func sheet(_ r: SheetRequest, _ m: WindowModel) -> AnyView? {
         switch r.name {
         case FilesCommands.renameSheet:
-            guard let arg = r.arg, let it = item(arg, m), let t = manageTarget(it, arg: arg, m) else { return nil }
-            return AnyView(RenameFileSheet(name: it.name) { name in
-                switch t {
-                case .index(let store, let row): store.rename(row, to: name)
-                case .listing(let store, let file): store.rename(file, to: name)
+            // Exact single manageable item: a mixed selection's arg no
+            // longer renames its first resolvable id.
+            guard let arg = r.arg, let sel = FilesSelectionArg.decode(arg),
+                  sel.ids.count == 1, let id = sel.ids.first,
+                  let it = item(id, m), it.id == id,
+                  manageTarget(it, arg: id, m) != nil
+            else { return nil }
+            return AnyView(RenameFileSheet(name: it.name) { [weak self, id, account = sel.account] name in
+                guard let self else { return }
+                // Commit-time revalidation: still the same manageable
+                // target, still this account, name still valid.
+                let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard m.app?.accounts.activeID == account,
+                      let cur = self.item(id, m), cur.id == id,
+                      let fresh = self.manageTarget(cur, arg: id, m),
+                      !trimmed.isEmpty, trimmed != cur.name
+                else { return }
+                switch fresh {
+                case .index(let store, let row): store.rename(row, to: trimmed)
+                case .listing(let store, let file): store.rename(file, to: trimmed)
                 }
             })
         case FilesCommands.newFolderSheet:
-            guard let key = r.arg, let source = FilesSource(key: key) else { return nil }
-            return AnyView(FileNewFolderSheet { [weak self] name in
-                self?.mkdir(name, in: source, m)
+            guard let raw = r.arg, let req = FilesNewFolderArg.decode(raw),
+                  let source = FilesSource(key: req.source) else { return nil }
+            return AnyView(FileNewFolderSheet { [weak self, account = req.account] name in
+                self?.mkdir(name, in: source, account: account, m)
             })
         case FilesCommands.destinationSheet:
-            guard let raw = r.arg, let bar = raw.firstIndex(of: "|") else { return nil }
-            let copy = raw[..<bar] == "copy"
-            let targets = manageTargets(arg: String(raw[raw.index(after: bar)...]), m)
-            guard let first = targets.first, let drive = first.file.drive_id else { return nil }
+            // Typed op: anything but an explicit move/copy rejects the
+            // sheet (no prefix-sniffing default to move).
+            guard let raw = r.arg, let sel = FilesSelectionArg.decode(raw),
+                  let op = sel.op else { return nil }
+            let copy = op == .copy
+            let targets = manageTargets(arg: FilesSelectionArg(ids: sel.ids).encoded, m)
+            guard targets.count == sel.ids.count, !targets.isEmpty,
+                  let first = targets.first, let drive = first.file.drive_id,
+                  Set(targets.compactMap(\.file.drive_id)) == [drive] else { return nil }
             let picker = FolderPickerStore(driveID: drive, rootName: Self.rootName(first),
                                            excluding: Set(targets.map(\.file.id)), demo: m.options.demo)
             let title = targets.count == 1 ? "\u{201C}\(first.file.name)\u{201D}" : "\(targets.count) Items"
-            return AnyView(FileDestinationSheet(copy: copy, title: title, picker: picker) { [weak self] dest in
-                for t in targets { self?.place(t, in: dest, copy: copy, m) }
+            return AnyView(FileDestinationSheet(copy: copy, title: title, picker: picker) {
+                [weak self, ids = sel.ids, account = sel.account] dest in
+                guard let self else { return }
+                // Commit-time revalidation: same account, same exact
+                // set, still one drive, and it is still the picker's.
+                guard m.app?.accounts.activeID == account else { return }
+                let fresh = self.manageTargets(arg: FilesSelectionArg(ids: ids).encoded, m)
+                guard fresh.count == ids.count,
+                      Set(fresh.map(\.itemID)) == Set(ids),
+                      Set(fresh.compactMap(\.file.drive_id)) == [dest.driveID],
+                      dest.driveID == drive else { return }
+                for t in fresh { self.place(t, in: dest, copy: copy, m) }
             })
         default:
             return nil
@@ -175,9 +252,10 @@ extension FilesSection {
     }
 
     /// New Folder in the store behind `source` (channel library vs the
-    /// Files index). The sheet re-resolves its key at commit time.
-    private func mkdir(_ name: String, in source: FilesSource, _ m: WindowModel) {
-        guard let app = m.app else { return }
+    /// Files index). The commit revalidates the source binding and the
+    /// presenting account before creating.
+    private func mkdir(_ name: String, in source: FilesSource, account: String?, _ m: WindowModel) {
+        guard let app = m.app, m.app?.accounts.activeID == account else { return }
         switch source {
         case .channel(let id):
             guard library.chatID == id else { return }

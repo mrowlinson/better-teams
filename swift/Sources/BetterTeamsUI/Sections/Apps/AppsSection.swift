@@ -67,7 +67,10 @@ final class AppsSection: SectionProvider {
         case AppsCommands.refresh:
             let lib = m.frameHost.library
             return CommandValidation(enabled: lib.canRefresh(offline: m.connection == .offline))
-        case AppsCommands.addWebLink, AppsCommands.customizeTabBar: return .enabled
+        case AppsCommands.customizeTabBar: return .enabled
+        case AppsCommands.addWebLink:
+            // msg-s2a: creating a link entry needs a signed-in session.
+            return CommandValidation(enabled: m.app?.mutationsAllowed == true)
         default: return .disabled
         }
     }

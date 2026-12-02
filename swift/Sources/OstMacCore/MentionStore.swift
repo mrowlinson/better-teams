@@ -146,6 +146,16 @@ public final class MentionStore: ObservableObject {
         syncDock()
     }
 
+    /// Re-flag one chat cleared by a batch mark-read whose server write
+    /// then failed (msg-s2b F2): the exact inverse of `markRead` for a
+    /// chat this batch cleared. Already-flagged ids are a no-op (no dock
+    /// write). Callers restore only when nothing newer superseded the
+    /// clear, so this never revives a reviewed mention.
+    public func restoreFlag(chatID: String) {
+        guard mentionedIDs.insert(chatID).inserted else { return }
+        syncDock()
+    }
+
     /// Clear every flag (sign-out). Empty is a no-op (no dock write).
     public func markAllRead() {
         seededIDs.removeAll()

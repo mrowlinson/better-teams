@@ -22,7 +22,26 @@ final class FilesSection: SectionProvider, InspectorCapable {
     let library = SharedFilesStore()
     let versions = FileVersionsStore()
     let transfersPopover = TransfersPopover()
-    private var uploadWatch: AnyCancellable?
+
+    /// Destination + owner captured when the upload panel opens (row 2):
+    /// the commit validates them instead of rereading the live selection.
+    struct UploadCapture: Equatable {
+        var source: FilesSource
+        var channelID: String?
+        var origin: String
+        var originID: String?
+        var accountID: String?
+    }
+
+    /// One in-flight upload batch: its own transfer records, progress
+    /// and completion subscriptions. A second upload no longer replaces
+    /// the first batch's watch (each batch finishes only its own ids).
+    private struct UploadBatch {
+        var ids: [String]
+        var watches: Set<AnyCancellable> = []
+    }
+
+    private var uploadBatches: [UUID: UploadBatch] = [:]
 
     /// Evidence requests from the launch route (demo only).
     struct Evidence: Equatable {
@@ -105,10 +124,14 @@ final class FilesSection: SectionProvider, InspectorCapable {
                 library.open(chatID: id)
             }
         }
-        // Versions for the one selected remote file (inspector).
+        // Versions for the one selected remote file (inspector):
+        // composite identity (drive + item) — one drive's history must
+        // never show for another drive's same item id.
         let ids = Array((sel?.path ?? []).dropFirst())
-        guard ids.count == 1, let row = item(ids[0], m)?.row, !row.file.isFolder,
-              let drive = row.file.drive_id, versions.itemID != row.file.id else { return }
+        guard ids.count == 1, let it = item(ids[0], m), it.id == ids[0],
+              let row = it.row, !row.file.isFolder,
+              let drive = row.file.drive_id,
+              versions.driveID != drive || versions.itemID != row.file.id else { return }
         if m.options.demo {
             versions.showDemo(driveID: drive, itemID: row.file.id, filename: row.file.name,
                               versions: DemoData.fileVersions(for: row.file.id))
@@ -174,15 +197,18 @@ final class FilesSection: SectionProvider, InspectorCapable {
 
     /// A command's file: `arg` = file id in the Files section, `c:<id>`
     /// in a chat's or channel's Files tab; nil = the first selected row.
-    /// A multi-item arg (FilesManage) names its first item here.
+    /// A multi-item arg (FilesManage, typed JSON) names its first item here.
     func item(_ arg: String?, _ m: WindowModel) -> FileItem? {
         guard let app = m.app else { return nil }
-        if let arg, arg.contains(Self.argSeparator) {
-            return arg.split(separator: Self.argSeparator).first.flatMap { item(String($0), m) }
+        if let arg, let sel = FilesSelectionArg.decode(arg) {
+            return sel.ids.first.flatMap { item($0, m) }
         }
         if let arg, arg.hasPrefix(Self.conversationPrefix) {
             let id = String(arg.dropFirst(Self.conversationPrefix.count))
-            guard let f = app.shared.files.first(where: { $0.id == id }), let chat = app.shared.chatID else { return nil }
+            // Composite match: tab args carry the unified row id
+            // (drive-scoped), while the listing holds bare files.
+            guard let f = app.shared.files.first(where: { UnifiedFileRow.key(for: $0) == id }),
+                  let chat = app.shared.chatID else { return nil }
             let name = m.graph.chats.chats.first { $0.id == chat }?.name ?? Self.channelName(chat, app.teams.teams)
             let isChannel = app.teams.teams.contains { $0.channels.contains { $0.channelId == chat } }
             return .remote(UnifiedFileRow(file: f, source: isChannel ? .channel : .chat, sourceName: name,
@@ -210,7 +236,10 @@ final class FilesSection: SectionProvider, InspectorCapable {
         }
         if c == FilesCommands.newFolder {
             guard canMkdir(m) else { return false }
-            m.presentSheet(SheetRequest(FilesCommands.newFolderSheet, in: .files, arg: Self.source(m).key))
+            m.presentSheet(SheetRequest(
+                FilesCommands.newFolderSheet, in: .files,
+                arg: FilesNewFolderArg(source: Self.source(m).key,
+                                       account: m.app?.accounts.activeID).encoded))
             return true
         }
         if Self.manageCommands.contains(c) { return performManage(c, arg: arg, m) }
@@ -269,8 +298,21 @@ final class FilesSection: SectionProvider, InspectorCapable {
         switch c {
         case FilesCommands.open:
             if it.isFolder, let row = it.row {
-                // A folder drills in the store that listed it.
-                if arg?.hasPrefix(Self.conversationPrefix) == true { app.shared.drill(row.file) } else { library.drill(row.file) }
+                // A folder drills in the store that listed it — and
+                // only while that store is the one on screen. Index
+                // rows have no folder store: open the owning
+                // conversation, or the drive folder's page. Never drill
+                // a foreign (e.g. unbound channel library) store.
+                if arg?.hasPrefix(Self.conversationPrefix) == true {
+                    app.shared.drill(row.file)
+                } else if m.nav.section == .files,
+                          case .channel(let id) = Self.source(m), library.chatID == id {
+                    library.drill(row.file)
+                } else if row.source != .drive, let owner = row.sourceID, !owner.isEmpty {
+                    Self.openSource(owner, name: row.sourceName, m)
+                } else if !m.options.demo, let url = it.webURL {
+                    TeamsLinkRouter.openInBrowser(url)
+                }
             } else {
                 open(it, app, m)
             }
@@ -310,13 +352,15 @@ final class FilesSection: SectionProvider, InspectorCapable {
 
     func validate(_ c: CommandID, arg: String?, _ m: WindowModel) -> CommandValidation {
         guard let app = m.app else { return .disabled }
+        // msg-s2a: uploads and mutations need a signed-in session.
+        let live = app.mutationsAllowed
         switch c {
         case FilesCommands.transfers:
             return .enabled
         case FilesCommands.upload:
-            return CommandValidation(enabled: m.nav.section != .files || Self.source(m).acceptsUpload)
+            return CommandValidation(enabled: live && (m.nav.section != .files || Self.source(m).acceptsUpload))
         case FilesCommands.newFolder:
-            return CommandValidation(enabled: canMkdir(m))
+            return CommandValidation(enabled: live && canMkdir(m))
         default:
             break
         }
@@ -461,9 +505,11 @@ final class FilesSection: SectionProvider, InspectorCapable {
         }
     }
 
-    /// Upload…: open panel, then the selected source's upload target.
+    /// Upload…: capture the destination + owner when the panel opens,
+    /// then upload to them on commit (the live selection may have moved
+    /// while the panel was open).
     private func chooseUpload(_ m: WindowModel) {
-        guard let window = Self.window(m) else { return }
+        guard let capture = captureUpload(m), let window = Self.window(m) else { return }
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = true
         panel.canChooseDirectories = false
@@ -471,51 +517,106 @@ final class FilesSection: SectionProvider, InspectorCapable {
         panel.beginSheetModal(for: window) { [weak self] r in
             guard r == .OK else { return }
             let paths = panel.urls.map(\.path)
-            self?.upload(paths: paths, m)
+            self?.upload(paths: paths, capture: capture, m)
         }
     }
 
-    /// Upload (panel or drop) to the selected source: a channel library
-    /// uploads there; other sources upload to the Files index target.
-    func upload(paths: [String], _ m: WindowModel) {
-        guard let app = m.app, !paths.isEmpty else { return }
+    /// Destination + owner for an upload, bound at panel-open (or drop)
+    /// time: the selected source, its display origin, and the account.
+    func captureUpload(_ m: WindowModel) -> UploadCapture? {
+        guard let app = m.app else { return nil }
         let source = Self.source(m)
-        guard source.acceptsUpload else { return }
-        let origin: String
-        let originID: String?
         if case .channel(let id) = source {
-            origin = Self.channelName(id, app.teams.teams)
-            originID = id
-        } else {
-            origin = app.unifiedFiles.uploadTarget?.name ?? "OneDrive"
-            originID = app.unifiedFiles.uploadTarget?.id
+            return UploadCapture(source: source, channelID: id,
+                                 origin: Self.channelName(id, app.teams.teams), originID: id,
+                                 accountID: app.accounts.activeID)
         }
-        let ids = paths.map { p in
-            let size = (try? FileManager.default.attributesOfItem(atPath: p)[.size] as? UInt64) ?? 0
-            return app.transfers.begin(FileTransfer(name: (p as NSString).lastPathComponent, direction: .upload,
-                                                    origin: origin, originID: originID, path: p, size: size))
-        }
+        return UploadCapture(source: source, channelID: nil,
+                             origin: app.unifiedFiles.uploadTarget?.name ?? "OneDrive",
+                             originID: app.unifiedFiles.uploadTarget?.id,
+                             accountID: app.accounts.activeID)
+    }
+
+    /// Upload (panel or drop) to the captured source: a channel library
+    /// upload goes there; other sources upload to the Files index target.
+    func upload(paths: [String], _ m: WindowModel) {
+        guard let capture = captureUpload(m) else { return }
+        upload(paths: paths, capture: capture, m)
+    }
+
+    /// Upload to a captured destination. The commit validates the
+    /// capture (accepting source, unchanged account and channel
+    /// binding) before starting any transfer record: refused work gets
+    /// no records. Each batch tracks its own transfers' progress and
+    /// completion; over-cap gated paths get no records (the store
+    /// banner already names them).
+    func upload(paths: [String], capture: UploadCapture?, _ m: WindowModel) {
+        guard let app = m.app, let capture, !paths.isEmpty else { return }
+        guard capture.source.acceptsUpload,
+              app.accounts.activeID == capture.accountID else { return }
         let transfers = app.transfers
-        let finish: (Bool, String?) -> Void = { [weak transfers] uploading, error in
-            guard !uploading else { return }
-            for id in ids {
-                if let error { transfers?.fail(id, message: error) } else { transfers?.finish(id) }
-            }
+        func begin(_ path: String) -> String {
+            let size = (try? FileManager.default.attributesOfItem(atPath: path)[.size] as? UInt64) ?? 0
+            return transfers.begin(FileTransfer(name: (path as NSString).lastPathComponent, direction: .upload,
+                                                origin: capture.origin, originID: capture.originID,
+                                                path: path, size: size))
         }
-        if case .channel = source {
+        if case .channel(let id) = capture.source {
+            // The displayed channel store only: a binding or account
+            // change since panel-open refuses the whole batch.
+            guard id == capture.channelID, library.chatID == id,
+                  library.accountID == capture.accountID else { return }
             library.upload(paths: paths)
-            if !library.uploading { finish(false, library.uploadError) } else {
-                uploadWatch = library.$uploading.dropFirst().filter { !$0 }.first()
-                    .sink { [weak library] _ in finish(false, library?.uploadError) }
-            }
+            trackUploadBatch(ids: paths.map(begin), transfers: transfers,
+                             isUploading: library.uploading,
+                             uploading: library.$uploading.eraseToAnyPublisher(),
+                             progress: library.$uploadProgress.eraseToAnyPublisher(),
+                             errors: library.$state.compactMap {
+                                 if case .error(let m) = $0 { m } else { nil }
+                             }.eraseToAnyPublisher())
         } else {
             let store = app.unifiedFiles
             store.upload(paths: paths)
-            if !store.uploading { finish(false, store.uploadError) } else {
-                uploadWatch = store.$uploading.dropFirst().filter { !$0 }.first()
-                    .sink { [weak store] _ in finish(false, store?.uploadError) }
-            }
+            // The store gates over-cap paths synchronously: only
+            // admitted paths get transfer records.
+            let gated = Set(store.gatedUploads)
+            trackUploadBatch(ids: paths.filter { !gated.contains($0) }.map(begin), transfers: transfers,
+                             isUploading: store.uploading,
+                             uploading: store.$uploading.eraseToAnyPublisher(),
+                             progress: store.$uploadProgress.eraseToAnyPublisher(),
+                             errors: store.$state.compactMap {
+                                 if case .error(let m) = $0 { m } else { nil }
+                             }.eraseToAnyPublisher())
         }
+    }
+
+    /// One batch's own progress + completion subscriptions. A second
+    /// upload batch gets its own entry: completions finish or fail only
+    /// their own transfer ids. Synchronous completions (demo, nothing
+    /// admitted) finish their records inline.
+    private func trackUploadBatch(ids: [String], transfers: TransferStore, isUploading: Bool,
+                                  uploading: AnyPublisher<Bool, Never>,
+                                  progress: AnyPublisher<Double?, Never>,
+                                  errors: AnyPublisher<String, Never>) {
+        guard !ids.isEmpty else { return }
+        if !isUploading {
+            for id in ids { transfers.finish(id) }
+            return
+        }
+        let key = UUID()
+        var batch = UploadBatch(ids: ids)
+        errors.first().sink { [weak self, transfers] message in
+            guard let self, self.uploadBatches.removeValue(forKey: key) != nil else { return }
+            for id in ids { transfers.fail(id, message: message) }
+        }.store(in: &batch.watches)
+        progress.sink { [transfers] frac in
+            for id in ids { transfers.update(id, progress: frac) }
+        }.store(in: &batch.watches)
+        uploading.dropFirst().filter { !$0 }.first().sink { [weak self, transfers] _ in
+            guard let self, self.uploadBatches.removeValue(forKey: key) != nil else { return }
+            for id in ids { transfers.finish(id) }
+        }.store(in: &batch.watches)
+        uploadBatches[key] = batch
     }
 
     // MARK: transfers popover

@@ -216,6 +216,16 @@ public final class BackgroundAccountPoller: @unchecked Sendable {
     private let lock = NSLock()
     private var snapshots: [String: [String: String]] = [:]
     private var errors: [String: String] = [:]
+    /// Accounts with a fetch currently running (msg-s2b F3): overlapping
+    /// sweeps coalesce onto the in-flight one instead of diffing against
+    /// the same snapshot and double-emitting.
+    private var inFlight: Set<String> = []
+    /// Per-account sweep epoch (msg-s2b F3): `drop` bumps it. A write
+    /// stores only when the epoch is unchanged since the claim, so a
+    /// fetch in flight across a removal is discarded instead of
+    /// resurrecting a snapshot (and later phantom events) — while a
+    /// post-drop poll (new epoch) seeds fresh as before.
+    private var epochs: [String: UInt64] = [:]
     private let fetch: @Sendable (String) throws -> ChatsResponse
 
     /// `fetch` maps profile id → chat list. Default is the live
@@ -247,19 +257,33 @@ public final class BackgroundAccountPoller: @unchecked Sendable {
         var events: [BackgroundChatEvent] = []
         for account in accounts {
             guard account.id != activeID else { continue }
+            // Claim this account's sweep BEFORE the fetch: an overlapping
+            // sweep coalesces (its next tick picks the account up) instead
+            // of both diffing against the same snapshot and double-emitting.
+            lock.lock()
+            if inFlight.contains(account.id) {
+                lock.unlock()
+                continue
+            }
+            inFlight.insert(account.id)
+            let epoch = epochs[account.id, default: 0]
+            lock.unlock()
             let response: ChatsResponse
             do {
                 response = try fetch(account.id)
             } catch {
                 lock.lock()
                 errors[account.id] = String(describing: error)
+                inFlight.remove(account.id)
                 lock.unlock()
                 continue
             }
+            // Snapshot read, diff, and store under ONE lock: the fetch
+            // above stays outside it (network), but nothing else can
+            // interleave the read-modify-write once claimed.
             lock.lock()
             errors.removeValue(forKey: account.id)
             let previous = snapshots[account.id]
-            lock.unlock()
             let seen = previous != nil
             var next: [String: String] = [:]
             next.reserveCapacity(response.chats.count)
@@ -278,18 +302,26 @@ public final class BackgroundAccountPoller: @unchecked Sendable {
                     time: chat.last_message_time ?? "",
                     fingerprint: fp))
             }
-            lock.lock()
-            snapshots[account.id] = next
+            // A removal that landed mid-fetch wins: an epoch moved by
+            // `drop` discards this late write instead of resurrecting
+            // the account's snapshot.
+            if epochs[account.id, default: 0] == epoch {
+                snapshots[account.id] = next
+            }
+            inFlight.remove(account.id)
             lock.unlock()
         }
         return events
     }
 
-    /// Forget one account (remove-account): snapshot + error dropped.
+    /// Forget one account (remove-account): snapshot + error dropped, and
+    /// a fetch still in flight for it can no longer store (invalidate).
     public func drop(accountID: String) {
         lock.lock(); defer { lock.unlock() }
         snapshots.removeValue(forKey: accountID)
         errors.removeValue(forKey: accountID)
+        inFlight.remove(accountID)
+        epochs[accountID, default: 0] &+= 1
     }
 
     /// Forget everything (sign-out-all / tests).
@@ -297,5 +329,7 @@ public final class BackgroundAccountPoller: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         snapshots.removeAll()
         errors.removeAll()
+        inFlight.removeAll()
+        epochs.removeAll()
     }
 }

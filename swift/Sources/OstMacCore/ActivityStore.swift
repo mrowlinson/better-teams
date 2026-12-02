@@ -481,16 +481,22 @@ public final class ActivityStore: ObservableObject {
         for m in messages {
             if byID[m.id] == nil { byID[m.id] = m }
         }
+        // Collect first, then merge once: one ordering pass, one
+        // truncation, one publish/persist — not a save per row.
+        var fresh: [ActivityItem] = []
+        fresh.reserveCapacity(messages.count)
+        var seen = Set<String>()
         for message in messages {
             if message.mentionsOwner(ownName: ownName),
                !Self.isOwnHistoryMessage(message, ownName: own)
             {
-                insertUnlessKnown(ActivityItem(
+                let item = ActivityItem(
                     kind: .mention, chatID: chatID,
                     messageID: message.id, actor: message.sender,
                     chatName: chatName,
                     snippet: Self.historySnippet(message),
-                    at: Self.historyStamp(message)))
+                    at: Self.historyStamp(message))
+                if seen.insert(item.id).inserted { fresh.append(item) }
                 continue
             }
             if let parentID = message.reply_to,
@@ -498,13 +504,36 @@ public final class ActivityStore: ObservableObject {
                Self.isOwnHistoryMessage(parent, ownName: own),
                !Self.isOwnHistoryMessage(message, ownName: own)
             {
-                insertUnlessKnown(ActivityItem(
+                let item = ActivityItem(
                     kind: .reply, chatID: chatID, messageID: message.id,
                     actor: message.sender, chatName: chatName,
                     snippet: Self.historySnippet(message),
-                    at: Self.historyStamp(message)))
+                    at: Self.historyStamp(message))
+                if seen.insert(item.id).inserted { fresh.append(item) }
             }
         }
+        insertBatch(fresh)
+    }
+
+    /// Bulk merge for history-scale inserts: one newest-first ordering
+    /// pass over the merged list, one truncation, one persist. Known
+    /// ids never resurrect; within-batch duplicates keep the first.
+    private func insertBatch(_ fresh: [ActivityItem]) {
+        guard !fresh.isEmpty else { return }
+        var merged = items
+        var changed = false
+        for item in fresh {
+            guard !merged.contains(where: { $0.id == item.id }) else { continue }
+            let i = merged.firstIndex { $0.at <= item.at } ?? merged.count
+            merged.insert(item, at: i)
+            changed = true
+        }
+        guard changed else { return }
+        if merged.count > Self.maxItems {
+            merged = Array(merged.prefix(Self.maxItems))
+        }
+        items = merged
+        save()
     }
 
     // MARK: - Review

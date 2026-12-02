@@ -82,6 +82,18 @@ public final class FilePopOutStore: ObservableObject {
     /// Composite-key separator (ids never contain newlines).
     public nonisolated static let separator = "\n"
 
+    /// Drive-qualified key for one file: `chat\ndrive\nfile` (3 parts).
+    /// Files without a drive keep the legacy 2-part `chat\nfile` shape,
+    /// so existing keys/tests/fixtures resolve unchanged.
+    nonisolated public static func key(chatID: String, file: SharedFile) -> String {
+        let chat = chatID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fileID = file.id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let drive = file.drive_id, !drive.isEmpty else {
+            return key(chatID: chat, fileID: fileID)
+        }
+        return "\(chat)\(separator)\(drive)\(separator)\(fileID)"
+    }
+
     /// Owning account (d1-accounts, A5): cached snapshots were popped
     /// under this account. Composite keys carry no account, so the
     /// whole registry is dropped on switch instead of re-keyed.
@@ -105,14 +117,17 @@ public final class FilePopOutStore: ObservableObject {
         "\(chatID)\(separator)\(fileID)"
     }
 
-    /// Split a composite key back into (chatID, fileID). Keys without
-    /// the separator read as ("", key).
-    nonisolated public static func split(_ key: String) -> (chatID: String, fileID: String) {
-        guard let i = key.firstIndex(of: "\n") else { return ("", key) }
-        return (
-            String(key[..<i]),
-            String(key[key.index(after: i)...])
-        )
+    /// Split a composite key back into (chatID, driveID, fileID).
+    /// Legacy 2-part keys read the drive as ""; keys without the
+    /// separator read as ("", "", key).
+    nonisolated public static func split(_ key: String) -> (chatID: String, driveID: String, fileID: String) {
+        let parts = key.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        switch parts.count {
+        case 0: return ("", "", "")
+        case 1: return ("", "", parts[0])
+        case 2: return (parts[0], "", parts[1])
+        default: return (parts[0], parts[1], parts[2...].joined(separator: "\n"))
+        }
     }
 
     /// Pop a file: the window value when newly popped, nil when already
@@ -124,7 +139,7 @@ public final class FilePopOutStore: ObservableObject {
         let fileID = file.id.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !fileID.isEmpty else { return nil }
         let chat = chatID.trimmingCharacters(in: .whitespacesAndNewlines)
-        let k = Self.key(chatID: chat, fileID: fileID)
+        let k = Self.key(chatID: chat, file: file)
         guard !poppedKeys.contains(k) else { return nil }
         if entries[k] == nil || entries[k]?.file != file {
             entries[k] = FilePopoutEntry(key: k, chatID: chat, file: file)
@@ -183,7 +198,9 @@ public final class FilePopOutStore: ObservableObject {
     public func refresh(chatID: String, files: [SharedFile]) -> Bool {
         var changed = false
         for (k, e) in entries where e.chatID == chatID {
-            guard let fresh = files.first(where: { $0.id == e.file.id }) else { continue }
+            guard let fresh = files.first(where: {
+                $0.id == e.file.id && $0.drive_id == e.file.drive_id
+            }) else { continue }
             if fresh != e.file {
                 entries[k] = FilePopoutEntry(key: k, chatID: chatID, file: fresh)
                 changed = true

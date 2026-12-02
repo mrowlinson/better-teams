@@ -152,8 +152,10 @@ public struct AccountSwitchHooks {
     public var resetForAccount: (AccountRecord) -> Void
     /// Trouter start + list/conversation/teams/presence reload kick.
     public var resume: () -> Void
-    /// Delete one account's namespaced caches (remove-account).
-    public var removeCaches: (AccountRecord) -> Void
+    /// Delete one account's namespaced caches (remove-account). Async so
+    /// the account is declared cleared only after async removals (e.g.
+    /// WebKit website data) settle (P2-B09).
+    public var removeCaches: (AccountRecord) async -> Void
     /// Last account removed (re-read gate status → gate closes).
     public var emptied: () -> Void
 
@@ -161,7 +163,7 @@ public struct AccountSwitchHooks {
         drainRealtime: @escaping () -> Void = {},
         resetForAccount: @escaping (AccountRecord) -> Void = { _ in },
         resume: @escaping () -> Void = {},
-        removeCaches: @escaping (AccountRecord) -> Void = { _ in },
+        removeCaches: @escaping (AccountRecord) async -> Void = { _ in },
         emptied: @escaping () -> Void = {}
     ) {
         self.drainRealtime = drainRealtime
@@ -185,6 +187,37 @@ public final class AccountStore: ObservableObject {
 
     @Published public private(set) var accounts: [AccountRecord] = []
     @Published public private(set) var activeID: String?
+
+    /// The account the last transition failed to verify: the record is
+    /// kept, the core profile is unconfirmed (the gate refuses ops), and
+    /// a later `switchTo` to this id retries verification. Cleared when
+    /// its own transition verifies, or when the record is removed.
+    @Published public private(set) var unconfirmedID: String?
+
+    /// Serializes whole account transitions: `switchTo`, `completeAdd`
+    /// and `removeAccount` suspend on a worker mid-transition (the Main
+    /// actor is released), so without this two transitions interleave
+    /// the flip/commit/reset/resume stages. Each transition awaits the
+    /// previous tail before starting; sync fast-path no-ops never enter.
+    private var transitionTail: Task<Bool, Never>?
+    private var transitionSeq: UInt64 = 0
+
+    private func enqueueTransition(
+        _ work: @MainActor @escaping () async -> Bool
+    ) async -> Bool {
+        let prior = transitionTail
+        transitionSeq &+= 1
+        let mine = transitionSeq
+        let task = Task<Bool, Never> { @MainActor in
+            if let prior { _ = await prior.value }
+            return await work()
+        }
+        transitionTail = task
+        let result = await task.value
+        // Clear only when no newer transition has chained behind us.
+        if mine == transitionSeq { transitionTail = nil }
+        return result
+    }
 
     public private(set) var vms: [String: AuthViewModel] = [:]
     public var hooks = AccountSwitchHooks()
@@ -305,6 +338,13 @@ public final class AccountStore: ObservableObject {
     public func completeAdd(
         profile: String, displayName: String, upn: String? = nil, userID: String? = nil
     ) async -> Bool {
+        await enqueueTransition { await self.runCompleteAdd(
+            profile: profile, displayName: displayName, upn: upn, userID: userID) }
+    }
+
+    private func runCompleteAdd(
+        profile: String, displayName: String, upn: String?, userID: String?
+    ) async -> Bool {
         if !accounts.contains(where: { $0.id == profile }) {
             accounts.append(AccountRecord(
                 id: profile, displayName: displayName, upn: upn,
@@ -316,9 +356,11 @@ public final class AccountStore: ObservableObject {
             _ = try await Task.blocking { try flip(profile) }.value
         } catch {
             persist()
+            unconfirmedID = profile
             return false
         }
         activeID = profile
+        if unconfirmedID == profile { unconfirmedID = nil }
         persist()
         refreshAll()
         return true
@@ -352,15 +394,21 @@ public final class AccountStore: ObservableObject {
     public func switchTo(_ id: String) async -> Bool {
         guard accounts.contains(where: { $0.id == id }) else { return true }
         guard id != activeID else { return true }
+        return await enqueueTransition { await self.runSwitchTo(id) }
+    }
+
+    private func runSwitchTo(_ id: String) async -> Bool {
         guard let record = accounts.first(where: { $0.id == id }) else { return true }
         hooks.drainRealtime()
         let flip = profileSetFn
         do {
             _ = try await Task.blocking { try flip(id) }.value
         } catch {
+            unconfirmedID = id
             return false
         }
         activeID = id
+        if unconfirmedID == id { unconfirmedID = nil }
         persist()
         hooks.resetForAccount(record)
         refreshAll()
@@ -378,6 +426,11 @@ public final class AccountStore: ObservableObject {
     /// (Task.blocking) instead of parking MainActor (review-acc1 A2).
     @discardableResult
     public func removeAccount(_ id: String) async -> Bool {
+        guard accounts.contains(where: { $0.id == id }) else { return true }
+        return await enqueueTransition { await self.runRemoveAccount(id) }
+    }
+
+    private func runRemoveAccount(_ id: String) async -> Bool {
         guard let record = accounts.first(where: { $0.id == id }) else { return true }
         let wasActive = (id == activeID)
         if wasActive { hooks.drainRealtime() }
@@ -388,20 +441,36 @@ public final class AccountStore: ObservableObject {
             if wasActive { hooks.resume() }
             return false
         }
-        hooks.removeCaches(record)
+        await hooks.removeCaches(record)
         vms.removeValue(forKey: id)
         accounts.removeAll { $0.id == id }
+        if unconfirmedID == id { unconfirmedID = nil }
         if wasActive {
             if let next = accounts.first {
-                activeID = next.id
+                // Verify the fallthrough flip BEFORE publishing: the
+                // new account goes live only on a confirmed profile.
                 let flip = profileSetFn
                 let target = next.id
                 do {
                     _ = try await Task.blocking { try flip(target) }.value
                 } catch {
+                    // The removed id is gone but the new one is
+                    // unverified: publish neither (activeID = nil, not
+                    // the removed id and not the unconfirmed target).
+                    activeID = nil
+                    unconfirmedID = target
                     persist()
+                    // Rebuild stores onto the target namespace so no
+                    // removed-account content stays on screen, but do
+                    // NOT resume: the profile is unconfirmed (fail
+                    // closed; switchTo retries verification).
+                    hooks.resetForAccount(next)
+                    refreshAll()
                     return false
                 }
+                activeID = target
+                if unconfirmedID == target { unconfirmedID = nil }
+                persist()
                 hooks.resetForAccount(next)
                 refreshAll()
                 hooks.resume()

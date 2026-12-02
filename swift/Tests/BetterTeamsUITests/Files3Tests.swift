@@ -26,8 +26,13 @@ final class Files3Tests: XCTestCase {
     /// Two selected rows: Delete and Move act on both, Rename is off.
     func testDeleteNeedsTableFocusAndActsOnSelection() {
         let (m, f) = demoFiles()
-        FilesSection.select(source: .recent, ids: ["demo-u-chat1", "demo-u-chat2"], m)
-        XCTAssertEqual(f.items(forArg: nil, m).map(\.id).sorted(), ["demo-u-chat1", "demo-u-chat2"])
+        // Row ids are composite (drive-scoped): select the rows' ids.
+        let pair = f.items(.recent, m.app!)
+            .filter { ["demo-u-chat1", "demo-u-chat2"].contains($0.row?.file.id) }
+            .map(\.id)
+        XCTAssertEqual(pair.count, 2)
+        FilesSection.select(source: .recent, ids: pair, m)
+        XCTAssertEqual(f.items(forArg: nil, m).map(\.id).sorted(), pair.sorted())
         XCTAssertFalse(f.validate(FilesCommands.delete, arg: nil, m).enabled, "no table focus")
         let ids = f.items(forArg: nil, m).map(\.id)
         let two = FilesSection.multiArg(ids)

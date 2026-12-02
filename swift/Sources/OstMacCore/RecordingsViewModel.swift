@@ -71,6 +71,9 @@ public final class RecordingsViewModel: ObservableObject {
     @Published public private(set) var playheadMs: Int?
     /// Periodic time observer on `player` (removed with the player).
     private var timeObserver: Any?
+    /// Visible viewers on the live player (explicit shared ownership:
+    /// one viewer closing never pauses playback another viewer shows).
+    private var playerViewers = 0
     /// Resolved play URL (stream or local file).
     public private(set) var playURL: URL?
     /// Title of the loading/playing recording.
@@ -157,6 +160,7 @@ public final class RecordingsViewModel: ObservableObject {
         selectedID = nil
         playback = .idle
         player = nil
+        playerViewers = 0
         state = .loading
     }
 
@@ -257,6 +261,24 @@ public final class RecordingsViewModel: ObservableObject {
     public func selectAndPlayFirst() {
         guard let first = items.first else { return }
         play(first)
+    }
+
+    /// A viewer appeared for `player`: counted when it is still the live
+    /// one (a resolving play's viewers attach when it lands).
+    public func playerViewShown(_ player: AVPlayer) {
+        guard player === self.player else { return }
+        playerViewers += 1
+    }
+
+    /// A viewer for `player` went away: true when the last viewer of
+    /// the live player left (the caller may pause the shared player
+    /// then; other viewers keep it playing). Never true for a stale
+    /// player.
+    @discardableResult
+    public func playerViewHidden(_ player: AVPlayer) -> Bool {
+        guard player === self.player else { return false }
+        playerViewers = max(0, playerViewers - 1)
+        return playerViewers == 0
     }
 
     /// Close the player card. Invalidates a pending play first: without
@@ -436,6 +458,7 @@ public final class RecordingsViewModel: ObservableObject {
         removeItemObservers()
         playheadMs = nil
         player = nil
+        playerViewers = 0
         // D13: remove the private play-cache file after use — but only
         // one this store downloaded into its own temp dir (stream URLs,
         // demo clips, and fetcher-chosen paths are never touched).

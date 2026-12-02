@@ -2,14 +2,15 @@
 // the rail, its More menu and the store tiles (UI-SPEC §5.2).
 //
 // Stable UI: an icon fetched once shows on the first draw from then on,
-// including the next launch. Lookups are synchronous (memory, then a
-// small disk cache); the network is used only on a miss, from a view's
-// `.task`, and the symbol stays until the image arrives. The fetch is
-// anonymous: an ephemeral session with no cookies, no cache and no
-// headers of ours (the icons sit on a public CDN; account tokens never
-// travel with them, so it never goes through the core's media fetch).
-// Demo registers no icons, so it never touches the network. Under XCTest
-// the disk cache lives in a temporary folder.
+// including the next launch. Lookups are synchronous memory reads (the
+// first-paint cache); the disk faults back in through `load` off the
+// main thread, so render never blocks. The network is used only on a
+// miss, from a view's `.task`, and the symbol stays until the image
+// arrives. The fetch is anonymous: an ephemeral session with no cookies,
+// no cache and no headers of ours (the icons sit on a public CDN;
+// account tokens never travel with them, so it never goes through the
+// core's media fetch). Demo registers no icons, so it never touches the
+// network. Under XCTest the disk cache lives in a temporary folder.
 import AppKit
 import CryptoKit
 import Observation
@@ -28,8 +29,25 @@ final class AppIconCache {
     private(set) var landed: Set<URL> = []
 
     @ObservationIgnored private var memory: [URL: NSImage] = [:]
+    /// Insertion order for the memory bound (oldest evicted first).
+    @ObservationIgnored private var memoryOrder: [URL] = []
     @ObservationIgnored private var misses: Set<URL> = []
     @ObservationIgnored private var running: Set<URL> = []
+    /// Consecutive failures per URL (backoff) and next retry time.
+    @ObservationIgnored private var failures: [URL: Int] = [:]
+    @ObservationIgnored private var retryAt: [URL: Date] = [:]
+
+    /// Evict oldest entries past the memory bound (with their paint set).
+    private func trimMemory() {
+        while memory.count > Self.maxMemoryEntries, let oldest = memoryOrder.first {
+            memoryOrder.removeFirst()
+            memory.removeValue(forKey: oldest)
+            landed.remove(oldest)
+        }
+        if memoryOrder.count > memory.count * 2 {
+            memoryOrder = memoryOrder.filter { memory[$0] != nil }
+        }
+    }
     @ObservationIgnored private let directory: URL?
     @ObservationIgnored private let fetch: @Sendable (URL) async -> Data?
 
@@ -72,35 +90,170 @@ final class AppIconCache {
         return nil
     }
 
-    /// The icon if it is in memory or on disk; never the network. Reading
-    /// it inside a view body tracks `landed`, so a later fetch redraws.
+    /// The icon if it is in memory (the first-paint cache); never the
+    /// network and never the disk — disk faults in through `load` (off
+    /// the main thread) so render never blocks on I/O or decode.
+    /// Reading it inside a view body tracks `landed`, so a later fetch
+    /// redraws.
     func image(_ url: URL) -> NSImage? {
         _ = landed.contains(url)
         if let i = memory[url] { return i }
         guard !misses.contains(url) else { return nil }
-        if let file = file(url), let data = try? Data(contentsOf: file), let i = NSImage(data: data), i.isValid {
-            memory[url] = i
-            return i
-        }
-        misses.insert(url)
         return nil
     }
 
     /// Fetches a missing icon once (a view's `.task`); a cached one is
-    /// never fetched again.
+    /// never fetched again. Memory first, then the disk entry (faulted
+    /// back in off the main thread), then the network. Decode,
+    /// thumbnailing and all disk I/O run off the main thread; failures
+    /// back off, then stick.
     func load(_ url: URL) async {
-        guard image(url) == nil, !running.contains(url) else { return }
+        guard memory[url] == nil, !running.contains(url) else { return }
+        if let retry = retryAt[url], retry > now() { return }
         running.insert(url)
         defer { running.remove(url) }
-        guard let data = await fetch(url), data.count <= Self.maxBytes,
-              let i = NSImage(data: data), i.isValid else { return }
-        if let file = file(url) { try? data.write(to: file, options: .atomic) }
-        memory[url] = i
+        if let file = file(url),
+           let data = await Task.blocking(priority: .utility, operation: {
+               try? Data(contentsOf: file)
+           }).value,
+           !data.isEmpty, data.count <= Self.maxBytes,
+           let disk = await Task.blocking(priority: .utility, operation: {
+               Self.thumbnail(data: data)
+           }).value {
+            adopt(url, disk)
+            return
+        }
+        guard let data = await fetch(url), data.count <= Self.maxBytes else {
+            noteFailure(url)
+            return
+        }
+        let directory = directory
+        let file = file(url)
+        guard let image = await Task.blocking(priority: .utility, operation: {
+            Self.prepare(data: data, file: file, directory: directory)
+        }).value else {
+            noteFailure(url)
+            return
+        }
+        adopt(url, image)
+    }
+
+    /// A decoded image lands: memory (first-paint cache), paint set,
+    /// backoff cleared.
+    private func adopt(_ url: URL, _ image: NSImage) {
+        memory[url] = image
+        memoryOrder.removeAll { $0 == url }
+        memoryOrder.append(url)
+        trimMemory()
         misses.remove(url)
+        retryAt.removeValue(forKey: url)
+        failures.removeValue(forKey: url)
         landed.insert(url)
     }
 
-    static let maxBytes = 1 << 20
+    /// Response byte cap (also enforced while streaming).
+    nonisolated static let maxBytes = 1 << 20
+    /// Source image cap: wider/taller is rejected before thumbnailing.
+    nonisolated static let maxDimension = 2048
+    /// Source pixel cap (width x height).
+    nonisolated static let maxPixels = 8 << 20
+    /// In-memory first-paint cache bound (one entry ~256 KB).
+    nonisolated static let maxMemoryEntries = 200
+    /// Disk cache bounds.
+    nonisolated static let maxDiskFiles = 300
+    nonisolated static let maxDiskBytes: Int = 32 << 20
+    /// Failures before a URL misses permanently (backoff doubles to 5 min).
+    nonisolated static let maxFailures = 8
+    /// Clock (tests advance it past the backoff).
+    var now: () -> Date = Date.init
+
+    /// Backoff before the next fetch after `failures` failures.
+    static func retryDelay(failures: Int) -> TimeInterval {
+        min(300, pow(2, Double(max(1, min(failures, 8)))) * 5)
+    }
+
+    private func noteFailure(_ url: URL) {
+        let n = (failures[url] ?? 0) + 1
+        if n >= Self.maxFailures {
+            failures.removeValue(forKey: url)
+            retryAt.removeValue(forKey: url)
+            misses.insert(url)
+        } else {
+            failures[url] = n
+            misses.insert(url)
+            retryAt[url] = now().addingTimeInterval(Self.retryDelay(failures: n))
+        }
+    }
+
+    /// Decode within the pixel caps + write-through + disk prune.
+    /// Runs off the main thread.
+    nonisolated private static func prepare(data: Data, file: URL?,
+                                            directory: URL?) -> NSImage? {
+        guard let image = thumbnail(data: data) else { return nil }
+        if let file, let directory {
+            try? data.write(to: file, options: .atomic)
+            prune(directory: directory)
+        }
+        return image
+    }
+
+    /// Source image within caps, downscaled to a menu/tile-sized
+    /// thumbnail (bounded memory whatever the CDN serves).
+    nonisolated static func thumbnail(data: Data) -> NSImage? {
+        guard let src = CGImageSourceCreateWithData(data as CFData, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+              let w = props[kCGImagePropertyPixelWidth] as? Int,
+              let h = props[kCGImagePropertyPixelHeight] as? Int,
+              w > 0, h > 0, w <= maxDimension, h <= maxDimension,
+              w * h <= maxPixels
+        else { return nil }
+        let opts = [kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceThumbnailMaxPixelSize: 256] as CFDictionary
+        guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts) else { return nil }
+        let image = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+        return image.isValid ? image : nil
+    }
+
+    /// Evict oldest files past the disk budget (off-main only).
+    nonisolated private static func prune(directory: URL) {
+        let fm = FileManager.default
+        guard let urls = try? fm.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: [.creationDateKey, .fileSizeKey],
+            options: .skipsHiddenFiles) else { return }
+        var total = 0
+        var dated: [(URL, Date, Int)] = []
+        for u in urls {
+            guard let v = try? u.resourceValues(forKeys: [.creationDateKey, .fileSizeKey]),
+                  v.isRegularFile ?? true else { continue }
+            let size = v.fileSize ?? 0
+            total += size
+            dated.append((u, v.creationDate ?? .distantPast, size))
+        }
+        guard urls.count > maxDiskFiles || total > maxDiskBytes else { return }
+        var remaining = urls.count
+        var bytes = total
+        for (u, _, size) in dated.sorted(by: { $0.1 < $1.1 }) {
+            guard remaining > maxDiskFiles || bytes > maxDiskBytes else { break }
+            try? fm.removeItem(at: u)
+            remaining -= 1
+            bytes -= size
+        }
+    }
+
+    /// Drop everything named by `urls` (manifest changed or removed):
+    /// memory, misses, backoff, paint set and files.
+    func invalidate(_ urls: Set<URL>) {
+        for url in urls {
+            memory.removeValue(forKey: url)
+            memoryOrder.removeAll { $0 == url }
+            misses.remove(url)
+            failures.removeValue(forKey: url)
+            retryAt.removeValue(forKey: url)
+            landed.remove(url)
+            if let file = file(url) { try? FileManager.default.removeItem(at: file) }
+        }
+    }
 
     /// A menu-sized copy (menus draw an image at its own size).
     func menuImage(_ url: URL?) -> NSImage? {
@@ -115,8 +268,7 @@ final class AppIconCache {
         return directory.appendingPathComponent(name)
     }
 
-    /// Anonymous GET: no cookies, no URL cache, no credentials, no
-    /// headers added.
+    /// Anonymous session: no cookies, no URL cache, no credentials.
     nonisolated static let session: URLSession = {
         let c = URLSessionConfiguration.ephemeral
         c.httpCookieStorage = nil
@@ -128,10 +280,25 @@ final class AppIconCache {
         return URLSession(configuration: c)
     }()
 
+    /// Anonymous GET: no cookies, no URL cache, no credentials, no
+    /// headers added. Enforces the byte cap while streaming (the body
+    /// never buffers past `maxBytes + 1`).
     @Sendable nonisolated static func anonymousFetch(_ url: URL) async -> Data? {
         guard url.scheme == "https" else { return nil }
-        guard let (data, response) = try? await session.data(from: url),
-              let http = response as? HTTPURLResponse, http.statusCode == 200 else { return nil }
+        let request = URLRequest(url: url)
+        guard let (bytes, response) = try? await session.bytes(for: request),
+              let http = response as? HTTPURLResponse, http.statusCode == 200,
+              http.expectedContentLength <= Int64(maxBytes) else { return nil }
+        var data = Data()
+        data.reserveCapacity(256 * 1024)
+        do {
+            for try await byte in bytes.prefix(maxBytes + 1) {
+                data.append(byte)
+            }
+        } catch {
+            return nil
+        }
+        guard data.count <= maxBytes else { return nil }
         return data
     }
 }

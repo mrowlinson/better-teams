@@ -664,10 +664,14 @@ public final class CallSession {
             if shareSub == nil {
                 shareSub = app.screenShare.$session.sink { [weak self] s in self?.mirror(sharing: s.phase.isLive) }
             }
+            // P2-B10: the start binds this call as the run owner, so a
+            // later teardown stops only our own run. The stop/start
+            // decision itself is `shareToggleWantsStop` (a pending pick
+            // also stops — the tap owns the whole bring-up).
             if Self.shareToggleWantsStop(sharing: sharing, phase: app.screenShare.phase) {
                 app.screenShare.stop()
             } else {
-                app.screenShare.start()
+                app.screenShare.start(owner: self)
             }
         } else {
             mirror(sharing: !sharing)
@@ -742,10 +746,12 @@ public final class CallSession {
         if live {
             store?.cameraHook = nil
             if store?.cameraOn == true { store?.setCameraOn(false) }
-            // Unconditional: a pending pick/bring-up (not yet live, so
-            // `sharing` is false) must die with the call — stop() is a
-            // safe no-op when idle.
-            model?.app?.screenShare.stop()
+            // P2-B10: stop our own share run — including a picker or
+            // bring-up that is pending but not yet live (mirrored
+            // `sharing` is live-only, so gating on it would leak the
+            // pending run). Owned: another call's run is left alone
+            // (an unconditional stop would kill it).
+            model?.app?.screenShare.stopIfOwned(by: self)
         } else if video, store?.cameraOn == true {
             store?.setCameraOn(false) // demo: the next call starts camera-off
         }

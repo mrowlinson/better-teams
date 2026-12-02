@@ -514,23 +514,28 @@ final class TeamsSection: SectionProvider, InspectorCapable {
         guard m.app != nil else { return .disabled }
         let ch = channelTarget(arg, m)
         let team = teamTarget(arg, m)
+        // msg-s2a: mutations need a signed-in session; reads and
+        // navigation stay available on cached rows.
+        let live = m.app?.mutationsAllowed == true
         switch c {
         // Joining and creating need the service: off while offline.
-        case TeamsCommands.joinOrCreate: return CommandValidation(enabled: m.connection != .offline)
+        case TeamsCommands.joinOrCreate: return CommandValidation(enabled: live && m.connection != .offline)
         case TeamsCommands.createChannel:
-            return CommandValidation(enabled: team != nil && m.connection != .offline)
+            return CommandValidation(enabled: live && team != nil && m.connection != .offline)
         case TeamsCommands.manageMembers, TeamsCommands.markTeamRead:
-            return CommandValidation(enabled: team != nil)
-        case TeamsCommands.markChannelRead, TeamsCommands.notifications, TeamsCommands.copyLink:
+            return CommandValidation(enabled: live && team != nil)
+        case TeamsCommands.markChannelRead, TeamsCommands.notifications:
+            return CommandValidation(enabled: live && ch != nil)
+        case TeamsCommands.copyLink:
             return CommandValidation(enabled: ch != nil)
         case TeamsCommands.pinChannel:
             guard let ch else { return .disabled }
-            return CommandValidation(enabled: true, title: prefs(m).isPinned(ch) ? "Unpin Channel" : "Pin Channel")
+            return CommandValidation(enabled: live, title: prefs(m).isPinned(ch) ? "Unpin Channel" : "Pin Channel")
         case TeamsCommands.hideChannel:
             guard let ch else { return .disabled }
-            return CommandValidation(enabled: true, title: prefs(m).isHidden(ch) ? "Show Channel" : "Hide Channel")
+            return CommandValidation(enabled: live, title: prefs(m).isHidden(ch) ? "Show Channel" : "Hide Channel")
         case TeamsCommands.manageChannel:
-            return CommandValidation(enabled: ch != nil)
+            return CommandValidation(enabled: live && ch != nil)
         case TeamsCommands.channelEmail:
             let email = ch.flatMap { TeamsListPane.locate($0, in: m.app?.teams.teams ?? [])?.1.email }
             return CommandValidation(enabled: !(email ?? "").isEmpty)
@@ -539,35 +544,37 @@ final class TeamsSection: SectionProvider, InspectorCapable {
                   let teams = m.app?.teams else { return .disabled }
             let allowed = teams.permission(c == TeamsCommands.editChannel ? .edit : .delete,
                                            teamID: team.teamId, channelID: ch).isAllowed
-            return CommandValidation(enabled: allowed && m.connection != .offline)
+            return CommandValidation(enabled: live && allowed && m.connection != .offline)
         case TeamsCommands.archiveChannel:
             guard let ch, let (team, channel) = TeamsListPane.locate(ch, in: m.app?.teams.teams ?? []),
                   let teams = m.app?.teams else { return .disabled }
             let allowed = teams.permission(.archive, teamID: team.teamId, channelID: ch).isAllowed
-            return CommandValidation(enabled: allowed && m.connection != .offline,
+            return CommandValidation(enabled: live && allowed && m.connection != .offline,
                                      title: channel.isArchived == true ? "Unarchive Channel…" : "Archive Channel…")
-        case TeamsCommands.openChannelWindow, TeamsCommands.channelWorkflows:
+        case TeamsCommands.openChannelWindow:
             return CommandValidation(enabled: ch != nil)
+        case TeamsCommands.channelWorkflows:
+            return CommandValidation(enabled: live && ch != nil)
         case TeamsCommands.moveChannelToSection:
-            return CommandValidation(enabled: ch != nil && !m.graph.chats.folders.folders.isEmpty)
+            return CommandValidation(enabled: live && ch != nil && !m.graph.chats.folders.folders.isEmpty)
         case TeamsCommands.hideTeam:
             guard let team else { return .disabled }
-            return CommandValidation(enabled: true, title: prefs(m).isHidden(team) ? "Show Team" : "Hide Team")
+            return CommandValidation(enabled: live, title: prefs(m).isHidden(team) ? "Show Team" : "Hide Team")
         case TeamsCommands.teamLink:
             return CommandValidation(enabled: team != nil)
         case TeamsCommands.manageTags:
             guard let team, let teams = m.app?.teams else { return .disabled }
-            return CommandValidation(enabled: teams.canAdminTeam(teamID: team))
+            return CommandValidation(enabled: live && teams.canAdminTeam(teamID: team))
         case TeamsCommands.editTeam, TeamsCommands.deleteTeam:
             guard let team, let teams = m.app?.teams else { return .disabled }
-            return CommandValidation(enabled: teams.canAdminTeam(teamID: team) && m.connection != .offline)
+            return CommandValidation(enabled: live && teams.canAdminTeam(teamID: team) && m.connection != .offline)
         case TeamsCommands.archiveTeam:
             guard let team, let teams = m.app?.teams,
                   let row = teams.teams.first(where: { $0.teamId == team }) else { return .disabled }
-            return CommandValidation(enabled: teams.canAdminTeam(teamID: team) && m.connection != .offline,
+            return CommandValidation(enabled: live && teams.canAdminTeam(teamID: team) && m.connection != .offline,
                                      title: row.isArchived == true ? "Restore Team…" : "Archive Team…")
         case TeamsCommands.leaveTeam:
-            return CommandValidation(enabled: team != nil && m.connection != .offline)
+            return CommandValidation(enabled: live && team != nil && m.connection != .offline)
         default:
             return .disabled
         }

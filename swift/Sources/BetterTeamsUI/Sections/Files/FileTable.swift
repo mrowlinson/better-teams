@@ -24,14 +24,19 @@ public struct FileTable: View {
             switch scope {
             case .conversation(let ref):
                 ConversationFiles(store: app.shared, chatID: ref,
-                                  name: model.graph.chats.chats.first { $0.id == ref }?.name ?? "")
+                                  name: model.graph.chats.chats.first { $0.id == ref }?.name ?? "",
+                                  scope: scope)
             case .channel(_, let channel):
                 ConversationFiles(store: app.shared, chatID: channel,
-                                  name: FilesSection.channelName(channel, app.teams.teams))
-            case .source:
+                                  name: FilesSection.channelName(channel, app.teams.teams),
+                                  scope: scope)
+            case .source(let key):
+                // The requested source, not the selected one: a
+                // deep link names its own source to display.
                 if let files = model.provider(.files) as? FilesSection {
                     FilesDetailPane(unified: app.unifiedFiles, library: files.library, transfers: app.transfers,
-                                    teams: app.teams, section: files)
+                                    teams: app.teams, section: files,
+                                    pinnedSource: FilesSource(key: key))
                 }
             }
         } else {
@@ -46,14 +51,21 @@ private struct ConversationFiles: View {
     @ObservedObject var store: SharedFilesStore
     let chatID: String
     let name: String
+    /// The requesting scope: channel tabs stamp channel rows (not chat).
+    let scope: FileScope
     @State private var selection: Set<String> = []
     @Environment(\.windowModel) private var model
 
     var body: some View {
         let current = store.chatID == chatID
+        let channel: Bool = {
+            if case .channel = scope { return true }
+            return false
+        }()
         let items = current
             ? store.files.map {
-                FileItem.remote(UnifiedFileRow(file: $0, source: .chat, sourceName: name, sourceID: chatID))
+                FileItem.remote(UnifiedFileRow(file: $0, source: channel ? .channel : .chat,
+                                               sourceName: name, sourceID: chatID))
             }
             : []
         let state = current

@@ -66,7 +66,8 @@ final class CopilotSection: SectionProvider {
         switch c {
         case CopilotCommands.newChat:
             guard m.nav.section == section, m.nav.search == nil else { return .disabled }
-            return CommandValidation(enabled: true)
+            // msg-s2a: no new Copilot threads from cached rows.
+            return CommandValidation(enabled: m.app?.mutationsAllowed == true)
         case CopilotCommands.stop:
             guard m.nav.section == section, m.nav.search == nil,
                   let copilot = m.app?.copilot, copilot.streaming else { return .disabled }

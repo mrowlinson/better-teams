@@ -1081,7 +1081,7 @@ public enum CoreReads {
         }
         let data = try chatGET(
             url, code: "mentions", skype: skype, http: ctx.http)
-        return ChatListSeed.parseMentionActivity(data)
+        return try ChatListSeed.parseMentionActivity(data)
     }
 
     /// The Activity feed: newest 50 `48:notifications` items as rows

@@ -88,8 +88,8 @@ final class ExternChatTests: XCTestCase {
     func testGroupWithExternalRefusesOneToOneOnly() async {
         defer { RichMediaCache.memoryOnly = false } // process-global (demo AppState sets it)
         let app = AppState(args: ["--demo"])
-        let ok = await app.openNewChat(people: [internalPerson(), federatedPerson()], topic: nil)
-        XCTAssertFalse(ok)
+        let id = await app.openNewChat(people: [internalPerson(), federatedPerson()], topic: nil)
+        XCTAssertNil(id)
         XCTAssertEqual(app.newChatError, "External contacts can only be messaged 1:1.")
     }
 
@@ -97,8 +97,8 @@ final class ExternChatTests: XCTestCase {
         defer { RichMediaCache.memoryOnly = false } // process-global (demo AppState sets it)
         let app = AppState(args: ["--demo"])
         let person = federatedPerson()
-        let ok = await app.openNewChat(people: [person], topic: nil)
-        XCTAssertTrue(ok)
+        let id = await app.openNewChat(people: [person], topic: nil)
+        XCTAssertEqual(id, PersonChat.demoChatID(for: person))
         XCTAssertEqual(app.openChatID, PersonChat.demoChatID(for: person))
     }
 

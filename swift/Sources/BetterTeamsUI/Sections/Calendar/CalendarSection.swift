@@ -313,9 +313,12 @@ final class CalendarSection: SectionProvider, InspectorCapable {
 
     func validate(_ c: CommandID, arg: String?, _ m: WindowModel) -> CommandValidation {
         guard m.app != nil else { return .disabled }
+        // msg-s2a: writes/joins need a signed-in session; week
+        // navigation and reads stay available on cached rows.
+        let live = m.app?.mutationsAllowed == true
         switch c {
         case CalendarCommands.newMeeting, CalendarCommands.joinWithLink, CalendarCommands.meetNow:
-            return .enabled
+            return CommandValidation(enabled: live)
         case CalendarCommands.previousWeek, CalendarCommands.nextWeek, CalendarCommands.viewMode:
             return CommandValidation(enabled: here(m))
         case CalendarCommands.today:
@@ -327,7 +330,7 @@ final class CalendarSection: SectionProvider, InspectorCapable {
             default: return CommandValidation(enabled: !week.dayKeys.contains(week.dayKey(now)))
             }
         case CalendarCommands.join:
-            return .enabled
+            return CommandValidation(enabled: live)
         case CalendarCommands.copyJoinLink:
             guard here(m), let meeting = Self.selectedMeeting(m) else { return .disabled }
             return CommandValidation(enabled: meeting.joinURL?.isEmpty == false)
@@ -337,7 +340,7 @@ final class CalendarSection: SectionProvider, InspectorCapable {
             return CommandValidation(enabled: Self.target(arg, m) != nil)
         case CalendarCommands.cancelMeeting:
             guard here(m), let meeting = Self.selectedMeeting(m) else { return .disabled }
-            return CommandValidation(enabled: Self.isOrganizer(meeting, m))
+            return CommandValidation(enabled: live && Self.isOrganizer(meeting, m))
         default:
             return .disabled
         }

@@ -272,20 +272,29 @@ public enum TeamsFrameSSO {
     }
 
     /// Bootstrap with a timeout: the frame must never hang on cookie I/O
-    /// (a wedged cookie store would pin the window on the spinner). A
-    /// timed-out bootstrap still aborts its late writes (S2) — only the
-    /// gate moves on; no cookie lands after logout or switch.
+    /// (a wedged cookie store would pin the window on the spinner).
+    /// P2-B09: the timeout ALSO invalidates the copy loop — the
+    /// `isCurrent` handed to the bootstrap is false once the timeout
+    /// fires, so no cookie lands after timeout, logout or switch; only
+    /// the gate moves on. (Previously the comment claimed this while the
+    /// code kept copying after the timeout.)
     @MainActor
     public static func bootstrapWithTimeout(
         into target: WKWebsiteDataStore, seconds: Double,
         isCurrent: @Sendable @escaping () -> Bool = { true }
     ) async -> (copied: Int, timedOut: Bool) {
-        final class Box: @unchecked Sendable { var done = false }
+        final class Box: @unchecked Sendable {
+            var done = false
+            var timedOut = false
+        }
         let box = Box()
+        // P2-B09: after the timeout, the copy op is dead even though its
+        // Task is still running — every further write is refused.
+        let live: @Sendable () -> Bool = { !box.timedOut && isCurrent() }
         return await withCheckedContinuation { cont in
             Task { @MainActor in
                 let n = await TeamsFrameSSO.bootstrap(
-                    into: target, isCurrent: isCurrent)
+                    into: target, isCurrent: live)
                 if !box.done {
                     box.done = true
                     cont.resume(returning: (n, false))
@@ -294,6 +303,7 @@ public enum TeamsFrameSSO {
             DispatchQueue.main.asyncAfter(deadline: .now() + seconds) {
                 if !box.done {
                     box.done = true
+                    box.timedOut = true
                     print("[teams-frame] sso bootstrap TIMEOUT after \(seconds)s, proceeding")
                     cont.resume(returning: (0, true))
                 }
@@ -323,19 +333,32 @@ public enum TeamsFrameSSO {
     /// host jar the web views actually use (B09 — these had different
     /// identifiers, so removal cleared the wrong one). Also drops the
     /// persisted store identifier and migration flags for the profile.
-    /// Unknown/missing profile data = success.
+    /// Unknown/missing profile data = success. Main-actor: WebKit website
+    /// data APIs are main-thread-only. Awaiting them from a nonisolated
+    /// context runs them on the cooperative pool, which WebKit kills with
+    /// a WTFCrash (`crashDueToApplicationCallingMainThreadOnlyWebKitAPI
+    /// FromBackgroundThread`) — observed as a traceless test-runner death.
+    @MainActor
     public static func removeAccountData(profile: String) async {
         for id in [TeamsFrameConfig.dataStoreIdentifier(for: profile),
                    TeamsFrameConfig.webStoreIdentifier(for: profile)] {
-            let store = WKWebsiteDataStore(forIdentifier: id)
-            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-                store.removeData(
-                    ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(),
-                    modifiedSince: .distantPast) { cont.resume() }
-            }
+            await removeWebsiteData(WKWebsiteDataStore(forIdentifier: id))
         }
         UserDefaults.standard.removeObject(forKey: "bt.webStore.\(profile)")
         UserDefaults.standard.removeObject(forKey: "bt.webStore.ssoMigrated.\(profile)")
+    }
+
+    /// Remove all website data for an already-open store handle. Prefer
+    /// this over `removeAccountData` when a live handle exists: it keeps
+    /// the deletion on the same handle that owns the session. Main-actor
+    /// for the same WebKit thread-affinity reason as `removeAccountData`.
+    @MainActor
+    public static func removeWebsiteData(_ store: WKWebsiteDataStore) async {
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            store.removeData(
+                ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(),
+                modifiedSince: .distantPast) { cont.resume() }
+        }
     }
 }
 
@@ -425,11 +448,26 @@ public struct TeamsFrameApp: Codable, Equatable, Identifiable {
     public var effectiveCrop: TeamsFrameCrop { crop ?? .v0 }
 }
 
-/// JSON-in-UserDefaults store. Missing/corrupt/empty → seed (one
-/// placeholder entry, no real org URLs — owner pastes real entity links).
+/// JSON-in-UserDefaults store, namespaced per account (P2-B09): one
+/// account's pasted org entity links and switcher pick are never visible
+/// to another account. Missing/corrupt/empty → seed (one placeholder
+/// entry, no real org URLs — owner pastes real entity links).
 public enum TeamsFrameRegistry {
     public static let appsKey = "teamsFrameApps"
     public static let selectedAppKey = "teamsFrameSelectedAppID"
+
+    /// Per-account persistence keys. Nil/empty account → the legacy
+    /// global keys (read-only fallback so a pre-scope install keeps its
+    /// library once, under the first account that binds).
+    public static func appsKey(for accountID: String?) -> String {
+        guard let accountID, !accountID.isEmpty else { return appsKey }
+        return "\(appsKey).\(accountID)"
+    }
+
+    public static func selectedAppKey(for accountID: String?) -> String {
+        guard let accountID, !accountID.isEmpty else { return selectedAppKey }
+        return "\(selectedAppKey).\(accountID)"
+    }
 
     public static let seedApps = [
         TeamsFrameApp(
@@ -438,29 +476,49 @@ public enum TeamsFrameRegistry {
             entityURL: "https://teams.microsoft.com/l/entity/<APP_ENTITY_ID>?label=Sample")
     ]
 
-    public static func loadApps(defaults: UserDefaults) -> [TeamsFrameApp] {
-        guard let data = defaults.data(forKey: appsKey),
-              let apps = try? JSONDecoder().decode([TeamsFrameApp].self, from: data),
-              !apps.isEmpty
-        else { return seedApps }
-        return apps
-    }
-
-    public static func saveApps(_ apps: [TeamsFrameApp], defaults: UserDefaults) {
-        guard let data = try? JSONEncoder().encode(apps) else { return }
-        defaults.set(data, forKey: appsKey)
-    }
-
-    public static func loadSelectedID(defaults: UserDefaults) -> String? {
-        defaults.string(forKey: selectedAppKey)
-    }
-
-    public static func saveSelectedID(_ id: String?, defaults: UserDefaults) {
-        if let id {
-            defaults.set(id, forKey: selectedAppKey)
-        } else {
-            defaults.removeObject(forKey: selectedAppKey)
+    public static func loadApps(defaults: UserDefaults, accountID: String? = nil) -> [TeamsFrameApp] {
+        if let data = defaults.data(forKey: appsKey(for: accountID)),
+           let apps = try? JSONDecoder().decode([TeamsFrameApp].self, from: data),
+           !apps.isEmpty
+        {
+            return apps
         }
+        // One-time fallback: adopt the pre-scope global library instead
+        // of stranding it (never written back globally).
+        if accountID != nil,
+           let data = defaults.data(forKey: appsKey),
+           let apps = try? JSONDecoder().decode([TeamsFrameApp].self, from: data),
+           !apps.isEmpty
+        {
+            return apps
+        }
+        return seedApps
+    }
+
+    public static func saveApps(_ apps: [TeamsFrameApp], defaults: UserDefaults, accountID: String? = nil) {
+        guard let data = try? JSONEncoder().encode(apps) else { return }
+        defaults.set(data, forKey: appsKey(for: accountID))
+    }
+
+    public static func loadSelectedID(defaults: UserDefaults, accountID: String? = nil) -> String? {
+        defaults.string(forKey: selectedAppKey(for: accountID))
+            ?? (accountID != nil ? defaults.string(forKey: selectedAppKey) : nil)
+    }
+
+    public static func saveSelectedID(_ id: String?, defaults: UserDefaults, accountID: String? = nil) {
+        let key = selectedAppKey(for: accountID)
+        if let id {
+            defaults.set(id, forKey: key)
+        } else {
+            defaults.removeObject(forKey: key)
+        }
+    }
+
+    /// Account removal: drop that account's library + pick so nothing
+    /// personal survives it.
+    public static func removeAccount(_ accountID: String, defaults: UserDefaults) {
+        defaults.removeObject(forKey: appsKey(for: accountID))
+        defaults.removeObject(forKey: selectedAppKey(for: accountID))
     }
 }
 
@@ -572,6 +630,21 @@ public final class TeamsFrameStore: ObservableObject {
         }
     }
 
+    /// P2-B09: bind the account's own registry + drop the previous
+    /// account's session-only state. A switch never inherits the old
+    /// custom URL, library, or switcher pick.
+    private func bindAccount(_ accountID: String?) {
+        self.accountID = accountID
+        self.apps = TeamsFrameRegistry.loadApps(
+            defaults: defaults, accountID: accountID)
+        self.selectedAppID = TeamsFrameRegistry.loadSelectedID(
+            defaults: defaults, accountID: accountID)
+        if let id = selectedAppID, !apps.contains(where: { $0.id == id }) {
+            selectedAppID = nil
+        }
+        customURLString = nil
+    }
+
     public var keepAliveMinutes: Int {
         TeamsFrameConfig.keepAliveMinutes(defaults: defaults)
     }
@@ -595,10 +668,11 @@ public final class TeamsFrameStore: ObservableObject {
 
     /// Switcher pick: persist selection, clear any custom URL override.
     /// The SAME webview navigates (updateNSView) — session kept, no re-auth.
+    /// P2-B09: persisted under the bound account only.
     public func selectApp(id: String?) {
         selectedAppID = id
         customURLString = nil
-        TeamsFrameRegistry.saveSelectedID(id, defaults: defaults)
+        TeamsFrameRegistry.saveSelectedID(id, defaults: defaults, accountID: accountID)
         if let app = selectedApp {
             print("[teams-frame] app selected: \(app.label)")
         }
@@ -618,27 +692,31 @@ public final class TeamsFrameStore: ObservableObject {
 
     /// Surface entry: (re)build the store, cancel pending destroy.
     /// The CLI launch URL applies once (first appear); later appears keep
-    /// the user's switcher pick. The SSO bootstrap (one-way cookie copy)
-    /// runs before the webview loads; the window gates creation on
-    /// `ssoReady`. S2: the store is per-account — a different account
-    /// rebuilds it, and the bootstrap aborts when the account is gone.
+    /// the user's switcher pick. P2-B09: the one-way SSO copy runs before
+    /// the webview loads (once per install, claimed in `migrateSSO`); the
+    /// window gates creation on `ssoReady`. S2: the store is per-account
+    /// — a different account rebuilds it, and the bootstrap aborts when
+    /// the account is gone. P2-B09: a different account also rebinds the
+    /// registry and drops the old custom URL.
     public func activate(accountID: String, launchURL: String? = nil) {
         timer?.invalidate()
         timer = nil
         keepAliveArmed = false
         suspended = false
+        let token = gate.claim()
+        if dataStore == nil || self.accountID != accountID {
+            bindAccount(accountID)
+            dataStore = WKWebsiteDataStore(
+                forIdentifier: TeamsFrameConfig.dataStoreIdentifier(
+                    for: accountID))
+        }
+        // After the account bind (which drops the old custom URL), so a
+        // first-appear deep link survives its own account's bind.
         if !launchURLApplied {
             launchURLApplied = true
             if let launch = launchURL, launch != TeamsFrameConfig.defaultURL {
                 customURLString = launch
             }
-        }
-        let token = gate.claim()
-        if dataStore == nil || self.accountID != accountID {
-            self.accountID = accountID
-            dataStore = WKWebsiteDataStore(
-                forIdentifier: TeamsFrameConfig.dataStoreIdentifier(
-                    for: accountID))
         }
         if !alive { alive = true }
         print("[teams-frame] activate (keepAlive \(keepAliveMinutes) min)")
@@ -660,6 +738,7 @@ public final class TeamsFrameStore: ObservableObject {
     /// Account switch (or sign-out with nil): drop the current store
     /// reference, invalidate inflight bootstraps, bind the next account.
     /// The next activate builds that account's own website data store.
+    /// P2-B09: also rebinds the registry and drops the old custom URL.
     public func resetForAccount(_ profileID: String?) {
         _ = gate.claim()
         timer?.invalidate()
@@ -672,18 +751,46 @@ public final class TeamsFrameStore: ObservableObject {
         popup = nil
         ssoReady = false
         ssoCookieCount = 0
-        accountID = profileID
+        bindAccount(profileID)
     }
 
     /// Account removal: drop local refs when showing it, and delete its
     /// website data (cookies, storage) so nothing survives the account.
+    /// P2-B09: also purges the account's registry keys. The removal
+    /// itself is awaited by the caller (see the `removeCaches` hook) so
+    /// the account is declared cleared only after WebKit settles.
     public func forgetAccount(_ profileID: String) {
+        // Capture the live handle first (see `forgetAccountSettled`).
+        let live = accountID == profileID ? dataStore : nil
+        dropAccountRefs(profileID)
+        Task { @MainActor [live] in
+            if let live {
+                await TeamsFrameSSO.removeWebsiteData(live)
+            } else {
+                await TeamsFrameSSO.removeAccountData(profile: profileID)
+            }
+        }
+    }
+
+    /// P2-B09: awaitable twin of the removal half of `forgetAccount` for
+    /// callers that must settle WebKit writes before declaring cleared.
+    public func forgetAccountSettled(_ profileID: String) async {
+        // No lazy-init side effect: `dataStore` is non-nil exactly while
+        // this store is bound to the profile being forgotten.
+        let live = accountID == profileID ? dataStore : nil
+        if let live {
+            await TeamsFrameSSO.removeWebsiteData(live)
+        } else {
+            await TeamsFrameSSO.removeAccountData(profile: profileID)
+        }
+        dropAccountRefs(profileID)
+    }
+
+    private func dropAccountRefs(_ profileID: String) {
         if accountID == profileID {
             resetForAccount(nil)
         }
-        Task {
-            await TeamsFrameSSO.removeAccountData(profile: profileID)
-        }
+        TeamsFrameRegistry.removeAccount(profileID, defaults: defaults)
     }
 
     /// Surface exit: suspend the hidden webview now, then destroy now (0)
@@ -740,7 +847,7 @@ public final class TeamsFrameStore: ObservableObject {
     public func addApp(_ app: TeamsFrameApp) {
         apps.removeAll { $0.id == app.id }
         apps.append(app)
-        TeamsFrameRegistry.saveApps(apps, defaults: defaults)
+        TeamsFrameRegistry.saveApps(apps, defaults: defaults, accountID: accountID)
         selectApp(id: app.id)
         print("[teams-frame] app added: \(app.label)")
     }
@@ -752,10 +859,10 @@ public final class TeamsFrameStore: ObservableObject {
         if apps.isEmpty {
             apps = TeamsFrameRegistry.seedApps
         }
-        TeamsFrameRegistry.saveApps(apps, defaults: defaults)
+        TeamsFrameRegistry.saveApps(apps, defaults: defaults, accountID: accountID)
         if selectedAppID == id {
             selectedAppID = nil
-            TeamsFrameRegistry.saveSelectedID(nil, defaults: defaults)
+            TeamsFrameRegistry.saveSelectedID(nil, defaults: defaults, accountID: accountID)
         }
         print("[teams-frame] app removed: \(id) (\(apps.count) left)")
     }
@@ -764,7 +871,7 @@ public final class TeamsFrameStore: ObservableObject {
     public func updateCrop(id: String, crop: TeamsFrameCrop?) {
         guard let i = apps.firstIndex(where: { $0.id == id }) else { return }
         apps[i].crop = crop
-        TeamsFrameRegistry.saveApps(apps, defaults: defaults)
+        TeamsFrameRegistry.saveApps(apps, defaults: defaults, accountID: accountID)
         if let crop {
             print("[teams-frame] crop override \(id): left=\(Int(crop.left)) top=\(Int(crop.top))")
         } else {

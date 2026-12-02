@@ -2,6 +2,7 @@
 // §6.2 Notes tab, §6.7 OneNote). Shared by the conversation Notes tab
 // and the OneNote app; each passes its own `NotesStore`.
 import AppKit
+import CryptoKit
 import OstMacCore
 import SwiftUI
 
@@ -127,11 +128,66 @@ struct NotesPageView: View {
     }
 }
 
+/// Page append drafts, keyed by page: navigating keeps each page's
+/// unsent text, a submit always names the page on screen (never another
+/// page's draft after a navigation elsewhere), and a draft clears only
+/// when its own write lands. Pure for tests; the view mirrors the
+/// store's appending/error/selection into it.
+struct NotesDraftTracker {
+    private(set) var drafts: [String: String] = [:]
+    /// The text each in-flight write carried: text typed while a write
+    /// runs is never dropped by that write's success.
+    private(set) var submitted: [String: String] = [:]
+    private(set) var pending: String?
+
+    func draft(for pageID: String) -> String { drafts[pageID] ?? "" }
+
+    mutating func edit(pageID: String, text: String) { drafts[pageID] = text }
+
+    /// The text to send, or nil when there is nothing sendable (blank,
+    /// a write running, or the page is no longer selected).
+    mutating func submit(pageID: String, selectedPageID: String?,
+                         appending: Bool) -> String? {
+        let text = drafts[pageID] ?? ""
+        guard NotesAppendBar.canAppend(text, appending: appending),
+              pageID == selectedPageID else { return nil }
+        submitted[pageID] = text
+        pending = pageID
+        return text
+    }
+
+    /// A synchronously accepted write (demo): the text already landed.
+    mutating func noteSyncAccepted(pageID: String, selectedPageID: String?,
+                                  error: String?) {
+        guard error == nil, selectedPageID == pageID else { return }
+        drafts.removeValue(forKey: pageID)
+        submitted.removeValue(forKey: pageID)
+        if pending == pageID { pending = nil }
+    }
+
+    /// The store's `appending` settled: clear only the write's own text
+    /// on its own success; a failure or a scope move keeps the draft
+    /// (the bar shows the error).
+    mutating func noteAppendSettled(appending: Bool, error: String?,
+                                    selectedPageID: String?) {
+        guard !appending, let p = pending else { return }
+        pending = nil
+        if error == nil, selectedPageID == p, drafts[p] == submitted[p] {
+            drafts.removeValue(forKey: p)
+        }
+        submitted.removeValue(forKey: p)
+    }
+
+    /// The selection moved: the in-flight write is dropped by the store,
+    /// so its outcome must clear nothing (the draft stays).
+    mutating func noteSelectionChanged() { pending = nil }
+}
+
 /// Page title + rendered body (scrolls), then the Append bar.
 private struct NotesPageBody: View {
     @ObservedObject var store: NotesStore
     let page: NotePageResponse
-    @State private var draft = ""
+    @State private var tracker = NotesDraftTracker()
     @Environment(\.contentTextScale) private var scale
 
     var body: some View {
@@ -141,10 +197,29 @@ private struct NotesPageBody: View {
             NotesPageTextView(title: page.title, html: page.html, scale: scale)
                 .accessibilityLabel(page.title)
             Divider()
-            NotesAppendBar(draft: $draft, appending: store.appending, error: store.appendError) {
-                store.append(text: draft)
-                draft = ""
+            NotesAppendBar(draft: Binding(get: { tracker.draft(for: page.id) },
+                                          set: { tracker.edit(pageID: page.id, text: $0) }),
+                           appending: store.appending, error: store.appendError) {
+                submit()
             }
+        }
+        .onChange(of: store.appending) { _, appending in
+            tracker.noteAppendSettled(appending: appending, error: store.appendError,
+                                      selectedPageID: store.selectedPageID)
+        }
+        .onChange(of: store.selectedPageID) { _, _ in tracker.noteSelectionChanged() }
+    }
+
+    private func submit() {
+        guard let text = tracker.submit(pageID: page.id,
+                                        selectedPageID: store.selectedPageID,
+                                        appending: store.appending) else { return }
+        store.append(text: text)
+        if !store.appending {
+            // Synchronous accept (demo): the write already landed.
+            tracker.noteSyncAccepted(pageID: page.id,
+                                     selectedPageID: store.selectedPageID,
+                                     error: store.appendError)
         }
     }
 }
@@ -226,7 +301,9 @@ struct NotesPageTextView: NSViewRepresentable {
     }
 
     func updateNSView(_ scroll: NSScrollView, context: Context) {
-        let key = "\(scale)|\(title)|\(html)"
+        // Short content-hash key (never the full HTML per update); the
+        // render itself is cached by the same key inside NotesRender.
+        let key = NotesRender.cacheKey(title: title, html: html, scale: scale)
         guard context.coordinator.key != key, let tv = scroll.documentView as? NSTextView else { return }
         context.coordinator.key = key
         tv.textStorage?.setAttributedString(NotesRender.page(title: title, html: html, scale: scale))
@@ -236,16 +313,89 @@ struct NotesPageTextView: NSViewRepresentable {
 /// OneNote page rendering for `NotesPageTextView`.
 @MainActor
 enum NotesRender {
+    /// Largest page the importer may chew: larger falls back to plain
+    /// stripped text (caps a hostile or pasted page's import work).
+    static let maxImportBytes = 512 * 1024
+    /// Rendered-page cache size (keyed by content hash + scale).
+    static let cacheLimit = 20
+    private static var cache: [String: NSAttributedString] = [:]
+    private static var cacheOrder: [String] = []
+
+    /// Cache/change key for a page render: a short content hash, never
+    /// the full HTML (the old key copied the whole page on each view
+    /// update).
+    static func cacheKey(title: String, html: String, scale: Double) -> String {
+        let digest = SHA256.hash(data: Data(html.utf8)).prefix(8)
+            .map { String(format: "%02x", $0) }.joined()
+        return "\(scale)|\(title)|\(digest)"
+    }
+
+    /// Strip remote/active content before the AppKit import: images,
+    /// frames, media, scripts, styles, forms and event-handler
+    /// attributes. The importer must never fetch a remote resource;
+    /// headings, lists, tables, to-dos, text and links survive. Pure.
+    static func sanitized(html: String) -> String {
+        var s = html
+        for pattern in [
+            "<script\\b[^>]*>[\\s\\S]*?</script\\s*>",
+            "<style\\b[^>]*>[\\s\\S]*?</style\\s*>",
+            "<iframe\\b[^>]*>[\\s\\S]*?</iframe\\s*>",
+            "<object\\b[^>]*>[\\s\\S]*?</object\\s*>",
+            "<embed\\b[^>]*>",
+            "<img\\b[^>]*>",
+            "<video\\b[^>]*>[\\s\\S]*?</video\\s*>",
+            "<audio\\b[^>]*>[\\s\\S]*?</audio\\s*>",
+            "<picture\\b[^>]*>[\\s\\S]*?</picture\\s*>",
+            "<source\\b[^>]*>",
+            "<link\\b[^>]*>",
+            "<meta\\b[^>]*>",
+            "<base\\b[^>]*>",
+            "<form\\b[^>]*>[\\s\\S]*?</form\\s*>",
+            "<input\\b[^>]*>",
+            "<button\\b[^>]*>[\\s\\S]*?</button\\s*>",
+        ] {
+            s = s.replacingOccurrences(of: pattern, with: "",
+                                       options: [.regularExpression, .caseInsensitive])
+        }
+        s = s.replacingOccurrences(of: "\\s+on\\w+\\s*=\\s*(\"[^\"]*\"|'[^']*'|[^\\s>]+)",
+                                   with: "", options: [.regularExpression, .caseInsensitive])
+        return s
+    }
+
     /// OneNote page HTML → attributed text for `NotesPageTextView`:
     /// system font at the app's text size, label colors (so dark mode
     /// reads), OneNote to-do tags as check boxes, hairline table grid.
+    ///
+    /// Sanitized local-only formatting (no external loads), capped
+    /// work, cached by content hash + scale; AppKit-required import
+    /// stays on the main actor with the caller.
     static func page(title: String, html: String, scale: Double) -> NSAttributedString {
+        let key = cacheKey(title: title, html: html, scale: scale)
+        if let hit = cache[key] { return hit }
+        let rendered = render(title: title, html: sanitized(html: html), scale: scale)
+        cache[key] = rendered
+        cacheOrder.append(key)
+        while cacheOrder.count > cacheLimit, let drop = cacheOrder.first {
+            cacheOrder.removeFirst()
+            cache.removeValue(forKey: drop)
+        }
+        return rendered
+    }
+
+    private static func render(title: String, html: String, scale: Double) -> NSAttributedString {
         let size = 13 * scale
         let out = NSMutableAttributedString(string: title + "\n", attributes: [
             .font: NSFont.systemFont(ofSize: 20 * scale, weight: .semibold),
             .foregroundColor: NSColor.labelColor,
             .paragraphStyle: { let p = NSMutableParagraphStyle(); p.paragraphSpacing = 10 * scale; return p }(),
         ])
+        // Capped work: oversized pages skip the importer (stripped text).
+        guard html.utf8.count <= maxImportBytes else {
+            out.append(NSAttributedString(string: MessageRender.stripTags(html), attributes: [
+                .font: NSFont.systemFont(ofSize: size), .foregroundColor: NSColor.labelColor,
+            ]))
+            return out
+        }
         let css = "<style>body{font-family:-apple-system,'Helvetica Neue';font-size:\(size)px;line-height:1.35}"
             + "h1,h2,h3{font-weight:600;margin:14px 0 4px}h1{font-size:\(size * 1.3)px}"
             + "h2{font-size:\(size * 1.15)px}h3{font-size:\(size)px}"

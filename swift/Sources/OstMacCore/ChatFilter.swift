@@ -393,7 +393,7 @@ public enum KeywordMatch {
     public static let regexPrefix = "re:"
 
     public static func contains(_ text: String, _ keywords: [String]) -> Bool {
-        KeywordMatcher(keywords: keywords).contains(text)
+        KeywordMatcher.cached(keywords: keywords).contains(text)
     }
 
     /// The `re:` entries that can never match (empty pattern or
@@ -430,6 +430,11 @@ public enum KeywordMatch {
 /// entries compile (the rest are dropped); matching scans the
 /// first 4096 input chars. Invalid `re:` entries compile to
 /// nothing (never match — normalizeRules() flags them at load).
+///
+/// `EffectiveRules` is rebuilt per message, so its init takes the
+/// matcher from the shared cache below: identical keyword lists
+/// reuse one compilation, and a rule change compiles once, then
+/// reuses. Use `cached(keywords:)` for any per-event construction.
 public struct KeywordMatcher: Sendable, Equatable {
     /// Max entries compiled (first N win, in list order).
     public static let maxPatterns = 50
@@ -480,5 +485,31 @@ public struct KeywordMatcher: Sendable, Equatable {
             return true
         }
         return false
+    }
+
+    /// Shared compiled matcher for per-event construction
+    /// (EffectiveRules, KeywordMatch.contains): identical keyword
+    /// lists reuse one compilation.
+    public static func cached(keywords: [String]) -> KeywordMatcher {
+        KeywordMatcherCache.shared.matcher(for: keywords)
+    }
+}
+
+/// Lock-guarded compiled-matcher cache: rule changes compile once
+/// (new source list), steady-state messages reuse. Bounded (8
+/// entries): keyword churn cannot grow it without limit.
+private final class KeywordMatcherCache: @unchecked Sendable {
+    static let shared = KeywordMatcherCache()
+    private let lock = NSLock()
+    private var bySources: [[String]: KeywordMatcher] = [:]
+
+    func matcher(for keywords: [String]) -> KeywordMatcher {
+        lock.lock()
+        defer { lock.unlock() }
+        if let hit = bySources[keywords] { return hit }
+        let built = KeywordMatcher(keywords: keywords)
+        if bySources.count >= 8 { bySources.removeAll() }
+        bySources[keywords] = built
+        return built
     }
 }

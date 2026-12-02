@@ -177,6 +177,12 @@ public final class ChannelWorkflowsStore: ObservableObject {
     @Published public private(set) var adding = false
     /// Last action failure (add / toggle / run); the list stays.
     @Published public private(set) var actionError: String?
+    /// Last template-catalog failure; the list still loads. Shown
+    /// separately so a catalog outage never reads as an empty list.
+    @Published public private(set) var templatesError: String?
+    /// Load generation: only the newest load publishes. Action
+    /// generation: a stale action never applies over a newer load.
+    private var generation = 0
 
     public let teamID: String
     public let channelID: String
@@ -195,19 +201,31 @@ public final class ChannelWorkflowsStore: ObservableObject {
     }
 
     public func load() async {
+        generation += 1
+        let gen = generation
         state = .loading
         actionError = nil
+        templatesError = nil
         do {
-            workflows = try await api.list(teamID: teamID, channelID: channelID)
-            // A template-read failure must not wipe the known catalog.
-            if let fresh = try? await api.templates() { templates = fresh }
+            let listed = try await api.list(teamID: teamID, channelID: channelID)
+            guard gen == generation else { return }
+            workflows = listed
+            do {
+                templates = try await api.templates()
+            } catch {
+                // A template-read failure must not wipe the known catalog.
+                templatesError = Self.text(error)
+            }
+            guard gen == generation else { return }
             state = .loaded
         } catch let e as ChannelWorkflowsError {
+            guard gen == generation else { return }
             switch e {
             case .unsupported(let m): state = .unsupported(m)
             case .failed(let m): state = .failed(m)
             }
         } catch {
+            guard gen == generation else { return }
             state = .failed(error.localizedDescription)
         }
     }
@@ -217,9 +235,15 @@ public final class ChannelWorkflowsStore: ObservableObject {
         adding = true
         actionError = nil
         defer { adding = false }
+        let gen = generation
         do {
-            workflows.append(try await api.add(template: template, teamID: teamID, channelID: channelID))
-        } catch { actionError = Self.text(error) }
+            let added = try await api.add(template: template, teamID: teamID, channelID: channelID)
+            guard gen == generation else { return }
+            workflows.append(added)
+        } catch {
+            guard gen == generation else { return }
+            actionError = Self.text(error)
+        }
     }
 
     public func setEnabled(_ enabled: Bool, _ id: String) async {
@@ -235,25 +259,23 @@ public final class ChannelWorkflowsStore: ObservableObject {
         busy.insert(id)
         actionError = nil
         defer { busy.remove(id) }
+        let gen = generation
         do {
             let w = try await op()
+            guard gen == generation else { return }
             if let i = workflows.firstIndex(where: { $0.id == id }) { workflows[i] = w }
         } catch {
+            guard gen == generation else { return }
             actionError = Self.text(error)
-            // A failed run still records its attempt: merge the fresh
-            // rows by ID so newer local state is never clobbered.
-            if let fresh = try? await api.list(teamID: teamID, channelID: channelID) { merge(fresh) }
-        }
-    }
-
-    /// Merge fresh rows by workflow ID (known IDs update in place,
-    /// unknown IDs append); local rows the read omits are kept.
-    private func merge(_ fresh: [ChannelWorkflow]) {
-        for w in fresh {
-            if let i = workflows.firstIndex(where: { $0.id == w.id }) {
-                workflows[i] = w
-            } else {
-                workflows.append(w)
+            // A failed run still records its attempt: merge the failed
+            // row by ID. Never replace the whole list — it may hold
+            // newer local rows (a just-added workflow) the refresh
+            // predates, and unrelated rows must not move.
+            if let fresh = try? await api.list(teamID: teamID, channelID: channelID) {
+                guard gen == generation else { return }
+                for w in fresh where w.id == id {
+                    if let i = workflows.firstIndex(where: { $0.id == id }) { workflows[i] = w }
+                }
             }
         }
     }

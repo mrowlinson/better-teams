@@ -175,8 +175,7 @@ final class FileWindowController: PopOutWindowController {
     /// conversation it was shared in ("" for drive files).
     static func show(_ m: WindowModel, chatID: String, file: SharedFile) {
         guard let app = m.app else { return }
-        let key = FilePopOutStore.key(chatID: chatID.trimmingCharacters(in: .whitespacesAndNewlines),
-                                      fileID: file.id.trimmingCharacters(in: .whitespacesAndNewlines))
+        let key = FilePopOutStore.key(chatID: chatID, file: file)
         if let c = open[key] { c.bringForward(); return }
         _ = app.popOutFile(chatID: chatID, file: file)
         guard app.filePopouts.entry(for: key) != nil else { return }
@@ -192,7 +191,17 @@ final class FileWindowController: PopOutWindowController {
     }
 
     static func window(forFile chatID: String, fileID: String) -> NSWindow? {
-        open[FilePopOutStore.key(chatID: chatID, fileID: fileID)]?.window
+        if let exact = open[FilePopOutStore.key(chatID: chatID, fileID: fileID)] {
+            return exact.window
+        }
+        // Drive-qualified entries share the bare (chat, file) lookup:
+        // a focus aid for callers holding only ids (identity stays
+        // qualified in the registry itself).
+        for (k, c) in open {
+            let s = FilePopOutStore.split(k)
+            if s.chatID == chatID, s.fileID == fileID { return c.window }
+        }
+        return nil
     }
 }
 

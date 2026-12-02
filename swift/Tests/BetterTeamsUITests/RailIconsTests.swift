@@ -121,7 +121,10 @@ final class RailIconsTests: XCTestCase {
         return m
     }
 
-    func testCatalogIconCachedOnDiskAnswersFirstDrawWithoutNetwork() async {
+    /// Render never does disk I/O or decode: a cold cache answers nil
+    /// from memory and faults the disk entry back in through `load`
+    /// (off the main thread), never the network.
+    func testColdCacheReadsNothingUntilLoad() async {
         let dir = tempDir()
         let url = URL(string: "https://cdn.example.com/icons/red.png")!
         let red = Self.png(Self.red)
@@ -141,27 +144,28 @@ final class RailIconsTests: XCTestCase {
         XCTAssertEqual(count.n, 1, "fetched once")
         XCTAssertNotNil(first.image(url))
 
-        // Next launch: a fresh cache on the same folder answers
-        // synchronously and never fetches.
+        // Next launch: a fresh cache on the same folder reads nothing
+        // synchronously (no render-thread disk I/O) and faults the
+        // disk entry back in through `load` without the network.
         let next = AppIconCache(directory: dir) { _ in XCTFail("cached icon refetched"); return nil }
-        XCTAssertNotNil(next.image(url), "disk hit on first lookup")
+        XCTAssertNil(next.image(url), "render reads memory only, never disk")
         await next.load(url)
+        XCTAssertNotNil(next.image(url), "load faults the disk entry back in off-main")
     }
 
-    /// The rail button draws the cached icon on its very first render (no
-    /// run loop turn, no task), not the symbol.
-    func testRailLabelDrawsCachedIconOnFirstRender() async {
+    /// A warm (memory) cache draws the icon on the very first render
+    /// (no run loop turn, no task), not the symbol.
+    func testWarmCacheDrawsCachedIconOnFirstRender() async {
         let url = URL(string: "https://cdn.example.com/icons/rail-\(UUID().uuidString).png")!
-        let seeded = AppIconCache(directory: AppIconCache.defaultDirectory()) { _ in Self.png(Self.red) }
-        await seeded.load(url)
-        addTeardownBlock { try? FileManager.default.removeItem(at: AppIconCache.defaultDirectory()) }
-        XCTAssertTrue(AppIconCache.defaultDirectory().path.hasPrefix(FileManager.default.temporaryDirectory.path),
-                      "tests never write the user's caches")
-        let label = RailButtonLabel(title: "Red", symbol: "square.grid.2x2", badge: nil, icon: url)
-        let view = Button {} label: { label }.buttonStyle(RailButtonStyle(selected: false, height: 54))
-        let rep = render(view, size: NSSize(width: RailModel.itemWidth, height: 54), settle: false)
+        let cache = AppIconCache(directory: tempDir()) { _ in Self.png(Self.red) }
+        await cache.load(url)
+        let view = AppIconImage(url: url, size: 22, cache: cache) {
+            Image(systemName: "square.grid.2x2")
+        }
+        .frame(width: 22, height: 22)
+        let rep = render(view, size: NSSize(width: 22, height: 22), settle: false)
         var redPixels = 0
-        for y in 0..<34 { for x in 0..<Int(RailModel.itemWidth) {
+        for y in 0..<22 { for x in 0..<22 {
             guard let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { continue }
             if c.redComponent > 0.7, c.greenComponent < 0.35, c.blueComponent < 0.35, c.alphaComponent > 0.9 { redPixels += 1 }
         } }

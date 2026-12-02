@@ -393,10 +393,12 @@ enum SearchPersonActions {
     }
 
     private static func withThread(_ p: TeamMember, _ m: WindowModel, _ then: @escaping @MainActor (String) -> Void) {
-        if let id = CallsSection.oneToOne(named: p.displayName, m) { return then(id) }
+        // msg-s2b F1: always the awaited, profile-bound resolve — a
+        // display-name lookup can return another person's chat, and
+        // openChatID may be stale by the time the create lands.
         guard let app = m.app else { return }
         Task { @MainActor in
-            guard await app.openNewChat(people: [p]), let id = app.openChatID else {
+            guard let id = await app.resolveOneToOneChatID(for: p) else {
                 NSSound.beep()
                 return
             }

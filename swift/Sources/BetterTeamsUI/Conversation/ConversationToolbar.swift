@@ -55,9 +55,11 @@ enum ConversationToolbar {
         return s
     }
 
-    /// A conversation on screen, an account, and no call running.
+    /// A conversation on screen, a signed-in account, and no call running.
+    /// msg-s2a: a bare app graph (signed-out cached rows) never authorizes
+    /// call control — audio/video/meet-now validation funnels through here.
     static func canStartCall(_ m: WindowModel, for chat: String? = nil) -> Bool {
-        (chat ?? chatID(m)) != nil && m.app != nil && (m.call.map(\.ended) ?? true)
+        (chat ?? chatID(m)) != nil && m.app?.mutationsAllowed == true && (m.call.map(\.ended) ?? true)
     }
 
     /// Video Call: a 1:1 video call on the conversation's thread

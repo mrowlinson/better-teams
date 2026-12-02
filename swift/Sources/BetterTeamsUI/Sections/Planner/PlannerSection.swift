@@ -125,11 +125,13 @@ final class PlannerSection: SectionProvider, InspectorCapable {
     }
 
     func validate(_ c: CommandID, arg: String?, _ m: WindowModel) -> CommandValidation {
+        // msg-s2a: plan writes need a signed-in session.
+        let live = m.app?.mutationsAllowed == true
         if c == PlannerCommands.newPlan {
-            return CommandValidation(enabled: !(m.app?.planner.teams.isEmpty ?? true))
+            return CommandValidation(enabled: live && !(m.app?.planner.teams.isEmpty ?? true))
         }
         guard c == PlannerCommands.toggleComplete, let task = Self.selectedTask(m) else { return .disabled }
-        return CommandValidation(enabled: true, title: task.completed ? "Mark as Incomplete" : "Mark as Complete")
+        return CommandValidation(enabled: live, title: task.completed ? "Mark as Incomplete" : "Mark as Complete")
     }
 
     func sheet(_ r: SheetRequest, _ m: WindowModel) -> AnyView? {

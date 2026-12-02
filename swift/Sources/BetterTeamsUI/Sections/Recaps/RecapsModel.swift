@@ -42,19 +42,28 @@ struct Recap: Identifiable, Equatable {
 
     /// Recordings and transcripts merged per meeting (file stem), newest
     /// first; undated rows keep their service order after dated ones.
+    /// One-to-one: every transcript is consumed at most once, so a
+    /// recurring title never shows one meeting's transcript on every
+    /// same-stem recording. Ranked by verified drive identity, then
+    /// nearest instant, then list order.
     static func merge(recordings: [RecordingItem], transcripts: [TranscriptItem]) -> [Recap] {
-        var byStem: [String: TranscriptItem] = [:]
-        for t in transcripts where byStem[t.stem] == nil { byStem[t.stem] = t }
-        var used = Set<String>()
+        var pool: [String: [TranscriptItem]] = [:]
+        for t in transcripts { pool[t.stem, default: []].append(t) }
         var out: [Recap] = []
         for r in recordings {
             let stem = TranscriptItem.stem(of: r.name)
-            let t = byStem[stem]
-            if let t { used.insert(t.id) }
+            var t: TranscriptItem?
+            if let candidates = pool[stem] {
+                t = bestTranscript(for: r, in: candidates)
+                if let t {
+                    pool[stem] = candidates.filter { $0.id != t.id }
+                    if pool[stem]?.isEmpty == true { pool.removeValue(forKey: stem) }
+                }
+            }
             out.append(Recap(id: r.id, title: r.displayName, recording: r, transcript: t,
                              date: PlannerFormat.dueDate(r.created ?? r.modified)))
         }
-        for t in transcripts where !used.contains(t.id) {
+        for t in transcripts where pool[t.stem]?.contains(where: { $0.id == t.id }) == true {
             out.append(Recap(id: t.id, title: t.displayName, recording: nil, transcript: t,
                              date: PlannerFormat.dueDate(t.created ?? t.modified)))
         }
@@ -66,6 +75,30 @@ struct Recap: Identifiable, Equatable {
             default: return a.offset < b.offset
             }
         }.map(\.element)
+    }
+
+    /// Best same-stem transcript for a recording (nil when empty):
+    /// verified drive identity first, then nearest instant, then list
+    /// order. Pure for tests.
+    static func bestTranscript(for r: RecordingItem,
+                               in candidates: [TranscriptItem]) -> TranscriptItem? {
+        candidates.enumerated().min {
+            rank(recording: r, transcript: $0.element, index: $0.offset)
+                < rank(recording: r, transcript: $1.element, index: $1.offset)
+        }?.element
+    }
+
+    private static func rank(recording r: RecordingItem, transcript t: TranscriptItem,
+                             index: Int) -> (Int, Double, Int) {
+        let driveMiss = (r.drive_id != nil && r.drive_id == t.drive_id) ? 0 : 1
+        let distance: Double
+        if let rd = PlannerFormat.dueDate(r.created ?? r.modified),
+           let td = PlannerFormat.dueDate(t.created ?? t.modified) {
+            distance = abs(rd.timeIntervalSince(td))
+        } else {
+            distance = .infinity
+        }
+        return (driveMiss, distance, index)
     }
 }
 
@@ -86,12 +119,16 @@ extension Recap {
         var extra: [Recap] = []
         for chat in meetings {
             let key = ChatRecapMatch.meetingKey(chat.name)
-            if !key.isEmpty, let i = out.indices.first(where: { !claimed.contains($0) && out[$0].threadID == nil
-                && [out[$0].recording?.name, out[$0].transcript?.name, out[$0].title].compactMap { $0 }
-                    .contains { ChatRecapMatch.meetingKey($0) == key } }) {
-                out[i].threadID = chat.chatId
-                claimed.insert(i)
-                continue
+            if !key.isEmpty {
+                let candidates = out.indices.filter { !claimed.contains($0) && out[$0].threadID == nil
+                    && [out[$0].recording?.name, out[$0].transcript?.name, out[$0].title].compactMap { $0 }
+                        .contains { ChatRecapMatch.meetingKey($0) == key } }
+                if let i = Self.claim(candidates, in: out,
+                                      chatDate: PlannerFormat.dueDate(chat.last_message_time)) {
+                    out[i].threadID = chat.chatId
+                    claimed.insert(i)
+                    continue
+                }
             }
             let date = PlannerFormat.dueDate(chat.last_message_time)
             guard let date, date >= cutoff else { continue }
@@ -109,6 +146,26 @@ extension Recap {
             }
         }.map(\.element)
     }
+
+    /// The one recap a meeting chat may take (nil = decline): single
+    /// title match wins outright; several match only with a strictly
+    /// nearest date to the chat (time disambiguation); ties, dateless
+    /// multiples and mixed dated/undated sets decline, so a recurring
+    /// or identically named meeting never shows another meeting's
+    /// files. Pure for tests.
+    static func claim(_ candidates: [Int], in recaps: [Recap], chatDate: Date?) -> Int? {
+        guard let first = candidates.first else { return nil }
+        guard candidates.count > 1 else { return first }
+        guard let chatDate else { return nil }
+        let dated = candidates.compactMap { i -> (Int, TimeInterval)? in
+            guard let d = recaps[i].date else { return nil }
+            return (i, abs(d.timeIntervalSince(chatDate)))
+        }
+        guard dated.count == candidates.count,
+              let best = dated.min(by: { $0.1 < $1.1 }),
+              dated.filter({ $0.1 == best.1 }).count == 1 else { return nil }
+        return best.0
+    }
 }
 
 /// A meeting chat's recap (chat Recap tab): the newest recap whose
@@ -122,6 +179,19 @@ enum ChatRecapMatch {
         return recaps.first { r in
             [r.recording?.name, r.transcript?.name, r.title].compactMap { $0 }.contains { meetingKey($0) == want }
         }
+    }
+
+    /// The drive files for one meeting chat's viewer: the title match
+    /// only when it is unambiguous (exactly one). An ambiguous match
+    /// declines (nil) rather than showing another meeting's files in
+    /// this meeting's viewer.
+    static func uniqueRecap(forChatNamed name: String, in recaps: [Recap]) -> Recap? {
+        let want = key(name)
+        guard !want.isEmpty else { return nil }
+        let hits = recaps.filter { r in
+            [r.recording?.name, r.transcript?.name, r.title].compactMap { $0 }.contains { meetingKey($0) == want }
+        }
+        return hits.count == 1 ? hits.first : nil
     }
 
     /// The meeting-title part of a recording/transcript file name or a
@@ -186,13 +256,66 @@ enum RecapsListState: Equatable {
 
 /// The transcript turn under the playhead (Recaps highlights it).
 enum TranscriptPlayhead {
-    /// The last turn that started at or before `ms` while `ms` is still
-    /// inside it; nil between turns, before the first, or without a
-    /// playhead.
+    /// The most recent turn still active at `ms` (started at or before
+    /// it, ending after it); nil between turns, before the first, or
+    /// without a playhead. Overlapping cues highlight the latest live
+    /// one, not a turn that already ended.
     static func currentCueID(_ cues: [TranscriptCue], at ms: Int?) -> Int? {
         guard let ms else { return nil }
-        guard let cue = cues.last(where: { $0.startMs <= ms }), ms < cue.endMs else { return nil }
-        return cue.id
+        return cues.last(where: { $0.startMs <= ms && ms < $0.endMs })?.id
+    }
+}
+
+/// Memoized recaps rows: merge+join+sort recompute only when their
+/// inputs change, never on player-tick publications (twice a second)
+/// that merely re-evaluate bodies. Single-entry, main-actor.
+@MainActor
+enum RecapListMemo {
+    private static var mergeSig = ""
+    private static var merged: [Recap] = []
+    private static var joinSig = ""
+    private static var joined: [Recap] = []
+    /// Five-minute time bucket: the 90-day meeting-chat cutoff refreshes
+    /// on time grounds without busting the cache every tick.
+    static func bucketed(_ now: Date = Date()) -> Date {
+        Date(timeIntervalSince1970: (now.timeIntervalSince1970 / 300).rounded(.down) * 300)
+    }
+
+    /// `Recap.merge` cached by recording/transcript identity + revision.
+    static func merged(recordings: [RecordingItem], transcripts: [TranscriptItem]) -> [Recap] {
+        let sig = recordings.map {
+            "\($0.id)|\($0.name)|\($0.drive_id ?? "")|\($0.source ?? "")|\($0.created ?? "")|\($0.modified ?? "")"
+        }.joined(separator: "\u{1F}") + "\u{1E}"
+            + transcripts.map {
+                "\($0.id)|\($0.name)|\($0.drive_id ?? "")|\($0.source ?? "")|\($0.created ?? "")|\($0.modified ?? "")"
+            }.joined(separator: "\u{1F}")
+        if sig == mergeSig { return merged }
+        mergeSig = sig
+        merged = Recap.merge(recordings: recordings, transcripts: transcripts)
+        return merged
+    }
+
+    /// Merge + meeting-chat join cached by the same inputs plus chats
+    /// and the time bucket.
+    static func rows(recordings: [RecordingItem], transcripts: [TranscriptItem],
+                     chats: [ChatItem], now: Date = Date()) -> [Recap] {
+        let list = merged(recordings: recordings, transcripts: transcripts)
+        let bucket = bucketed(now)
+        let sig = mergeSig + "\u{1E}" + bucket.timeIntervalSince1970.description + "\u{1E}"
+            + chats.map { "\($0.chatId)|\($0.name)|\($0.last_message_time ?? "")" }
+            .joined(separator: "\u{1F}")
+        if sig == joinSig { return joined }
+        joinSig = sig
+        joined = Recap.withMeetingChats(list, chats: chats, now: bucket)
+        return joined
+    }
+
+    /// Test hook: drop the cached entries.
+    static func resetForTests() {
+        mergeSig = ""
+        merged = []
+        joinSig = ""
+        joined = []
     }
 }
 

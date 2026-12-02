@@ -295,6 +295,20 @@ public final class AppState: ObservableObject {
     public let actionItems: ActionItemsStore
     @Published public var openChatID: String?
     @Published public var signedIn: Bool?
+    /// msg-s2a: the user explicitly signed out (vs expired/offline,
+    /// where the session may come back). Set only on the user-initiated
+    /// `.signingOut` edge — never on a status read that merely finds no
+    /// tokens — and cleared on sign-in. Persists so a relaunch after
+    /// explicit sign-out opens the sign-in window instead of a shell of
+    /// stale rows.
+    @Published public private(set) var explicitSignOut = false
+    nonisolated static let explicitSignOutKey = "om.auth.explicitSignOut"
+    /// msg-s2a: mutations (writes, sends, call control) are authorized
+    /// only with a live signed-in session on a running machine. Unknown
+    /// (nil, restoring/launch/demo fixtures) stays allowed — only a
+    /// KNOWN signed-out state denies — and side-window graphs (nil app)
+    /// stay denied. Fail closed.
+    public var mutationsAllowed: Bool { signedIn != false && !shutDown }
     @Published public var coreVersion = "?"
     @Published public var initCode: Int32 = -99
     @Published public var feedState: RealtimeFeed.State = .stopped
@@ -371,6 +385,16 @@ public final class AppState: ObservableObject {
     private var distributedTokens: [NSObjectProtocol] = []
     private var started = false
     private var contentOpened = false
+    /// msg-s2a: while startup runs its ordered restore → auth → graph →
+    /// content transaction, the independent $state sink must not open
+    /// content early (a refreshStatus emission mid-bootstrap would paint
+    /// before resetStoresForAccount rebuilds the stores). Cleared when
+    /// startup returns; later emissions use the coalesced refresh path.
+    private var suppressSinkOpen = false
+    /// msg-s2a: trailing-edge coalescing for post-open `.signedIn`
+    /// emissions (each new emission supersedes the pending refresh).
+    /// Owned here so stopLaunchMachinery cancels it with the rest.
+    private var signedInRefreshTask: Task<Void, Never>?
     /// LAUNCHPERF: paint-phase snapshots restore exactly once per launch.
     private var paintRestored = false
     // om-rules: notify/skip rules over the live feed (RulesStore loads
@@ -395,6 +419,9 @@ public final class AppState: ObservableObject {
         if !demo { DemoFixture.migrateLiveFixtures(.standard) }
         let store: UserDefaults = demo ? MemoryDefaults() : .standard
         storageDefaults = store
+        // msg-s2a: an explicit sign-out in a previous run still holds —
+        // the shell opens the sign-in window, not stale rows.
+        _explicitSignOut = Published(initialValue: store.bool(forKey: Self.explicitSignOutKey))
         // gap-g2: every AccountStore profile flip serializes through
         // the gate (window flip-flop ops queue behind the same lock);
         // the gate seeds from the restored store (the one truth).
@@ -951,15 +978,11 @@ public final class AppState: ObservableObject {
         // om-notif: banner click opens the chat; inline reply sends.
         // gap-g1: background banners carry their owning account — open
         // switches to it first, reply sends on it (never the active one).
-        centerTokens.append(NotificationCenter.default.addObserver(
-            forName: .omNotifOpenChat, object: nil, queue: nil
-        ) { [weak self] note in
-            guard let id = note.userInfo?["chatID"] as? String else { return }
-            let acct = note.userInfo?["accountID"] as? String
-            Task { @MainActor [weak self] in
-                await self?.openFromNotification(chatID: id, accountID: acct)
-            }
-        })
+        // msg-s2b F4: no .omNotifOpenChat observer here — the UI router
+        // is the single broadcast action site (verify → switch → resolve
+        // → drive its Navigator). The Notifier system-delegate path below
+        // (`onOpenChat`) still routes through the same coordinator for
+        // headless/detached delivery.
         centerTokens.append(NotificationCenter.default.addObserver(
             forName: .omNotifReply, object: nil, queue: nil
         ) { [weak self] note in
@@ -1109,7 +1132,14 @@ public final class AppState: ObservableObject {
                 // (Window-graph drop lives in the flush block above.)
                 GraphPhotoFetcher.invalidate(profile: record.id)
                 _ = ProfilePhotoStore.removeCache(profile: record.id)
-                self?.teamsFrame.forgetAccount(record.id)
+                // P2-B09: settled — the account is declared cleared only
+                // after its website data is actually gone from WebKit.
+                // (The UI FrameHost stores clear UI-side; see the
+                // .btPurgeWebSession post below — core cannot see
+                // BetterTeamsUI.)
+                if let frame = self?.teamsFrame {
+                    await frame.forgetAccountSettled(record.id)
+                }
                 // B09: the UI frame host owns the credential panes; tell
                 // the matching host to close them and purge its store.
                 NotificationCenter.default.post(
@@ -1360,27 +1390,76 @@ public final class AppState: ObservableObject {
         // state while successes stay read.
         var seen = Set<String>()
         let ids = chatIDs.filter { seen.insert($0).inserted && unread.isUnread(chatID: $0) }
-        var priors: [String: UnreadStore.UnreadChatState] = [:]
+        // msg-s2b F2: capture the whole batch context ONCE, synchronously —
+        // the account + session/generation, each row's server horizon, and
+        // each row's prior unread AND mention state. Reading `chats` or
+        // `readSync` per iteration lets a mid-batch switch move the
+        // remainder onto another account.
+        struct BatchRow {
+            var horizon: Int64?
+            var unreadPrior: UnreadStore.UnreadChatState
+            var mentionFlagged: Bool
+        }
+        let account = accounts.activeID
+        let sessionAccount = accountSessionID
+        let gen = accountGeneration
+        var rows: [String: BatchRow] = [:]
         for id in ids {
-            priors[id] = unread.snapshot(chatID: id)
+            rows[id] = BatchRow(
+                horizon: CoreReads.arrivalMs(id: nil, time: chats.chat(id: id)?.last_message_time),
+                unreadPrior: unread.snapshot(chatID: id),
+                mentionFlagged: mentions.contains(chatID: id))
             unread.markRead(chatID: id)
             mentions.markRead(chatID: id)
         }
         guard !ids.isEmpty, !isDemo else { return }
-        Task { @MainActor [weak self, ids, priors] in
+        Task { @MainActor [weak self, ids, rows, account, sessionAccount, gen] in
             guard let self else { return }
             var firstError: Error?
             for id in ids {
-                let ms = CoreReads.arrivalMs(id: nil, time: chats.chat(id: id)?.last_message_time)
+                // Stop on invalidation: the batch's stores now serve
+                // another account — continuing would write the old
+                // account's horizons and clear the new account's badges.
+                guard self.accounts.activeID == account,
+                      self.accountSessionID == sessionAccount,
+                      self.accountGeneration == gen
+                else { break }
                 do {
-                    try await self.readSync.markRead(chatID: id, lastMessageMs: ms)
+                    try await self.readSync.markRead(chatID: id, lastMessageMs: rows[id]?.horizon ?? nil)
                 } catch {
                     guard !(error is ReadSync.StaleReadSession) else { continue }
-                    if let prior = priors[id] { self.unread.restore(prior, chatID: id) }
+                    if let row = rows[id] {
+                        self.restoreClearedReadRow(
+                            id, unreadPrior: row.unreadPrior, mentionFlagged: row.mentionFlagged)
+                    }
                     if firstError == nil { firstError = error }
                 }
             }
-            if let firstError { self.chats.readStateError = "Couldn't mark all chats read: \(firstError)" }
+            // Surface only while still on the captured account — after a
+            // switch the error would land on the wrong account's store.
+            if let firstError, self.accounts.activeID == account {
+                self.chats.readStateError = "Couldn't mark all chats read: \(firstError)"
+            }
+        }
+    }
+
+    /// Restore one locally-cleared read row after its server write
+    /// failed (msg-s2b F2, shared with the notification mark-read path).
+    /// The prior unread state returns only when the row is still exactly
+    /// as this batch left it — a newer push badge or a user mark-unread
+    /// owns the row now, and restoring would drop it. The mention flag
+    /// returns only when still cleared and the chat is not on screen (an
+    /// open chat's mention is already visible — re-flagging would lie in
+    /// the Mentions filter).
+    func restoreClearedReadRow(
+        _ id: String, unreadPrior: UnreadStore.UnreadChatState, mentionFlagged: Bool
+    ) {
+        let now = unread.snapshot(chatID: id)
+        if now.count == nil, !now.overridden {
+            unread.restore(unreadPrior, chatID: id)
+        }
+        if mentionFlagged, !mentions.contains(chatID: id), openChatID != id {
+            mentions.restoreFlag(chatID: id)
         }
     }
 
@@ -1395,7 +1474,10 @@ public final class AppState: ObservableObject {
     private var readPollTimer: Timer?
 
     func pollReadState(force: Bool) {
-        guard !isDemo, Self.surfacesVisible(), NSApp.isActive else { return }
+        // msg-s2a: never poll without a signed-in session — a parked
+        // machine (sign-out/shutdown) must not restart read traffic.
+        guard !isDemo, signedIn == true, !shutDown else { return }
+        guard Self.surfacesVisible(), NSApp.isActive else { return }
         let now = Date()
         guard force || now.timeIntervalSince(lastReadPoll) >= Self.readPollSeconds - 1 else { return }
         guard now.timeIntervalSince(lastReadPoll) >= 3 else { return } // focus bursts
@@ -1943,10 +2025,13 @@ public final class AppState: ObservableObject {
     /// Remove one account (Settings). The store runs drain → core
     /// sign-out → cache wipe; active removal falls through to the next
     /// account (or empties, which re-reads status → gate closes).
-    /// Async: core calls suspend on a worker (review-acc1 A2).
-    public func removeAccount(_ id: String) async {
-        guard !isDemo else { return }
-        await accounts.removeAccount(id)
+    /// Returns false when the removal didn't verify (record kept or
+    /// fallthrough unconfirmed). Async: core calls suspend on a worker
+    /// (review-acc1 A2).
+    @discardableResult
+    public func removeAccount(_ id: String) async -> Bool {
+        guard !isDemo else { return false }
+        return await accounts.removeAccount(id)
     }
 
     /// Finish an add-account sheet sign-in: resolve identity on the new
@@ -1969,7 +2054,14 @@ public final class AppState: ObservableObject {
             guard await accounts.completeAdd(
                 profile: profile, displayName: name,
                 upn: me?.mail, userID: me?.id)
-            else { return }
+            else {
+                // Surface the false result: the record is kept and the
+                // profile left unconfirmed (retry from the account menu).
+                Notifier.shared.postSystem(
+                    title: "OstMac: couldn't add account",
+                    body: "The new account's sign-in didn't verify. Try again.")
+                return
+            }
         removedAccountIDs.remove(profile)
             guard let record = accounts.accounts.first(where: { $0.id == profile })
             else { return }
@@ -2002,11 +2094,18 @@ public final class AppState: ObservableObject {
         // for — a second switch (or sign-out) mid-reload must not start
         // the feed for a stale account, and every refresh below is
         // already VM-scoped (each VM drops superseded work itself).
+        // msg-s2a: sign-out bumps the SESSION generation, not the
+        // account one, so the feed gate checks both — plus signedIn and
+        // shutDown — before restarting presence/feed/sweeps.
         let account = accountSessionID
         let gen = accountGeneration
-        Task {
+        let session = sessionGeneration
+        Task { @MainActor [weak self] in
+            guard let self else { return }
             await chats.loadQuietly()
             await teams.loadQuietly()
+            guard account == accountSessionID, gen == accountGeneration,
+                  session == sessionGeneration, signedIn == true, !shutDown else { return }
             startLivePresence()
             await presence.refreshOwn()
             resolveOwnerMRI()
@@ -2024,7 +2123,8 @@ public final class AppState: ObservableObject {
                 shifts.refresh()
             }
             if !isDemo {
-                guard account == accountSessionID, gen == accountGeneration else { return }
+                guard account == accountSessionID, gen == accountGeneration,
+                      session == sessionGeneration, signedIn == true, !shutDown else { return }
                 feed.start()
             }
             refreshFeedStatus()
@@ -2034,6 +2134,8 @@ public final class AppState: ObservableObject {
     public func startup() async {
         guard !started else { return }
         started = true
+        suppressSinkOpen = true
+        defer { suppressSinkOpen = false }
         coreVersion = RustCore.version()
         initCode = RustCore.initialize()
         Log.installCoreObserver() // NOLOAD: per-request network log
@@ -2151,6 +2253,11 @@ public final class AppState: ObservableObject {
             // No cache (first launch): the fresh list is the first
             // paint — then resolve against it.
             await chats.load()
+            // msg-s2a: recheck the session after the await — a
+            // sign-out/shutdown/switch that landed during the load
+            // parks the tail below instead of starting the machine on
+            // a stale session.
+            guard gen == sessionGeneration, !shutDown else { return }
             Log.content("chats", ms: Log.ms(since: launchStart), cached: false)
             painted = paintCachedContent()
             if !painted {
@@ -2396,9 +2503,13 @@ public final class AppState: ObservableObject {
     /// skeleton on the first-ever run) meanwhile.
     private func scheduleIdleLoads(launchStart: UInt64) {
         let delay: UInt64 = isDemo ? 0 : 2_000_000_000
+        // msg-s2a: park the idle pass when the session moved on during
+        // the sleep (sign-out/shutdown/switch must not restart loads).
+        let session = sessionGeneration
         Task(priority: .utility) { @MainActor [weak self] in
             if delay > 0 { try? await Task.sleep(nanoseconds: delay) }
-            guard let self else { return }
+            guard let self, session == sessionGeneration,
+                  signedIn == true, !shutDown else { return }
             async let rec: Void = self.recordings.load()
             async let tr: Void = self.transcripts.load()
             async let warm: Void = self.prefetchAtIdle()
@@ -2423,12 +2534,20 @@ public final class AppState: ObservableObject {
     /// it. Shared by shutdown and sign-out; safe to call twice.
     private func stopLaunchMachinery() {
         sessionGeneration &+= 1
+        // msg-s2a: the coalesced sign-in refresh is owned work too.
+        signedInRefreshTask?.cancel()
+        signedInRefreshTask = nil
         stateTimer?.invalidate()
         stateTimer = nil
         bgTimer?.invalidate()
         bgTimer = nil
         openChatPollTimer?.invalidate()
         openChatPollTimer = nil
+        // msg-s2a: the read poller is armed by startOpenChatPoll too —
+        // leaving it alive restarts read traffic after sign-out/shutdown
+        // and lets re-sign-in install a duplicate timer.
+        readPollTimer?.invalidate()
+        readPollTimer = nil
         if let focus = openChatFocusObserver {
             NotificationCenter.default.removeObserver(focus)
             openChatFocusObserver = nil
@@ -2708,8 +2827,13 @@ public final class AppState: ObservableObject {
                 chatID: chatID, chatName: popoutName(for: chatID),
                 messages: DemoData.messages(for: chatID),
                 failed: DemoData.failedIDs(for: chatID))
+            notes.showDemo()
         } else {
             s.open(chatID: chatID, chatName: popoutName(for: chatID))
+            // The pop-out's Shared/Notes tabs resolve to this chat (the
+            // open is idempotent, so a pop-out scoped like the main
+            // window never refetches).
+            notes.open(groupID: teamID(forChannel: chatID))
         }
     }
 
@@ -2788,7 +2912,7 @@ public final class AppState: ObservableObject {
         let fileID = file.id.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !fileID.isEmpty else { return nil }
         let chat = chatID.trimmingCharacters(in: .whitespacesAndNewlines)
-        return FilePopoutValue(key: FilePopOutStore.key(chatID: chat, fileID: fileID))
+        return FilePopoutValue(key: FilePopOutStore.key(chatID: chat, file: file))
     }
 
     /// Pop by composite key: rebuilds the snapshot
@@ -2808,16 +2932,21 @@ public final class AppState: ObservableObject {
     /// it (restored windows), else the pop-time snapshot stands —
     /// the preview never blanks under a refresh.
     public func openFilePopout(key: String) {
-        let (chatID, fileID) = FilePopOutStore.split(key)
+        let (chatID, driveID, fileID) = FilePopOutStore.split(key)
         guard !fileID.isEmpty else { return }
+        /// A drive-qualified key resolves only to that drive's file (no
+        /// cross-drive aliasing on restore); a legacy drive-less key
+        /// keeps the old bare-id resolve.
+        func match(_ f: SharedFile) -> Bool {
+            guard f.id == fileID else { return false }
+            return driveID.isEmpty || (f.drive_id ?? "") == driveID
+        }
         if filePopouts.entry(for: key) == nil {
             let fresh: SharedFile?
             if shared.chatID == chatID, !chatID.isEmpty {
-                fresh = shared.files.first { $0.id == fileID }
+                fresh = shared.files.first(where: match)
             } else if isDemo {
-                fresh = DemoData.sharedFiles(for: chatID).first {
-                    $0.id == fileID
-                }
+                fresh = DemoData.sharedFiles(for: chatID).first(where: match)
             } else {
                 fresh = nil
             }
@@ -2927,16 +3056,23 @@ public final class AppState: ObservableObject {
     /// throttle (review-acc1 A3 — a throttled gap is deferred, never
     /// dropped). Refuses while signed out (fail closed).
     private func noteWindowOpResumed() {
-        guard isDemo || signedIn == true else { return }
+        // msg-s2a: a parked machine refuses (a delayed resync must not
+        // restart work after sign-out/shutdown either).
+        guard !shutDown, isDemo || signedIn == true else { return }
         let now = Date()
         guard now.timeIntervalSince(lastWindowResync) > 2 else {
             guard !pendingWindowResync else { return }
             pendingWindowResync = true
+            let session = sessionGeneration
             let delay = max(
                 0, 2 - now.timeIntervalSince(lastWindowResync))
             Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
-                guard let self else { return }
+                guard let self, session == sessionGeneration,
+                      !shutDown, isDemo || signedIn == true else {
+                    self?.pendingWindowResync = false
+                    return
+                }
                 self.pendingWindowResync = false
                 self.lastWindowResync = Date()
                 self.handleResync()
@@ -2965,40 +3101,58 @@ public final class AppState: ObservableObject {
         TeamsLinkRouter.open(url)
     }
 
-    /// Person-hit pick (om-lt5-person11): open the 1:1 chat with the
-    /// picked person. Demo opens a canned thread; live creates (or
-    /// re-opens) via core off-main, then opens. Hits without a user
-    /// ref, and failed creates, fall back to the v1 behavior (copy
-    /// the work email to the clipboard).
-    public func openSearchPerson(_ person: TeamMember) {
+    /// Awaited 1:1 resolve (msg-s2b F1): the exact chat ID for `person`,
+    /// or nil on failure (`newChatError` carries the reason). No
+    /// navigation — callers navigate or dial the returned ID. Demo
+    /// returns the canned thread (no core). Live creates (or re-opens)
+    /// via core off-main, profile-bound: the create runs inside the
+    /// ambient coordinator (gated flip + feed pause, msg-b02 B04) under
+    /// the initiation-time account, never ambient RustCore on whatever
+    /// profile happens to be up. A switch or generation change mid-create
+    /// refuses instead of resolving onto the wrong account. A failed
+    /// create reports via `newChatError` — never an unsolicited copy to
+    /// the pasteboard.
+    public func resolveOneToOneChatID(for person: TeamMember) async -> String? {
         guard let ref = PersonChat.userRef(for: person) else {
-            copyEmail(person.email)
-            return
+            newChatError = "No one to add."
+            return nil
         }
-        if isDemo {
-            jump(
-                chatID: PersonChat.demoChatID(for: person),
-                chatName: person.displayName)
-            return
-        }
-        let name = person.displayName
-        let email = person.email
+        if isDemo { return PersonChat.demoChatID(for: person) }
         // msg-b02 B04: bind the create to the initiation-time account
         // through the ambient coordinator (gated flip + feed pause) —
         // never ambient RustCore on whatever profile happens to be up.
         let ambient = makeAmbientRunner()
         let acct = accounts.activeID
+        let gen = accountGeneration
+        let created: ChatCreateResponse? = try? await Task.blocking {
+            try ambient.run(
+                { try RustCore.chatCreateOneToOne(user: ref) },
+                accountID: acct)
+        }.value
+        // A switch or generation change mid-create owns the UI now: the
+        // resolved ID belongs to the initiation account, not the current
+        // one — refuse instead of navigating the wrong account.
+        guard accounts.activeID == acct, accountGeneration == gen else {
+            newChatError = "The account changed while starting the chat."
+            return nil
+        }
+        guard let chat = created?.chat else {
+            newChatError = "Couldn't start the chat."
+            return nil
+        }
+        return chat.chatId
+    }
+
+    /// Person-hit pick (om-lt5-person11): open the 1:1 chat with the
+    /// picked person. Awaits `resolveOneToOneChatID` and jumps to the
+    /// exact resolved ID — never a possibly-stale `openChatID`. Failures
+    /// report via `newChatError`, never the pasteboard.
+    public func openSearchPerson(_ person: TeamMember) {
+        let name = person.displayName
         Task { @MainActor [weak self] in
-            let created: ChatCreateResponse? = try? await Task.blocking {
-                try ambient.run(
-                    { try RustCore.chatCreateOneToOne(user: ref) },
-                    accountID: acct)
-            }.value
-            guard let self, let chat = created?.chat else {
-                self?.copyEmail(email)
-                return
-            }
-            self.jump(chatID: chat.chatId, chatName: name)
+            guard let self else { return }
+            guard let id = await self.resolveOneToOneChatID(for: person) else { return }
+            self.jump(chatID: id, chatName: name)
         }
     }
 
@@ -3084,34 +3238,37 @@ public final class AppState: ObservableObject {
     }
 
     /// New chat with one or more people (core-a G5). One person and no
-    /// topic opens (or re-opens) the 1:1 via `openSearchPerson`; two or
-    /// more people, or any topic, create a group chat via core and open
-    /// it. Demo opens an in-memory thread (no core, no real data).
-    /// Returns false when nothing could be started (no user refs, or
+    /// topic resolves the 1:1 via `resolveOneToOneChatID` (awaited,
+    /// profile-bound) and opens that exact ID; two or more people, or
+    /// any topic, create a group chat via core and open it. Demo opens
+    /// an in-memory thread (no core, no real data). Returns the opened
+    /// chat ID, or nil when nothing could be started (no user refs, or
     /// the create failed — `newChatError` carries the reason).
     @discardableResult
-    public func openNewChat(people: [TeamMember], topic: String? = nil) async -> Bool {
+    public func openNewChat(people: [TeamMember], topic: String? = nil) async -> String? {
         let refs = GroupChat.userRefs(for: people)
         let cleanTopic = GroupChat.cleanTopic(topic)
         newChatError = nil
         guard !refs.isEmpty else {
             newChatError = "No one to add."
-            return false
+            return nil
         }
         if refs.count == 1, cleanTopic == nil, let person = people.first(where: { PersonChat.userRef(for: $0) != nil }) {
-            openSearchPerson(person)
-            return true
+            guard let id = await resolveOneToOneChatID(for: person) else { return nil }
+            jump(chatID: id, chatName: person.displayName)
+            return id
         }
         // Externchat: outside accounts are 1:1-only (federated group
         // create is out of scope — the core 1:1 path carries the MRI).
         if people.contains(where: { $0.isExternal }) {
             newChatError = "External contacts can only be messaged 1:1."
-            return false
+            return nil
         }
         let name = cleanTopic ?? GroupChat.defaultName(for: people)
         if isDemo {
-            jump(chatID: GroupChat.demoChatID(refs: refs, topic: cleanTopic), chatName: name)
-            return true
+            let id = GroupChat.demoChatID(refs: refs, topic: cleanTopic)
+            jump(chatID: id, chatName: name)
+            return id
         }
         // msg-b02 B04: group create binds the initiation-time account
         // through the ambient coordinator (gated flip + feed pause).
@@ -3124,10 +3281,10 @@ public final class AppState: ObservableObject {
                     accountID: acct)
             }.value
             jump(chatID: created.chat.chatId, chatName: created.chat.name.isEmpty ? name : created.chat.name)
-            return true
+            return created.chat.chatId
         } catch {
             newChatError = "Couldn't start the group chat: \(error)"
-            return false
+            return nil
         }
     }
 
@@ -3175,13 +3332,6 @@ public final class AppState: ObservableObject {
 
     /// Last `startCall(with:)` failure (nil after success or a new attempt).
     @Published public private(set) var startCallError: String?
-
-    /// v1 fallback: copy one work email (hits without an email no-op).
-    private func copyEmail(_ email: String?) {
-        guard let email, !email.isEmpty else { return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(email, forType: .string)
-    }
 
     private func open(chatID id: String, chatName: String?) {
         // Demo threads never load outside the demo flags (a stale
@@ -3906,11 +4056,17 @@ public final class AppState: ObservableObject {
         }
     }
 
-    /// Banner click (gap-g1): a foreign-account banner switches to
-    /// its account first, then jumps (jump falls back to direct open
-    /// while the post-switch list loads). Unknown foreign accounts are
-    /// stale banners — dropped, never opened in the wrong account.
-    private func openFromNotification(chatID id: String, accountID: String?) async {
+    /// Banner-click coordinator (gap-g1, msg-s2b F4): the SINGLE action
+    /// site for notification opens. Verifies the banner's account (an
+    /// unknown account is a stale banner — dropped loud, never opened in
+    /// the wrong account), switches to a foreign account first, then
+    /// resolves + jumps (jump falls back to direct open while the
+    /// post-switch list loads). Returns whether the chat was opened; the
+    /// UI router drives its Navigator off this outcome. The Notifier
+    /// system-delegate path (`onOpenChat`) shares this coordinator for
+    /// headless delivery (jump only, no section driving).
+    @discardableResult
+    public func openFromNotification(chatID id: String, accountID: String?) async -> Bool {
         if let acct = accountID, acct != accounts.activeID {
             // The switch must succeed: opening in the wrong account
             // is worse than not opening. Stale banners fail loud.
@@ -3918,11 +4074,12 @@ public final class AppState: ObservableObject {
                 Notifier.shared.postSystem(
                     title: "OstMac: couldn't open conversation",
                     body: "Couldn't switch to the message's account.")
-                return
+                return false
             }
         }
         let name = chats.chat(id: id)?.name ?? "Conversation"
         jump(chatID: id, chatName: name)
+        return true
     }
 
     /// Inline reply from a notification: optimistic bubble when the chat
@@ -3961,10 +4118,16 @@ public final class AppState: ObservableObject {
         }
     }
 
-    /// Mark-as-Read from a notification banner: the banner's account
-    /// is verified first (foreign accounts switch, like open/reply);
-    /// a refused switch drops the action instead of marking the wrong
-    /// account's store read. Returns false when dropped.
+    /// Mark-as-Read from a notification banner (msg-s2b F4): the banner's
+    /// account is verified first (foreign accounts switch, like
+    /// open/reply); a refused switch drops the action instead of marking
+    /// the wrong account's store read. A banner with no account rides the
+    /// active account only when that account actually lists the chat —
+    /// unknown chats are stale banners, rejected rather than blindly
+    /// marked. The write is the regular server-backed path with its real
+    /// outcome; a failed write restores the batch-cleared state (F2
+    /// semantics: only when nothing newer superseded it). Returns false
+    /// when dropped or the write failed.
     @discardableResult
     public func markReadFromNotification(chatID: String, accountID: String?) async -> Bool {
         if let acct = accountID, acct != accounts.activeID {
@@ -3972,9 +4135,24 @@ public final class AppState: ObservableObject {
             // parks MainActor); a refused switch drops the action.
             guard await switchAccount(to: acct) else { return false }
         }
+        guard accountID != nil || chats.chat(id: chatID) != nil else { return false }
+        let ms = CoreReads.arrivalMs(id: nil, time: chats.chat(id: chatID)?.last_message_time)
+        let unreadPrior = unread.snapshot(chatID: chatID)
+        let mentionFlagged = mentions.contains(chatID: chatID)
         unread.markRead(chatID: chatID)
         mentions.markRead(chatID: chatID)
-        return true
+        guard !isDemo else { return true }
+        do {
+            try await readSync.markRead(chatID: chatID, lastMessageMs: ms)
+            return true
+        } catch {
+            // A stale session owns the new state: the switch/sign-out
+            // already reset the stores, so the read intent is satisfied
+            // by the reset — nothing to restore.
+            if error is ReadSync.StaleReadSession { return true }
+            restoreClearedReadRow(chatID, unreadPrior: unreadPrior, mentionFlagged: mentionFlagged)
+            return false
+        }
     }
 
     /// Push had a gap: re-fetch the open chat plus the list.
@@ -4481,10 +4659,17 @@ public final class AppState: ObservableObject {
     /// content (or reload the list + restart the feed when already
     /// open); signed out / expired / failed → park the feed and close
     /// the gate (fail closed; stale rows stay until the next sign-in).
+    /// msg-s2a: record the explicit sign-out state (published + persisted).
+    private func setExplicitSignOut(_ value: Bool) {
+        explicitSignOut = value
+        storageDefaults.set(value, forKey: Self.explicitSignOutKey)
+    }
+
     public func authChanged(_ s: AuthState) {
         switch s {
         case .signedIn:
             signedIn = true
+            setExplicitSignOut(false)
             if accounts.accounts.isEmpty, !isDemo {
                 Task { await adoptLegacyAccount() }
             }
@@ -4496,33 +4681,21 @@ public final class AppState: ObservableObject {
                     refreshFeedStatus()
                     return
                 }
-                chats.refresh()
-                Task { @MainActor [weak self] in await self?.activity.refresh() }
-                teams.refresh()
-                reminders.refresh()
-                planner.refresh()
-                recordings.refresh()
-                transcripts.refresh()
-                unifiedFiles.refresh()
-                meetings.refresh()
-                refreshCalendar()
-                if shifts.selectedTeamID == nil {
-                    seedShifts()
-                } else {
-                    shifts.refresh()
+                // msg-s2a: coalesce rapid successive emissions into one
+                // refresh — each new emission supersedes the pending one.
+                signedInRefreshTask?.cancel()
+                let session = sessionGeneration
+                signedInRefreshTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 250_000_000)
+                    guard let self, !Task.isCancelled else { return }
+                    self.signedInRefreshTask = nil
+                    guard session == self.sessionGeneration,
+                          self.signedIn == true, !self.shutDown else { return }
+                    self.refreshAfterSignIn()
                 }
-                if !isDemo {
-                    feed.start()
-                    startLivePresence()
-                    presence.refreshOwnSoon()
-                    // A10: re-arm the launch machine a sign-out parked
-                    // (each start is idempotent; teams sync rejoins).
-                    startOpenChatPoll()
-                    startBackgroundPoll()
-                    teamsSync.start()
-                }
-                startStateTimer()
-            } else {
+            } else if !suppressSinkOpen {
+                // msg-s2a: no independent first-open during startup's
+                // ordered restore → auth → graph → content transaction.
                 Task { await openContentIfAllowed() }
             }
             refreshFeedStatus()
@@ -4545,6 +4718,19 @@ public final class AppState: ObservableObject {
                     NotificationCenter.default.post(
                         name: .btPurgeWebSession, object: nil,
                         userInfo: ["profile": profile])
+                }
+            }
+            if s == .signingOut {
+                // msg-s2a: the user signed out — distinguish from
+                // expired/offline. No prior-account content stays on
+                // screen: drop the in-memory rows (the next sign-in
+                // reloads), and persist the state so a relaunch opens
+                // the sign-in window. Expiry/refresh failures keep
+                // rows for re-sign-in.
+                setExplicitSignOut(true)
+                if !isDemo {
+                    chats.resetForAccount()
+                    teams.resetForAccount()
                 }
             }
             switchingAccount = false
@@ -4576,5 +4762,38 @@ public final class AppState: ObservableObject {
         default:
             break
         }
+    }
+
+    /// Post-open `.signedIn` refresh (coalesced; see authChanged): reload
+    /// the lists without spinners and re-arm the launch machine a
+    /// sign-out parked. Owned by `signedInRefreshTask` so a parked
+    /// machine cancels it with the rest.
+    private func refreshAfterSignIn() {
+        chats.refresh()
+        Task { @MainActor [weak self] in await self?.activity.refresh() }
+        teams.refresh()
+        reminders.refresh()
+        planner.refresh()
+        recordings.refresh()
+        transcripts.refresh()
+        unifiedFiles.refresh()
+        meetings.refresh()
+        refreshCalendar()
+        if shifts.selectedTeamID == nil {
+            seedShifts()
+        } else {
+            shifts.refresh()
+        }
+        if !isDemo {
+            feed.start()
+            startLivePresence()
+            presence.refreshOwnSoon()
+            // A10: re-arm the launch machine a sign-out parked
+            // (each start is idempotent; teams sync rejoins).
+            startOpenChatPoll()
+            startBackgroundPoll()
+            teamsSync.start()
+        }
+        startStateTimer()
     }
 }

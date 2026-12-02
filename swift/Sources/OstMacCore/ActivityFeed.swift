@@ -114,6 +114,9 @@ public enum ActivityFeed {
 
     static func string(_ v: Any?) -> String? {
         if let s = v as? String { return s.trimmingCharacters(in: .whitespacesAndNewlines) }
+        // JSON booleans bridge to NSNumber: `true` must never decode
+        // as the id `"true"`.
+        if v is Bool { return nil }
         if let n = v as? NSNumber { return n.stringValue }
         return nil
     }
@@ -125,13 +128,24 @@ public enum ActivityFeed {
     }
 
     /// ISO-8601 (with or without fractional seconds) → unix seconds.
-    static func stamp(_ v: Any?) -> UInt64? {
-        guard let s = string(v), !s.isEmpty else { return nil }
+    /// Shared formatters (ChatListFormat.parse parity): never
+    /// allocated per item.
+    private static let isoFrac: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter()
         f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let d = f.date(from: s) { return UInt64(max(0, d.timeIntervalSince1970)) }
+        return f
+    }()
+
+    private static let isoPlain: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
         f.formatOptions = [.withInternetDateTime]
-        if let d = f.date(from: s) { return UInt64(max(0, d.timeIntervalSince1970)) }
+        return f
+    }()
+
+    static func stamp(_ v: Any?) -> UInt64? {
+        guard let s = string(v), !s.isEmpty else { return nil }
+        if let d = isoFrac.date(from: s) { return UInt64(max(0, d.timeIntervalSince1970)) }
+        if let d = isoPlain.date(from: s) { return UInt64(max(0, d.timeIntervalSince1970)) }
         return nil
     }
 }

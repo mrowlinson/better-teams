@@ -176,6 +176,141 @@ final class AccountStoreTests: XCTestCase {
         XCTAssertEqual(order.events, ["drain"])
     }
 
+    // MARK: - Whole-transition serialization + unconfirmed state (msg-s2a)
+
+    func testOverlappingSwitchesSerializeWholeTransition() async {
+        let d = suite("serialize")
+        let order = OrderBox()
+        let s = AccountStore(
+            defaults: d,
+            profileSet: { profile in
+                Thread.sleep(forTimeInterval: 0.15)
+                return ProfileResponse(ok: true, profile: profile)
+            },
+            signOut: { _ in SignOutResponse(ok: true) },
+            makeVM: { profile in
+                AuthViewModel(profile: profile, status: { Self.status(signedIn: true) })
+            })
+        s.hooks = AccountSwitchHooks(
+            drainRealtime: { order.events.append("drain") },
+            resetForAccount: { order.events.append("reset:\($0.id)") },
+            resume: { order.events.append("resume") },
+            removeCaches: { order.events.append("caches:\($0.id)") },
+            emptied: { order.events.append("emptied") })
+        s.adoptLegacy(displayName: Self.alice)
+        let bob = s.beginAdd()
+        let addedBob = await s.completeAdd(profile: bob.profile, displayName: Self.bob)
+        XCTAssertTrue(addedBob)
+        let carol = s.beginAdd()
+        let addedCarol = await s.completeAdd(profile: carol.profile, displayName: "Carol Danvers")
+        XCTAssertTrue(addedCarol)
+        // Park on bob so BOTH concurrent targets differ from active no
+        // matter which runs first (no fast-path no-op can hide).
+        let parked = await s.switchTo(bob.profile)
+        XCTAssertTrue(parked)
+        order.events = []
+        async let a = s.switchTo(AccountProfile.defaultID)
+        async let b = s.switchTo(carol.profile)
+        let (ra, rb) = await (a, b)
+        XCTAssertTrue(ra)
+        XCTAssertTrue(rb)
+        // Two WHOLE transitions, never interleaved: every drain is
+        // immediately followed by its own reset, every reset by resume.
+        // (Both drains land before either flip completes — the 150 ms
+        // worker sleep overlaps them deterministically.)
+        XCTAssertEqual(order.events.count, 6)
+        guard order.events.count == 6 else { return }
+        var i = order.events.startIndex
+        while i < order.events.endIndex {
+            XCTAssertEqual(order.events[i], "drain")
+            XCTAssertTrue(order.events[i + 1].hasPrefix("reset:"))
+            XCTAssertEqual(order.events[i + 2], "resume")
+            i = order.events.index(i, offsetBy: 3)
+        }
+        XCTAssertEqual(s.activeID, String(order.events[4].dropFirst("reset:".count)))
+        XCTAssertNil(s.unconfirmedID)
+    }
+
+    func testSwitchFailureMarksTargetUnconfirmed() async {
+        let d = suite("switchunconfirmed")
+        let profiles = ProfileBox()
+        let s = store(d, profiles: profiles)
+        s.adoptLegacy(displayName: Self.alice)
+        let pending = s.beginAdd()
+        let added = await s.completeAdd(profile: pending.profile, displayName: Self.bob)
+        XCTAssertTrue(added)
+        profiles.fail = true
+        let failed = await s.switchTo(AccountProfile.defaultID)
+        XCTAssertFalse(failed)
+        XCTAssertEqual(s.unconfirmedID, AccountProfile.defaultID)
+        XCTAssertEqual(s.activeID, pending.profile)
+        // Retry after the core recovers verifies and clears.
+        profiles.fail = false
+        let retried = await s.switchTo(AccountProfile.defaultID)
+        XCTAssertTrue(retried)
+        XCTAssertNil(s.unconfirmedID)
+        XCTAssertEqual(s.activeID, AccountProfile.defaultID)
+    }
+
+    func testCompleteAddFailureMarksProfileUnconfirmed() async {
+        let d = suite("addunconfirmed")
+        let profiles = ProfileBox()
+        profiles.fail = true
+        let s = store(d, profiles: profiles)
+        s.adoptLegacy(displayName: Self.alice)
+        let pending = s.beginAdd()
+        let added = await s.completeAdd(profile: pending.profile, displayName: Self.bob)
+        XCTAssertFalse(added)
+        XCTAssertEqual(s.unconfirmedID, pending.profile)
+        XCTAssertEqual(s.accounts.count, 2) // record kept for retry
+        XCTAssertEqual(s.activeID, AccountProfile.defaultID)
+    }
+
+    func testRemoveActiveFallthroughFailureLeavesNextUnconfirmed() async {
+        let d = suite("fallthroughfail")
+        let order = OrderBox()
+        let failFlips = ProfileBox()
+        let s = AccountStore(
+            defaults: d,
+            profileSet: { profile in
+                if failFlips.fail { throw CoreCallError.failed("no flip to \(profile)") }
+                return ProfileResponse(ok: true, profile: profile)
+            },
+            signOut: { _ in SignOutResponse(ok: true) },
+            makeVM: { profile in
+                AuthViewModel(profile: profile, status: { Self.status(signedIn: true) })
+            })
+        s.hooks = AccountSwitchHooks(
+            drainRealtime: { order.events.append("drain") },
+            resetForAccount: { order.events.append("reset:\($0.id)") },
+            resume: { order.events.append("resume") },
+            removeCaches: { order.events.append("caches:\($0.id)") },
+            emptied: { order.events.append("emptied") })
+        s.adoptLegacy(displayName: Self.alice)
+        let pending = s.beginAdd()
+        let addedF = await s.completeAdd(profile: pending.profile, displayName: Self.bob)
+        XCTAssertTrue(addedF)
+        // Active is now bob; fail the fallthrough flip to default.
+        failFlips.fail = true
+        order.events = []
+        let r = await s.removeAccount(pending.profile)
+        XCTAssertFalse(r)
+        // Neither the removed id nor the unverified target is published.
+        XCTAssertNil(s.activeID)
+        XCTAssertEqual(s.unconfirmedID, AccountProfile.defaultID)
+        // Stores rebuild onto the target (no removed content on screen)
+        // but nothing resumes: fail closed.
+        XCTAssertEqual(
+            order.events,
+            ["drain", "caches:\(pending.profile)", "reset:\(AccountProfile.defaultID)"])
+        // Retry verifies and publishes.
+        failFlips.fail = false
+        let retriedF = await s.switchTo(AccountProfile.defaultID)
+        XCTAssertTrue(retriedF)
+        XCTAssertEqual(s.activeID, AccountProfile.defaultID)
+        XCTAssertNil(s.unconfirmedID)
+    }
+
     // MARK: - Remove
 
     func testRemoveInactiveKeepsActiveUntouched() async {

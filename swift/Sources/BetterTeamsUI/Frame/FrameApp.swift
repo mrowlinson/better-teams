@@ -107,6 +107,17 @@ public enum FrameSource: Equatable, Sendable {
     case teamsWeb
 }
 
+/// Session-only document entries live in memory for one launch
+/// (`doc.` ids): pinning them persistently can never restore.
+extension FrameApp {
+    public static let sessionDocumentPrefix = "doc."
+
+    /// True for in-memory session entries that no relaunch can restore.
+    public var isSessionOnly: Bool {
+        source == .webLink && id.hasPrefix(Self.sessionDocumentPrefix)
+    }
+}
+
 /// One web app (§7.1).
 public struct FrameApp: Equatable, Sendable, Identifiable {
     public var id: FrameAppID

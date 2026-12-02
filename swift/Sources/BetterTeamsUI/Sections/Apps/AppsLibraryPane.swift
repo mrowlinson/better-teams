@@ -101,7 +101,7 @@ struct AppsListPane: View {
         let pinned = m.rail.pinned.contains(item.entry)
         Button("Open") { AppActions.open(item, m) }
         Button(pinned ? "Unpin from Tab Bar" : "Pin to Tab Bar") { AppActions.togglePin(item, m) }
-            .disabled(!pinned && !item.runsInApp)
+            .disabled(!pinned && (!item.runsInApp || item.isSessionOnly))
         if item.launch != nil {
             Button("Open in Browser") { AppActions.openInBrowser(item, m) }
                 .disabled(m.options.demo)
@@ -249,7 +249,7 @@ private struct AppCard: View {
                     .keyboardShortcut(.defaultAction)
                     .disabled(!item.runsInApp && m.options.demo)
                 Button(pinned ? "Unpin" : "Pin to Tab Bar") { AppActions.togglePin(item, m) }
-                    .disabled(!pinned && !item.runsInApp)
+                    .disabled(!pinned && (!item.runsInApp || item.isSessionOnly))
                 if item.launch != nil {
                     Button("Open in Browser") { AppActions.openInBrowser(item, m) }
                         .disabled(m.options.demo)

@@ -76,7 +76,7 @@ final class RecapsSection: SectionProvider, InspectorCapable {
     }
 
     static func recaps(_ recordings: RecordingsViewModel, _ transcripts: TranscriptsViewModel) -> [Recap] {
-        Recap.merge(recordings: recordings.items, transcripts: transcripts.items)
+        RecapListMemo.merged(recordings: recordings.items, transcripts: transcripts.items)
     }
 
     static func select(_ id: String?, _ m: WindowModel) {
@@ -85,8 +85,10 @@ final class RecapsSection: SectionProvider, InspectorCapable {
     }
 
     /// Every Recaps row: drive recaps plus meeting chats (RECAP2).
+    /// Memoized: player ticks re-evaluate bodies without rebuilding.
     static func rows(_ app: AppState) -> [Recap] {
-        Recap.withMeetingChats(recaps(app.recordings, app.transcripts), chats: app.chats.chats)
+        RecapListMemo.rows(recordings: app.recordings.items, transcripts: app.transcripts.items,
+                           chats: app.chats.chats)
     }
 
     /// The viewer model for a row: the meeting chat's recap (drive files

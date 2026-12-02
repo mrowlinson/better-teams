@@ -83,8 +83,8 @@ public struct EffectiveRules: Sendable, Equatable {
         self.notifyTypes = notifyTypes
         self.allowKeywords = allowKeywords
         self.blockKeywords = blockKeywords
-        self.allowMatcher = allowMatcher ?? KeywordMatcher(keywords: allowKeywords)
-        self.blockMatcher = blockMatcher ?? KeywordMatcher(keywords: blockKeywords)
+        self.allowMatcher = allowMatcher ?? KeywordMatcher.cached(keywords: allowKeywords)
+        self.blockMatcher = blockMatcher ?? KeywordMatcher.cached(keywords: blockKeywords)
         self.muted = muted
         self.mutedChatIDs = mutedChatIDs
         self.mentionOnlyChatIDs = mentionOnlyChatIDs
@@ -339,9 +339,10 @@ public struct RulesConfig: Codable, Sendable, Equatable {
         // (deduped, first occurrence wins); absent/disabled/blank = off.
         eff.allowKeywords = mergeKeywords(rules, kind: NotifyRule.keywordAllow)
         eff.blockKeywords = mergeKeywords(rules, kind: NotifyRule.keywordBlock)
-        // Compile once here (per resolve, not per message).
-        eff.allowMatcher = KeywordMatcher(keywords: eff.allowKeywords)
-        eff.blockMatcher = KeywordMatcher(keywords: eff.blockKeywords)
+        // Compile once per keyword list (shared cache): resolve runs
+        // per message, but identical lists reuse one compilation.
+        eff.allowMatcher = KeywordMatcher.cached(keywords: eff.allowKeywords)
+        eff.blockMatcher = KeywordMatcher.cached(keywords: eff.blockKeywords)
         return eff
     }
 

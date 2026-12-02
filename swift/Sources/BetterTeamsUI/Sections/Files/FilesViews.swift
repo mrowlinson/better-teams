@@ -122,6 +122,9 @@ struct FilesDetailPane: View {
     var transfers: TransferStore
     @ObservedObject var teams: TeamsViewModel
     let section: FilesSection
+    /// A requested source to display instead of the selected one
+    /// (`FileScope.source`: the deep link names its own source).
+    var pinnedSource: FilesSource?
     @Environment(\.windowModel) private var model
 
     var body: some View {
@@ -132,7 +135,7 @@ struct FilesDetailPane: View {
     }
 
     private func content(_ m: WindowModel, _ app: AppState) -> some View {
-        let source = FilesSection.source(m)
+        let source = pinnedSource ?? FilesSection.source(m)
         let items = section.items(source, app)
         let storeState = section.state(source, app)
         let state = FilesPaneState.resolve(
@@ -419,7 +422,7 @@ struct FilesInspector: View {
             }
             if let row = it.row, !it.isFolder, row.file.drive_id != nil {
                 Section("Versions") {
-                    versionList(row.file.id)
+                    versionList(row)
                 }
             }
         }
@@ -427,8 +430,11 @@ struct FilesInspector: View {
     }
 
     @ViewBuilder
-    private func versionList(_ fileID: String) -> some View {
-        if versions.itemID != fileID || (versions.state == .loading && versions.versions.isEmpty) {
+    private func versionList(_ row: UnifiedFileRow) -> some View {
+        // Composite identity (drive + item): the open history belongs
+        // to the selected file on its drive, not to a same-id file.
+        if versions.driveID != row.file.drive_id || versions.itemID != row.file.id
+            || (versions.state == .loading && versions.versions.isEmpty) {
             ProgressView().controlSize(.small).frame(maxWidth: .infinity)
         } else if case .error(let msg) = versions.state, versions.versions.isEmpty {
             LabeledContent(msg) {

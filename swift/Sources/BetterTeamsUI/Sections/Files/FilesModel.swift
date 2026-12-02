@@ -123,10 +123,13 @@ struct FileItem: Identifiable, Equatable {
         let f = r.file
         // Drive rows: the leg label ("OneDrive"), or the demo folder a Move/Copy put it in.
         let location = r.source == .drive ? (r.sourceName.isEmpty ? "OneDrive" : r.sourceName) : (f.source_name ?? r.sourceName)
+        // The row's unified identity (drive-scoped where the file names
+        // a drive): two drives' same item id must not alias in
+        // selection, versions, manage args or pop-outs.
         return FileItem(
-            backing: .remote(r), id: f.id, name: f.name, isFolder: f.isFolder,
+            backing: .remote(r), id: r.id, name: f.name, isFolder: f.isFolder,
             modified: (f.modified ?? f.created).flatMap(TeamsTime.parseISO), modifiedBy: f.sender ?? "",
-            size: f.size, location: location, locationID: r.source == .drive ? nil : f.source_id)
+            size: f.size, location: location, locationID: r.source == .drive ? nil : r.sourceID)
     }
 
     static func local(_ t: FileTransfer) -> FileItem {

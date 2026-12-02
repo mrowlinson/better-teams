@@ -78,7 +78,14 @@ struct ActivityRowModel: Identifiable, Equatable {
         id = item.id
         symbol = item.kind.systemImage
         kindLabel = item.kind.label
-        person = item.kind == .reaction ? item.chatName : item.actor
+        // Reactions name who reacted when the feed knows (live
+        // reaction events carry counts only today, so the chat is
+        // the fallback): `from:` must find the actual reactor.
+        if item.kind == .reaction, item.actor.isEmpty {
+            person = item.chatName
+        } else {
+            person = item.actor
+        }
         headline = Self.headline(item)
         snippet = Self.snippet(item)
         date = Date(timeIntervalSince1970: TimeInterval(item.at))

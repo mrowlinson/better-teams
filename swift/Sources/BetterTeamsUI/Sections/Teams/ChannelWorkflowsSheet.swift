@@ -98,7 +98,7 @@ struct ChannelWorkflowsSheet: View {
 
     private var footer: some View {
         HStack(spacing: 8) {
-            if let err = store.actionError {
+            if let err = store.actionError ?? store.templatesError {
                 Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Palette.failed)
                 Text(err).font(.caption).foregroundStyle(.secondary).lineLimit(2)
             }

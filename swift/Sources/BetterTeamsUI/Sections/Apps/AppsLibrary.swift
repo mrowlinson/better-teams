@@ -29,6 +29,16 @@ struct LibraryItem: Identifiable, Equatable {
 
     var runsInApp: Bool { launch?.runsInApp ?? true }
 
+    /// Session-only entries (in-memory documents) open transiently;
+    /// they can't persist as pins (nothing restores them after relaunch).
+    var isSessionOnly: Bool {
+        if case .web(let id) = entry {
+            return FrameAppDirectory.app(id)?.isSessionOnly
+                ?? id.hasPrefix(FrameApp.sessionDocumentPrefix)
+        }
+        return false
+    }
+
     init(native n: NativeAppID) {
         entry = .native(n)
         title = n.title
@@ -61,20 +71,22 @@ final class AppsLibrary {
     /// read-only in its own pane, shown as the rail's transient item.
     private(set) var documents: [FrameApp] = []
 
-    static let documentPrefix = "doc."
+    static let documentPrefix = FrameApp.sessionDocumentPrefix
 
     /// The pane app for an Office document's web page (nil: not an
     /// Office document stored in SharePoint or OneDrive).
     func document(name: String, webURL: URL) -> FrameApp? {
         guard OfficeDocumentView.isOfficeDocument(name: name),
               let view = OfficeDocumentView.viewURL(webURL) else { return nil }
-        let digest = SHA256.hash(data: Data(webURL.absoluteString.utf8)).prefix(8)
+        // Full content hash (not a truncated prefix): distinct documents
+        // never alias one id.
+        let digest = SHA256.hash(data: Data(webURL.absoluteString.utf8))
         let id = Self.documentPrefix + digest.map { String(format: "%02x", $0) }.joined()
         if let open = documents.first(where: { $0.id == id }) { return open }
         let app = FrameApp(id: id, label: name, symbol: OfficeDocumentView.symbol(name: name),
                            source: .webLink, launch: .direct(view))
         documents.append(app)
-        FrameAppDirectory.register([app])
+        trackDirectory([app])
         return app
     }
 
@@ -86,12 +98,12 @@ final class AppsLibrary {
         guard webURL.scheme?.lowercased() == "https" else { return nil }
         if let doc = document(name: name, webURL: webURL) { return doc }
         let url = OfficeDocumentView.loopViewURL(webURL) ?? webURL
-        let digest = SHA256.hash(data: Data(webURL.absoluteString.utf8)).prefix(8)
+        let digest = SHA256.hash(data: Data(webURL.absoluteString.utf8))
         let id = Self.documentPrefix + digest.map { String(format: "%02x", $0) }.joined()
         if let open = documents.first(where: { $0.id == id }) { return open }
         let app = FrameApp(id: id, label: name, symbol: "note.text", source: .webLink, launch: .direct(url))
         documents.append(app)
-        FrameAppDirectory.register([app])
+        trackDirectory([app])
         return app
     }
     /// Personal apps from the Teams app catalog (APPHOST): hosted
@@ -111,6 +123,24 @@ final class AppsLibrary {
     @ObservationIgnored let store: AppStoreModel
     /// Installed catalog manifests (store "Installed", tab matching).
     @ObservationIgnored private var catalogManifests: [TeamsAppManifest] = []
+    /// Process-wide directory ids this library owns: refresh prunes ids
+    /// that vanished, so a removed app never keeps resolving.
+    @ObservationIgnored private var ownedDirectoryIDs = Set<FrameAppID>()
+
+    /// Register + own directory entries.
+    private func trackDirectory(_ apps: [FrameApp]) {
+        FrameAppDirectory.register(apps)
+        ownedDirectoryIDs.formUnion(apps.map(\.id))
+    }
+
+    /// Drop owned directory entries no longer listed (refresh/removal
+    /// cleanup). Foreign ids (other accounts, demo fixtures) are never
+    /// touched.
+    private func pruneDirectory() {
+        let live = Set((webLinks + personalApps + documents).map(\.id))
+        for id in ownedDirectoryIDs.subtracting(live) { FrameAppDirectory.remove(id) }
+        ownedDirectoryIDs = ownedDirectoryIDs.intersection(live)
+    }
 
     init(accountKey: String) {
         self.accountKey = accountKey
@@ -126,15 +156,16 @@ final class AppsLibrary {
             webLinks = Self.loadLinks(accountKey).compactMap(Self.app(from:))
             if let cached = TeamsAppCatalogCache.load(account: accountKey) {
                 personalApps = Self.apps(from: cached)
-                catalogPinned = Self.pinnedIDs(cached)
+                catalogPinned = Self.pinnedIDs(apps: personalApps, pinned: cached.pinned)
                 catalogManifests = cached.apps
                 AppIconCache.shared.register(cached.apps, appID: Self.appID(forCatalogApp:))
             }
         }
         store.setInstalled(catalogManifests)
-        FrameAppDirectory.register(webLinks + personalApps)
+        trackDirectory(webLinks + personalApps)
         store.onDemoInstall = { [weak self] m in self?.demoInstall(m) }
         store.onInstalled = { [weak self] in self?.refreshCatalog() }
+        store.onRefreshCatalog = { [weak self] in self?.refreshCatalog() }
         if !demo {
             refreshCatalog()
             store.refresh()
@@ -154,7 +185,7 @@ final class AppsLibrary {
         store.setInstalled(catalogManifests)
         if let a = DemoAppStore.hosted(m) {
             personalApps.append(a)
-            FrameAppDirectory.register([a])
+            trackDirectory([a])
         }
     }
 
@@ -210,14 +241,17 @@ final class AppsLibrary {
             case .success(let r):
                 let entry = TeamsAppCatalogCache.Entry(pinned: r.pinned, apps: r.apps)
                 TeamsAppCatalogCache.save(entry, account: self.accountKey)
+                let oldURLs = Set(self.catalogManifests.compactMap(AppIconCache.iconURL))
                 let apps = Self.apps(from: entry)
                 if apps != self.personalApps { self.personalApps = apps }
-                self.catalogPinned = Self.pinnedIDs(entry)
+                self.catalogPinned = Self.pinnedIDs(apps: apps, pinned: entry.pinned)
                 self.catalogError = nil
+                AppIconCache.shared.invalidate(oldURLs.subtracting(r.apps.compactMap(AppIconCache.iconURL)))
                 self.catalogManifests = r.apps
                 AppIconCache.shared.register(r.apps, appID: Self.appID(forCatalogApp:))
                 self.store.setInstalled(r.apps)
-                FrameAppDirectory.register(apps)
+                self.trackDirectory(apps)
+                self.pruneDirectory()
                 self.onCatalogPinned?(self.catalogPinned)
             case .failure(let e):
                 if case CoreCallError.failed(let m) = e {
@@ -232,25 +266,38 @@ final class AppsLibrary {
     static func appID(forCatalogApp id: String) -> FrameAppID { "ta." + id.lowercased() }
 
     /// Hostable catalog apps (a personal static tab with a content page),
-    /// app bar order first, then by name.
+    /// app bar order first, then by name. Pin order pre-indexed once
+    /// (never scanned from the comparator).
     static func apps(from entry: TeamsAppCatalogCache.Entry) -> [FrameApp] {
-        let order = entry.pinned.map { $0.lowercased() }
+        var rank: [String: Int] = [:]
+        for (i, id) in entry.pinned.enumerated() {
+            let key = id.lowercased()
+            if rank[key] == nil { rank[key] = i }
+        }
+        func rankOf(_ id: FrameAppID) -> Int {
+            rank[String(id.dropFirst(3)).lowercased()] ?? Int.max
+        }
         return entry.apps.compactMap { m -> FrameApp? in
             guard let l = TeamsAppLaunch(manifest: m) else { return nil }
             return FrameApp(id: appID(forCatalogApp: m.id), label: m.name, symbol: "square.grid.2x2",
                             source: .personal, launch: .teamsApp(l))
         }
         .sorted { a, b in
-            let ia = order.firstIndex(of: String(a.id.dropFirst(3))) ?? Int.max
-            let ib = order.firstIndex(of: String(b.id.dropFirst(3))) ?? Int.max
+            let ia = rankOf(a.id), ib = rankOf(b.id)
             return ia != ib ? ia < ib : a.label.localizedStandardCompare(b.label) == .orderedAscending
         }
     }
 
     /// Pinned catalog apps that are hostable, as library ids.
     static func pinnedIDs(_ entry: TeamsAppCatalogCache.Entry) -> [FrameAppID] {
-        let hostable = Set(apps(from: entry).map(\.id))
-        return entry.pinned.map { appID(forCatalogApp: $0) }.filter(hostable.contains)
+        pinnedIDs(apps: apps(from: entry), pinned: entry.pinned)
+    }
+
+    /// Pinned catalog apps that are hostable, from an already built list
+    /// (never rebuilds `apps(from:)` to derive the pins).
+    static func pinnedIDs(apps: [FrameApp], pinned: [String]) -> [FrameAppID] {
+        let hostable = Set(apps.map(\.id))
+        return pinned.map { appID(forCatalogApp: $0) }.filter(hostable.contains)
     }
 
     // MARK: web links (per account; demo in memory)
@@ -275,11 +322,12 @@ final class AppsLibrary {
         if !raw.contains("://") { raw = "https://" + raw }
         guard let u = URL(string: raw), u.host != nil else { return nil }
         let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let link = WebLink(id: "wl." + UUID().uuidString.prefix(8).lowercased(),
+        // Full UUID (not an 8-hex prefix): web link ids are unique.
+        let link = WebLink(id: "wl." + UUID().uuidString.lowercased(),
                            name: title.isEmpty ? (u.host ?? raw) : title, url: raw, symbol: symbol)
         guard let app = Self.app(from: link) else { return nil }
         webLinks.append(app)
-        FrameAppDirectory.register([app])
+        trackDirectory([app])
         saveLinks()
         return app
     }
@@ -287,6 +335,7 @@ final class AppsLibrary {
     func removeWebLink(_ id: FrameAppID) {
         webLinks.removeAll { $0.id == id }
         FrameAppDirectory.remove(id)
+        ownedDirectoryIDs.remove(id)
         saveLinks()
     }
 

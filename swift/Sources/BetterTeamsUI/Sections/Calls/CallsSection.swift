@@ -94,14 +94,17 @@ final class CallsSection: SectionProvider {
                       thread: r.thread.isEmpty ? (oneToOne(named: r.name, m) ?? "") : r.thread)
     }
 
-    /// The 1:1 chat with `name` (call and chat target when the record
-    /// carries no thread).
+    /// Display-name hint for the 1:1 chat with `name` (enablement and
+    /// presence only — rows carry no member IDs, so a same-name chat can
+    /// belong to someone else; navigation/dialing resolve by identity).
     static func oneToOne(named name: String, _ m: WindowModel) -> String? {
         m.graph.chats.chats.first { !$0.is_group && $0.name == name }?.id
     }
 
     /// The chat to open for a person: their thread when it is a known
-    /// chat, else the 1:1 chat named after them.
+    /// chat, else the 1:1 chat named after them. A display-only hint
+    /// (enablement/presence): navigation and dialing resolve the exact
+    /// thread via `message`/`call` below.
     static func chatID(_ p: Person, _ m: WindowModel) -> String? {
         if !p.thread.isEmpty, m.graph.chats.chats.contains(where: { $0.id == p.thread }) { return p.thread }
         return oneToOne(named: p.name, m)
@@ -110,8 +113,26 @@ final class CallsSection: SectionProvider {
     /// Call / Call Back: places the call on the person's thread and
     /// shows it in the chosen presentation. `video` places a 1:1 video
     /// call (`placeLiveVideo`), camera on; group and meeting threads are
-    /// refused (no core video for them yet).
+    /// refused (no core video for them yet). When the person's identity
+    /// is known the thread is the awaited, profile-bound resolve (msg-s2b
+    /// F1) — never a same-name stranger's chat; identity-free rows keep
+    /// the recorded thread.
     static func call(_ p: Person, _ m: WindowModel, video: Bool = false) {
+        guard let app = m.app else { return }
+        if let member = member(p) {
+            Task { @MainActor in
+                guard let id = await app.resolveOneToOneChatID(for: member) else { return }
+                var resolved = p
+                resolved.thread = id
+                placeCall(resolved, m, video: video)
+            }
+            return
+        }
+        placeCall(p, m, video: video)
+    }
+
+    /// Synchronous placement on an already-resolved thread.
+    private static func placeCall(_ p: Person, _ m: WindowModel, video: Bool) {
         guard let app = m.app, !p.thread.isEmpty else { return }
         if video, !canVideo(p, m) { return }
         guard m.beginCall(.person(name: p.name, thread: p.thread), video: video,
@@ -127,6 +148,16 @@ final class CallsSection: SectionProvider {
     }
 
     static func message(_ p: Person, _ m: WindowModel) {
+        // msg-s2b F1: identity-known persons open their exact 1:1
+        // (awaited, profile-bound) instead of the first same-name chat.
+        if let member = member(p), let app = m.app, let nav = m.navigator {
+            Task { @MainActor in
+                guard let id = await app.resolveOneToOneChatID(for: member) else { return }
+                nav.select(SectionSelection(id: id), in: .chat)
+                nav.select(section: .chat)
+            }
+            return
+        }
         guard let id = chatID(p, m) else { return }
         m.navigator?.select(SectionSelection(id: id), in: .chat)
         m.navigator?.select(section: .chat)
@@ -231,7 +262,9 @@ final class CallsSection: SectionProvider {
     // MARK: commands
 
     func perform(_ c: CommandID, arg: String?, _ m: WindowModel) -> Bool {
-        guard m.app != nil else { return false }
+        // msg-s2a: call control needs a signed-in session, not merely an
+        // app graph (no calls from signed-out cached rows).
+        guard m.app?.mutationsAllowed == true else { return false }
         switch c {
         case CallsCommands.newCall:
             if m.nav.section != .calls { m.navigator?.select(section: .calls) }
@@ -265,7 +298,7 @@ final class CallsSection: SectionProvider {
     }
 
     func validate(_ c: CommandID, arg: String?, _ m: WindowModel) -> CommandValidation {
-        guard m.app != nil else { return .disabled }
+        guard m.app?.mutationsAllowed == true else { return .disabled }
         let idle = m.call.map(\.ended) ?? true
         switch c {
         case CallsCommands.newCall, CallsCommands.testCall:

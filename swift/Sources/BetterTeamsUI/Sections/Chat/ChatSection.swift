@@ -591,8 +591,11 @@ final class ChatSection: SectionProvider, InspectorCapable {
 
     func validate(_ c: CommandID, arg: String?, _ m: WindowModel) -> CommandValidation {
         let inChat = m.nav.section == .chat && m.nav.search == nil
+        // msg-s2a: row/list mutations need a signed-in session; view
+        // navigation and reads stay available on cached rows.
+        let live = m.app?.mutationsAllowed == true
         switch c {
-        case ChatCommands.newChat: return .enabled
+        case ChatCommands.newChat: return CommandValidation(enabled: live)
         case ChatCommands.filter: return CommandValidation(enabled: inChat, active: state(m).filter != .all)
         case ChatCommands.catchUp:
             // Any host of the conversation view; nothing to summarize in
@@ -603,9 +606,9 @@ final class ChatSection: SectionProvider, InspectorCapable {
         case ChatCommands.catchUpWindow:
             return CommandValidation(enabled: m.app?.catchUp.mode ?? .off != .off)
         case ChatCommands.markUnread:
-            return CommandValidation(enabled: inChat && selected(m) != nil)
+            return CommandValidation(enabled: live && inChat && selected(m) != nil)
         case ChatCommands.markAllRead:
-            return CommandValidation(enabled: inChat && hasUnread(m))
+            return CommandValidation(enabled: live && inChat && hasUnread(m))
         case ChatCommands.collapseAll:
             let anyOpen = ChatListSection.allCases.contains { !state(m).isCollapsed($0) }
             return CommandValidation(enabled: inChat && anyOpen)
@@ -630,11 +633,11 @@ final class ChatSection: SectionProvider, InspectorCapable {
         case ChatCommands.speakStop:
             return CommandValidation(enabled: SpeechReader.speaking)
         case ChatCommands.pin:
-            guard inChat, let id = selected(m) else { return .disabled }
+            guard live, inChat, let id = selected(m) else { return .disabled }
             return CommandValidation(enabled: true, title: m.graph.chats.isPinned(id) ? "Unpin Chat" : "Pin Chat")
         case ChatCommands.mute, ChatCommands.snooze, ChatCommands.notifications, ChatCommands.moveToFolder,
              ChatCommands.hide, ChatCommands.leave, ChatCommands.block:
-            guard inChat, let id = selected(m) else { return .disabled }
+            guard live, inChat, let id = selected(m) else { return .disabled }
             let rules = ConversationServices.of(m).rules(m)
             let row = m.graph.chats.chat(id: id)
             switch c {
@@ -757,18 +760,21 @@ final class ChatSection: SectionProvider, InspectorCapable {
 
     private func validateMessageAction(_ c: CommandID, _ m: WindowModel) -> CommandValidation {
         guard let (actions, msg) = messageTarget(m) else { return .disabled }
+        // msg-s2a: message actions write through cached rows — a
+        // signed-in session is required (local-only translate stays).
+        let live = m.app?.mutationsAllowed == true
         switch c {
         case ChatCommands.save:
             let saved = m.graph.savedMessages.isSaved(chatID: Self.messageChatID(m), messageID: msg.id)
-            return CommandValidation(enabled: true, title: SavedMessages.menuTitle(isSaved: saved))
+            return CommandValidation(enabled: live, title: SavedMessages.menuTitle(isSaved: saved))
         case ChatCommands.pinMessage:
             let pinned = m.graph.pinnedMessages.isPinned(chatID: Self.messageChatID(m), messageID: msg.id)
-            return CommandValidation(enabled: true, title: PinnedMessages.menuTitle(isPinned: pinned))
+            return CommandValidation(enabled: live, title: PinnedMessages.menuTitle(isPinned: pinned))
         case ChatCommands.translate:
             return CommandValidation(enabled: MessageTranslation.isEligible(msg),
                                      title: actions.translateTitle(msg))
         default:
-            return .enabled
+            return CommandValidation(enabled: live)
         }
     }
 

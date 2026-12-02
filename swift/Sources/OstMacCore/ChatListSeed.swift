@@ -176,10 +176,14 @@ public enum ChatListSeed {
     /// `mentionInChat` items only. `properties.activity` arrives as an
     /// object or a JSON string; `isread` as a string or bool. Bad data
     /// yields an empty list, never an error.
-    public static func parseMentionActivity(_ data: Data) -> [MentionActivity] {
+    /// Malformed top-level payloads (not a JSON object, or no
+    /// `messages` array) throw — a silent `[]` would clear the
+    /// caller's refresh error; per-item problems still skip just
+    /// that item (ActivityFeed.parse parity).
+    public static func parseMentionActivity(_ data: Data) throws -> [MentionActivity] {
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let messages = root["messages"] as? [[String: Any]]
-        else { return [] }
+        else { throw ActivityFeed.ParseError.malformedTopLevel }
         var out: [MentionActivity] = []
         for m in messages {
             let props = m["properties"] as? [String: Any] ?? [:]
@@ -202,6 +206,9 @@ public enum ChatListSeed {
     }
 
     static func int64(_ v: Any?) -> Int64? {
+        // JSON booleans bridge to NSNumber: `true` must never decode
+        // as the id `1`.
+        if v is Bool { return nil }
         if let s = v as? String { return Int64(s) }
         if let n = v as? NSNumber { return n.int64Value }
         return nil

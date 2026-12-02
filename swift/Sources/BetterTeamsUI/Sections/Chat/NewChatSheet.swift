@@ -124,17 +124,17 @@ struct NewChatSheet: View {
         let chosen = people
         let name = chosen.count > 1 ? topic : nil
         Task { @MainActor in
-            let ok = await app.openNewChat(people: chosen, topic: name)
-            starting = false
-            guard ok else {
+            // msg-s2b F1: navigate the exact resolved ID — openChatID may
+            // be stale by the time the create lands.
+            guard let id = await app.openNewChat(people: chosen, topic: name) else {
+                starting = false
                 failure = app.newChatError ?? "Couldn't start the chat."
                 return
             }
+            starting = false
             model.dismissSheet()
             model.navigator?.select(section: .chat)
-            if let id = app.openChatID {
-                model.navigator?.select(SectionSelection(id: id), in: .chat)
-            }
+            model.navigator?.select(SectionSelection(id: id), in: .chat)
         }
     }
 }

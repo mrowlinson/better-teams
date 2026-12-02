@@ -106,8 +106,19 @@ struct AccountsPane: View {
         alert.buttons.first?.hasDestructiveAction = true
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         // review-acc1 A2: removal's core calls suspend on a worker.
-        Task { _ = await accounts.removeAccount(id) }
-        selection = nil
+        // A false result is surfaced, not swallowed: the record may be
+        // kept or the fallthrough account left unconfirmed (retry via
+        // the account menu).
+        Task { @MainActor in
+            let removed = await accounts.removeAccount(id)
+            selection = nil
+            guard !removed else { return }
+            let failed = NSAlert()
+            failed.messageText = "Couldn\u{2019}t remove \u{201C}\(a.displayName)\u{201D}."
+            failed.informativeText = "The sign-out or account switch didn\u{2019}t verify. The account may still be listed; try again."
+            failed.addButton(withTitle: "OK")
+            failed.runModal()
+        }
     }
 
     private func clearWebData() {

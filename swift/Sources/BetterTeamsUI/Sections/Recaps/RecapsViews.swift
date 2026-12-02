@@ -29,7 +29,8 @@ struct RecapsListPane: View {
 
     var body: some View {
         if let model {
-            let all = Recap.withMeetingChats(RecapsSection.recaps(recordings, transcripts), chats: chats.chats)
+            let all = RecapListMemo.rows(recordings: recordings.items, transcripts: transcripts.items,
+                                               chats: chats.chats)
             let resolved = RecapsListState.resolve(
                 recordings: recordings.state, transcripts: transcripts.state, count: all.count,
                 forced: model.forced(.native(.recaps)), offline: model.connection == .offline,
@@ -218,7 +219,10 @@ struct RecapDetailPane: View {
             if model.forced(.native(.recaps)) == nil, let recap = RecapsSection.current(model) {
                 let vm = RecapsSection.model(for: recap, store)
                 MeetingRecapView(recap: vm, recordings: recordings, identity: recap.id)
-                    .task(id: (recap.recording?.id ?? "-") + "|" + (recap.transcript?.id ?? "-") + "|"
+                    // Owner, identity and artifact revision: a file-id-only
+                    // key reruns one recap's read onto another recap.
+                    .task(id: recap.id + "|" + (recap.threadID ?? "-") + "|"
+                          + (recap.recording?.id ?? "-") + "|" + (recap.transcript?.id ?? "-") + "|"
                           + (Self.listError(recordings.state) ?? "") + "|" + (Self.listError(transcripts.state) ?? "")) {
                         if recap.threadID != nil {
                             vm.updateFiles(recording: recap.recording, transcript: recap.transcript)
@@ -274,23 +278,53 @@ struct TranscriptTurnRow: View {
 }
 
 /// AppKit island: the stock inline player with its own transport.
+///
+/// Shared-player ownership is explicit: viewers count themselves on the
+/// recordings store, and dismantling one pauses the player only when no
+/// other viewer shows it (a pop-out closing never stops the main
+/// window's playback, and closing the last viewer stops background
+/// audio).
 struct RecapPlayerView: NSViewRepresentable {
     let player: AVPlayer
+    let recordings: RecordingsViewModel
+
+    final class Coordinator {
+        weak var recordings: RecordingsViewModel?
+        var shown: AVPlayer?
+    }
+
+    func makeCoordinator() -> Coordinator {
+        let c = Coordinator()
+        c.recordings = recordings
+        return c
+    }
 
     func makeNSView(context: Context) -> AVPlayerView {
         let v = AVPlayerView()
         v.controlsStyle = .inline
         v.showsFullScreenToggleButton = true
         v.player = player
+        context.coordinator.shown = player
+        recordings.playerViewShown(player)
         return v
     }
 
     func updateNSView(_ v: AVPlayerView, context: Context) {
         if v.player !== player { v.player = player }
+        if context.coordinator.shown !== player {
+            if let old = context.coordinator.shown {
+                _ = recordings.playerViewHidden(old)
+            }
+            context.coordinator.shown = player
+            recordings.playerViewShown(player)
+        }
     }
 
-    static func dismantleNSView(_ v: AVPlayerView, coordinator: ()) {
-        v.player?.pause()
+    static func dismantleNSView(_ v: AVPlayerView, coordinator: Coordinator) {
+        if let shown = coordinator.shown {
+            coordinator.shown = nil
+            if coordinator.recordings?.playerViewHidden(shown) == true { shown.pause() }
+        }
     }
 }
 

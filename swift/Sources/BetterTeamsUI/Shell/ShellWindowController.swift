@@ -428,7 +428,10 @@ public final class ShellWindowController: NSWindowController, NSWindowDelegate, 
     private func authChanged(_ state: AuthState) {
         guard !model.options.demo else { return }
         switch state {
-        case .expired, .refreshFailed: setConnection(.expired)
+        // msg-s2a: an explicit sign-out leaves no session — the
+        // connection affordance matches expired (sign in again), never
+        // online. Offline (still signed in) is distinct from this.
+        case .expired, .refreshFailed, .signingOut, .signedOut: setConnection(.expired)
         case .signedIn: if model.connection == .expired { setConnection(.online) }
         default: break
         }
@@ -628,8 +631,12 @@ public final class ShellWindowController: NSWindowController, NSWindowDelegate, 
         case ShellCommand.connection: return CommandValidation(enabled: model.connection == .expired)
         case ShellCommand.signOut: return CommandValidation(enabled: !model.options.demo && model.app != nil)
         case ShellCommand.addAccount: return CommandValidation(enabled: !model.options.demo && model.app != nil)
-        case ShellCommand.quickMessage: return CommandValidation(enabled: model.app != nil)
-        case ShellCommand.undoDelete: return CommandValidation(enabled: model.graph.conv.deletedDraft != nil)
+        // msg-s2a: message mutations need a signed-in session, not
+        // merely an app graph (cached rows must not authorize writes).
+        case ShellCommand.quickMessage: return CommandValidation(enabled: model.app?.mutationsAllowed == true)
+        case ShellCommand.undoDelete:
+            return CommandValidation(
+                enabled: model.graph.conv.deletedDraft != nil && model.app?.mutationsAllowed == true)
         case ShellCommand.settings: return .enabled // Calls pane (P3b); P4c adds the rest
         case ShellCommand.help, ShellCommand.shortcuts: return .enabled
         default: return .disabled
@@ -761,7 +768,24 @@ public final class ShellWindowController: NSWindowController, NSWindowDelegate, 
             bringForward()
             SettingsWindowController.shared.show(pane: "notifications")
         } else if arg.hasPrefix("account:") {
-            Task { await app.switchAccount(to: String(arg.dropFirst(8))) }
+            // A false switch is surfaced, not swallowed: the target
+            // stays unconfirmed (the gate refuses ops until a retry
+            // verifies it).
+            Task { @MainActor [weak self] in
+                let id = String(arg.dropFirst(8))
+                guard await app.switchAccount(to: id) else {
+                    let failed = NSAlert()
+                    failed.messageText = "Couldn\u{2019}t switch accounts."
+                    failed.informativeText = "The account switch didn\u{2019}t verify. Try again."
+                    failed.addButton(withTitle: "OK")
+                    if let window = self?.window {
+                        failed.beginSheetModal(for: window, completionHandler: nil)
+                    } else {
+                        failed.runModal()
+                    }
+                    return
+                }
+            }
         } else if arg.hasPrefix("window:") {
             AccountWindowController.show(model, accountID: String(arg.dropFirst(7)))
         } else if arg == "signOut" {

@@ -1199,7 +1199,7 @@ public final class SharedFilesStore: ObservableObject {
                 patchAggregates(chat: scope.chat) { list in
                     list = Self.removed(file.id, from: list)
                 }
-                recordConfirmedDelete(chat: scope.chat, id: file.id)
+                recordConfirmedDelete(chat: scope.chat, drive: file.drive_id, id: file.id)
                 if scope.key == currentKey, files.isEmpty { state = .empty }
             }
             return
@@ -1220,7 +1220,7 @@ public final class SharedFilesStore: ObservableObject {
                     patchAggregates(chat: scope.chat) { list in
                         list = Self.removed(resp.id, from: list)
                     }
-                    recordConfirmedDelete(chat: scope.chat, id: resp.id)
+                    recordConfirmedDelete(chat: scope.chat, drive: drive, id: resp.id)
                     if scope.key == currentKey, files.isEmpty { state = .empty }
                 }
             } catch {
@@ -1240,9 +1240,13 @@ public final class SharedFilesStore: ObservableObject {
         }
     }
 
-    private func recordConfirmedDelete(chat: String?, id: String) {
+    /// Drive-qualified when the file names one (FilePopOutStore.key):
+    /// a confirmed delete for one drive never drops another drive's
+    /// same-id snapshot.
+    private func recordConfirmedDelete(chat: String?, drive: String?, id: String) {
         guard let chat, !id.isEmpty else { return }
-        confirmedDeletedKeys.insert(FilePopOutStore.key(chatID: chat, fileID: id))
+        let file = SharedFile(id: id, name: "", drive_id: drive)
+        confirmedDeletedKeys.insert(FilePopOutStore.key(chatID: chat, file: file))
     }
 
     /// ~/Downloads/<sanitized filename> (pure, testable). D13: the

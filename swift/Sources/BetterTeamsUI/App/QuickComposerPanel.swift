@@ -51,7 +51,9 @@ final class QuickComposerController {
     }
 
     func show() {
-        guard let m = shell?.model, let app = m.app else { return }
+        // msg-s2a: the global hotkey never composes without a
+        // signed-in session (no sends from cached rows).
+        guard let m = shell?.model, let app = m.app, app.mutationsAllowed else { return }
         panel?.close()
         let chats = Array(m.graph.chats.chats.prefix(20)).map { (id: $0.id, name: $0.name) }
         let view = QuickComposerView(chats: chats) { [weak self, weak app] id, name, text in

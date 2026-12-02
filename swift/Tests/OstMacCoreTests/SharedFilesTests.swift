@@ -348,7 +348,7 @@ final class SharedFilesTests: XCTestCase {
         XCTAssertEqual(store.files.map(\.id), ["f2"])
         XCTAssertEqual(
             store.confirmedDeletedKeys,
-            [FilePopOutStore.key(chatID: "19:x", fileID: "f1")])
+            [FilePopOutStore.key(chatID: "19:x", file: SharedFile(id: "f1", name: "a", drive_id: "D1"))])
     }
 
 }

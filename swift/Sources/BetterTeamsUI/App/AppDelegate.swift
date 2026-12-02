@@ -132,7 +132,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             } else {
                 wc.showSignIn(evidence: route?.query["state"] == "code" ? .code("K7QP2M4XD") : .start)
             }
-        } else if options.demo || state.accounts.activeID != nil {
+        } else if options.demo || (state.accounts.activeID != nil && !state.explicitSignOut) {
+            // msg-s2a: an explicit sign-out in a previous run opens the
+            // sign-in window even though accounts remain listed.
             wc.showShell()
             if let route, route.head != "signin" {
                 wc.navigator.apply(route)

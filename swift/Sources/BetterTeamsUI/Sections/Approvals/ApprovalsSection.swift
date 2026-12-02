@@ -104,7 +104,9 @@ final class ApprovalsSection: SectionProvider {
             let prompts = item.responsePrompts
             let title = c == ApprovalsCommands.approve
                 ? (prompts.first ?? "Approve") : (prompts.dropFirst().first ?? "Reject")
-            return CommandValidation(enabled: true, title: title)
+            // msg-s2a: decisions are server writes — never from
+            // signed-out cached rows.
+            return CommandValidation(enabled: m.app?.mutationsAllowed == true, title: title)
         default:
             return .disabled
         }

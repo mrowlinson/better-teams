@@ -272,11 +272,13 @@ final class GapG8Tests: XCTestCase {
 
     func testFileKeySplitRoundTrip() {
         let k = FilePopOutStore.key(chatID: "c1", fileID: "f1")
-        let (chat, file) = FilePopOutStore.split(k)
+        let (chat, drive, file) = FilePopOutStore.split(k)
         XCTAssertEqual(chat, "c1")
+        XCTAssertEqual(drive, "")
         XCTAssertEqual(file, "f1")
-        // Keys without the separator read as ("", key).
+        // Keys without the separator read as ("", "", key).
         XCTAssertEqual(FilePopOutStore.split("raw").chatID, "")
+        XCTAssertEqual(FilePopOutStore.split("raw").driveID, "")
         XCTAssertEqual(FilePopOutStore.split("raw").fileID, "raw")
     }
 

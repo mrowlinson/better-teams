@@ -167,11 +167,12 @@ final class ChatListFilterSeedTests: XCTestCase {
         XCTAssertEqual(acts.map(\.everyone), [false, true, false])
         XCTAssertEqual(acts[2].messageID, 1_760_000_100_000)
         XCTAssertEqual(http.calls.first?.headers["Authentication"], "skypetoken=FIXTURE-SKYPE")
-        XCTAssertTrue(ChatListSeed.parseMentionActivity(Data("nope".utf8)).isEmpty)
+        XCTAssertThrowsError(try ChatListSeed.parseMentionActivity(Data("nope".utf8)))
+        XCTAssertNoThrow(try ChatListSeed.parseMentionActivity(Data(Self.feed.utf8)))
     }
 
-    func testMentionedChatsRule() {
-        let acts = ChatListSeed.parseMentionActivity(Data(Self.feed.utf8))
+    func testMentionedChatsRule() throws {
+        let acts = try ChatListSeed.parseMentionActivity(Data(Self.feed.utf8))
         let flagged = ChatListSeed.mentionedChats(acts, horizons: [
             "19:fixture-a@thread.v2": Self.ahead, // feed-unread wins
             "19:fixture-b@thread.v2": Self.behind, // feed-read but past the horizon

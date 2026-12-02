@@ -16,10 +16,13 @@ struct ChatRecapTab: View {
     @ObservedObject var transcripts: TranscriptsViewModel
 
     var body: some View {
-        let files = ChatRecapMatch.recap(forChatNamed: chatName, in: RecapsSection.recaps(recordings, transcripts))
+        // Drive-file fallback only when unambiguous: an identically
+        // named meeting's files must never render in this meeting's
+        // viewer (ChatRecapMatch.uniqueRecap declines those).
+        let files = ChatRecapMatch.uniqueRecap(forChatNamed: chatName, in: RecapsSection.recaps(recordings, transcripts))
         let recap = store.model(threadID: chatID, title: chatName)
         MeetingRecapView(recap: recap, recordings: recordings, identity: chatID)
-            .task(id: (files?.recording?.id ?? "-") + "|" + (files?.transcript?.id ?? "-")) {
+            .task(id: chatID + "|" + (files?.recording?.id ?? "-") + "|" + (files?.transcript?.id ?? "-")) {
                 recap.updateFiles(recording: files?.recording, transcript: files?.transcript)
             }
     }

@@ -13,6 +13,9 @@ enum CopilotPaneState: Equatable {
     case loading
     case error(title: String, message: String)
     case chat
+    /// Evidence-only empty chat: independent of live data (never the
+    /// live messages under a forced-empty flag).
+    case emptyChat
 
     static let notSetUpTitle = "Copilot Isn't Set Up"
     static let notSetUpMessage = "Copilot chat appears here once the app finishes signing in."
@@ -21,7 +24,7 @@ enum CopilotPaneState: Equatable {
     static func resolve(forced: ForcedPaneState?) -> CopilotPaneState {
         switch forced {
         case .loading: return .loading
-        case .empty: return .chat
+        case .empty: return .emptyChat
         case .error: return .error(title: errorTitle, message: "Something went wrong.")
         case nil: return .chat
         }
@@ -43,6 +46,8 @@ struct CopilotChatPane: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         case .error(let title, let message):
             EmptyPane(title, systemImage: NativeAppID.copilot.symbol, message: message)
+        case .emptyChat:
+            emptyChat
         case .chat:
             VStack(spacing: 0) {
                 licenseBanner
@@ -143,12 +148,19 @@ struct CopilotChatPane: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
+    /// Follow the tail only while already at the end: the sentinel's
+    /// visibility tracks it (scrolled up hides it), new messages and
+    /// explicit sends stick to the end, streaming text never yanks a
+    /// reader back down.
+    @State private var atBottom = true
+
     private var transcript: some View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(spacing: 12) {
                     ForEach(store.messages) { message in
-                        CopilotBubble(message: message) { suggestion in
+                        CopilotBubble(message: message, sendEnabled: store.inputEnabled) { suggestion in
+                            guard store.canSend(suggestion) else { return }
                             store.send(suggestion)
                         }
                     }
@@ -166,13 +178,17 @@ struct CopilotChatPane: View {
                     Color.clear
                         .frame(height: 1)
                         .id("bottom")
+                        .onAppear { atBottom = true }
+                        .onDisappear { atBottom = false }
                 }
                 .padding(.vertical, 12)
             }
             .onChange(of: store.messages.last?.text ?? "") { _, _ in
+                guard atBottom else { return }
                 proxy.scrollTo("bottom", anchor: .bottom)
             }
             .onChange(of: store.messages.count) { _, _ in
+                atBottom = true
                 proxy.scrollTo("bottom", anchor: .bottom)
             }
         }
@@ -192,14 +208,16 @@ struct CopilotChatPane: View {
                 }
                 .buttonStyle(.plain)
                 .help("Stop")
+                .accessibilityLabel("Stop")
             } else {
                 Button(action: sendDraft) {
                     Image(systemName: "paperplane.fill")
                         .font(.system(size: 17))
                 }
                 .buttonStyle(.plain)
-                .disabled(!store.inputEnabled || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(!store.canSend(draft))
                 .help("Send")
+                .accessibilityLabel("Send")
             }
         }
         .padding(.horizontal, 12)
@@ -207,10 +225,12 @@ struct CopilotChatPane: View {
         .background(Color(nsColor: .windowBackgroundColor))
     }
 
+    /// One gate with the store: refused text stays in the field.
     private func sendDraft() {
-        let text = draft
-        draft = ""
+        guard store.canSend(draft) else { return }
+        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         store.send(text)
+        draft = ""
     }
 }
 
@@ -219,6 +239,8 @@ struct CopilotChatPane: View {
 /// One chat bubble: user right, assistant left.
 private struct CopilotBubble: View {
     let message: CopilotMessage
+    /// Chips send only while the input is live (same gate as the field).
+    let sendEnabled: Bool
     let sendSuggestion: (String) -> Void
 
     var body: some View {
@@ -249,7 +271,7 @@ private struct CopilotBubble: View {
                     sources(message.attributions)
                 }
                 if !message.suggestions.isEmpty, !message.isStreaming {
-                    chips(message.suggestions)
+                    chips(message.suggestions, sendEnabled: sendEnabled)
                 }
             }
             .padding(.vertical, 4)
@@ -273,12 +295,13 @@ private struct CopilotBubble: View {
         .padding(.trailing, 12)
     }
 
-    private func chips(_ suggestions: [String]) -> some View {
+    private func chips(_ suggestions: [String], sendEnabled: Bool) -> some View {
         FlowLayout(spacing: 8) {
             ForEach(suggestions, id: \.self) { s in
                 Button(s) { sendSuggestion(s) }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+                    .disabled(!sendEnabled)
             }
         }
         .padding(.leading, 32)
